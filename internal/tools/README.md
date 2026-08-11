@@ -10,4 +10,4 @@ What lives here:
 
 Every registered tool must supply a **Surface** for each call: one canonical string that permission patterns match against — the full command line for the shell tool, a designated primary argument for others. `internal/permissions` matches against this string and never inspects structured arguments, so a tool without a Surface cannot be gated. The registry requires it.
 
-Dispatch order for every call: permission check (internal/permissions) → execute → trace span (internal/observability) → result back to the engine.
+Dispatch order for every call: permission check (internal/permissions) → execute if allowed → trace span (internal/observability) → result back to the engine. The span is emitted whatever the verdict: denied and asked calls are traced too, never dropped for not having run — see [internal/observability](../observability/README.md) for the attributes each span must carry and why losing them is unrecoverable.
