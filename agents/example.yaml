@@ -15,10 +15,11 @@ tools:
   # - mcp: filesystem        # example: mount an MCP server's tools
 
 permissions:
+  # Calls matching no rule default to "ask", so list only the exceptions.
   allow:
-    - web_fetch(*)
-  ask:
-    - shell(*)
+    - web_fetch # bare rule: every call to this tool
+  deny:
+    - shell(rm *) # scoped rule: tool stays available, matching calls blocked
 
 memory:
   blocks: [persona, human]
