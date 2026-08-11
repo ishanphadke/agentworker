@@ -1,0 +1,29 @@
+# Example agent definition. `agentworker init` copies this into new installations.
+# Validate with: agentworker agent validate agents/example.yaml
+version: v1
+name: daily-briefing
+description: Summarizes configured feeds every morning.
+
+model: fast # alias resolved by the model layer (see internal/models)
+
+system_prompt: |
+  You are a concise research assistant. Summarize clearly, cite sources,
+  and flag anything that needs the user's attention.
+
+tools:
+  - web_fetch # native tool from the registry
+  # - mcp: filesystem        # example: mount an MCP server's tools
+
+permissions:
+  allow:
+    - web_fetch(*)
+  ask:
+    - shell(*)
+
+memory:
+  blocks: [persona, human]
+  archival: true
+
+schedule:
+  cron: "0 7 * * *"
+  misfire: run_once # run_once | skip | run_all
