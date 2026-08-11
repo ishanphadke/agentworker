@@ -23,4 +23,8 @@ Four primitives carry the design: a **serializable state graph** (engine) that b
 
 ## Status
 
-Early scaffolding. Each package folder has a README describing what will live there.
+The permission engine (`internal/permissions`) is implemented and tested — rule parsing, pattern matching, and evaluation, with no dependencies beyond the standard library. Every other package is still scaffolding; each folder has a README describing what will live there.
+
+```bash
+go test ./...
+```
