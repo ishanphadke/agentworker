@@ -2,10 +2,9 @@ package permissions
 
 import "fmt"
 
-// Verdict is the outcome of evaluating a tool call, and also the action a
-// rule carries (a rule in the deny list has action VerdictDeny, and so on).
-// The zero value is VerdictDeny so that a forgotten or corrupted verdict
-// fails closed.
+// Verdict is the outcome of evaluating a tool call, and the identity of
+// the RuleSet group a rule sits in. The zero value is VerdictDeny so that
+// a forgotten or corrupted verdict fails closed.
 type Verdict int
 
 const (
@@ -27,17 +26,22 @@ func (v Verdict) String() string {
 	}
 }
 
-// Rule is one parsed permission rule. A bare rule (Pattern == "") matches
-// every call to Tool regardless of arguments. A scoped rule matches when
-// its Pattern globs the call's Surface.
+// Rule is one permission rule as an agent's configuration writes it. A
+// bare rule (Pattern == "") matches every call to Tool regardless of
+// arguments; a scoped rule matches when its Pattern globs the call's
+// Surface.
 //
-// A bare rule with action VerdictDeny additionally hides the tool from the
-// agent entirely (see VisibleTools); a scoped deny leaves the tool visible
-// and blocks matching calls.
+// A rule carries no verdict of its own. What a match means is decided by
+// the RuleSet group holding it, which keeps configuration separate from
+// outcome: one rule produces many Decisions over an agent's life, each
+// its own event.
+//
+// A bare rule in a RuleSet's Deny group additionally hides the tool from
+// the agent entirely (see VisibleTools); a scoped deny leaves the tool
+// visible and blocks matching calls.
 type Rule struct {
 	Tool    string
 	Pattern string
-	Action  Verdict
 
 	// raw preserves the original string form ("shell(rm *)") for display
 	// in errors, decisions, and the approvals UI.
@@ -80,9 +84,15 @@ type ToolCall struct {
 	Surface string
 }
 
-// Decision is the result of evaluating one ToolCall. Rule is the rule that
-// determined the verdict, or nil when no rule matched and the default
-// (Ask) applied. Reason is human-readable and shown in the approvals UI.
+// Decision is the result of evaluating one ToolCall: an event, where a
+// Rule is configuration. Rule is the rule that determined the verdict, or
+// nil when no rule matched and the default (Ask) applied.
+//
+// Decisions are shown in the approvals UI and emitted as trace span
+// attributes by internal/observability, which records every tool call
+// whatever its verdict. Reason is human-readable and for display only —
+// consumers needing the cause should read Verdict and Rule rather than
+// parse it.
 type Decision struct {
 	Verdict Verdict
 	Rule    *Rule
