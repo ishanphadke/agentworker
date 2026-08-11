@@ -8,6 +8,7 @@ What lives here:
 
 - **Rules engine**: pattern-matched rules over tool calls with strict precedence — deny → ask → allow, deny always winning. Rules name a bare tool (`shell`) or scope a pattern within one (`shell(rm *)`).
 - **The Surface contract**: a rule's pattern matches `ToolCall.Surface`, one canonical string the *tool* supplies per call — the full command line for a shell tool, the designated primary argument for others. The engine never inspects structured arguments; one string in, one verdict out. Every tool registered in `internal/tools` must supply a Surface.
+- **The pattern grammar**: deliberately tiny, and the test table is its specification. `*` matches any run of characters *including spaces*, `\*` and `\\` are escapes, and everything else is literal and case-sensitive. There is no `?`, no character class, no separator handling. Written in-package, so the engine carries no dependencies.
 - **Ask verdicts**: `ask` is a value this package returns, not a workflow it runs. Parking the run durably until a human answers is the engine's job via checkpointing, so a scheduled 3am job waits for morning approval rather than failing.
 - **Hooks**: user-supplied logic consulted before rule evaluation that can approve, deny, or rewrite a call — the programmatic escape hatch for policies patterns can't express.
 - **Grants belong to the caller**: "approve for this session" is a session-scoped rule layered into the `RuleSet` before evaluation, never state held here. Grant storage lives in `internal/server`.
