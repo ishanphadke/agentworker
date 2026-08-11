@@ -2,11 +2,16 @@
 
 The permission engine — agentworker's clearest differentiator. No open-source framework ships tool-level permissions as a first-class primitive; this package is that primitive.
 
+The package is pure: no I/O, no clock, no state. It is a function from a `RuleSet` and a `ToolCall` to a `Decision`.
+
 What lives here:
 
-- **Rules engine**: pattern-matched rules over tool calls with strict precedence — deny → ask → allow, deny always winning. Rules can name a bare tool (`shell` — tool hidden from the agent entirely) or scope a pattern within one (`shell(rm *)` — tool visible, matching calls blocked).
-- **Ask verdicts**: an `ask` outcome produces a durable approval request (via the engine's checkpointing), so a scheduled 3am job can wait for morning approval rather than failing. Human-in-the-loop is one verdict here, not a separate system.
-- **Hooks**: user-supplied programs that run before rule evaluation and can approve, deny, or rewrite a call — the programmatic escape hatch for policies patterns can't express.
-- **Grant lifetimes**: per-call, per-session, and durable grants, kept distinct so one approval never silently generalizes.
+- **Rules engine**: pattern-matched rules over tool calls with strict precedence — deny → ask → allow, deny always winning. Rules name a bare tool (`shell`) or scope a pattern within one (`shell(rm *)`).
+- **The Surface contract**: a rule's pattern matches `ToolCall.Surface`, one canonical string the *tool* supplies per call — the full command line for a shell tool, the designated primary argument for others. The engine never inspects structured arguments; one string in, one verdict out. Every tool registered in `internal/tools` must supply a Surface.
+- **Ask verdicts**: `ask` is a value this package returns, not a workflow it runs. Parking the run durably until a human answers is the engine's job via checkpointing, so a scheduled 3am job waits for morning approval rather than failing.
+- **Hooks**: user-supplied logic consulted before rule evaluation that can approve, deny, or rewrite a call — the programmatic escape hatch for policies patterns can't express.
+- **Grants belong to the caller**: "approve for this session" is a session-scoped rule layered into the `RuleSet` before evaluation, never state held here. Grant storage lives in `internal/server`.
+
+Everything fails closed: the zero value of `Verdict` is deny.
 
 Every tool dispatch — native, MCP, or generated code — passes through this package. There is no second path.
