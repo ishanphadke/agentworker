@@ -76,7 +76,7 @@ type RuleSet struct {
 // Surface is the canonical permission string for the call, provided by the
 // tool itself: for a shell tool it is the full command line, for other
 // tools their designated primary argument. The engine never inspects
-// structured arguments — patterns match Surface and nothing else. This is
+// structured arguments. Patterns match Surface and nothing else. This is
 // a cross-package contract: every tool registered in internal/tools must
 // supply a Surface.
 type ToolCall struct {
@@ -90,8 +90,8 @@ type ToolCall struct {
 //
 // Decisions are shown in the approvals UI and emitted as trace span
 // attributes by internal/observability, which records every tool call
-// whatever its verdict. Reason is human-readable and for display only —
-// consumers needing the cause should read Verdict and Rule rather than
+// whatever its verdict. Reason is human-readable and for display only.
+// Consumers needing the cause should read Verdict and Rule rather than
 // parse it.
 type Decision struct {
 	Verdict Verdict

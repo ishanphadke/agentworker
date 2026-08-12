@@ -19,7 +19,7 @@ import (
 // pattern is everything between the first '(' and the final ')', taken
 // verbatim (it may contain parentheses of its own). An empty pattern
 // "tool()" is rejected: it would match only an empty surface, which is
-// almost certainly a mistake — a bare rule is the way to match everything.
+// almost certainly a mistake. Use a bare rule to match everything instead.
 func ParseRule(s string) (Rule, error) {
 	raw := strings.TrimSpace(s)
 	if raw == "" {

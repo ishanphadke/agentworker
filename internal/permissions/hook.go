@@ -1,7 +1,7 @@
 package permissions
 
-// Hook is user-supplied logic consulted before rule evaluation — the
-// programmatic escape hatch for policies that patterns cannot express.
+// Hook is the programmatic escape hatch for policies that patterns cannot
+// express: user-supplied logic consulted before rule evaluation.
 //
 // This milestone declares the contract only; execution machinery (running
 // hooks as subprocesses, wiring them into tool dispatch) arrives with the

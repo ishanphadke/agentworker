@@ -11,7 +11,7 @@ import "fmt"
 // cause. A call matching no rule at all defaults to Ask with a nil Rule.
 //
 // Evaluate is pure: no I/O, no state, no clock. Callers layer session
-// grants into rs before calling, and own acting on the verdict — parking
+// grants into rs before calling and own acting on the verdict. Parking
 // the run on Ask is the engine/checkpointer's job, not this package's.
 func Evaluate(rs RuleSet, call ToolCall) Decision {
 	for _, group := range []struct {
@@ -51,8 +51,8 @@ func ruleMatches(r *Rule, call ToolCall) bool {
 }
 
 // VisibleTools filters the registry's tool list down to what the agent may
-// see. A bare deny rule hides its tool entirely — the model is never told
-// the tool exists. Scoped deny rules do not hide anything; their tools stay
+// see. A bare deny rule hides its tool entirely: the model is never told
+// it exists. Scoped deny rules do not hide anything; their tools stay
 // visible and matching calls are blocked at Evaluate time.
 //
 // The model layer must build the tool list it advertises through this
