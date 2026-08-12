@@ -26,19 +26,23 @@ func (v Verdict) String() string {
 	}
 }
 
-// Rule is one permission rule as an agent's configuration writes it. A
-// bare rule (Pattern == "") matches every call to Tool regardless of
-// arguments; a scoped rule matches when its Pattern globs the call's
-// Surface.
+// Rule is one permission rule as an agent's configuration writes it. Its
+// two forms match differently:
+//
+//   - A bare rule (Pattern == "") matches every call to Tool regardless
+//     of arguments.
+//   - A scoped rule matches when its Pattern globs the call's Surface.
 //
 // A rule carries no verdict of its own. What a match means is decided by
 // the RuleSet group holding it, which keeps configuration separate from
 // outcome: one rule produces many Decisions over an agent's life, each
 // its own event.
 //
-// A bare rule in a RuleSet's Deny group additionally hides the tool from
-// the agent entirely (see VisibleTools); a scoped deny leaves the tool
-// visible and blocks matching calls.
+// In a RuleSet's Deny group specifically, the two forms diverge further:
+//
+//   - A bare rule additionally hides the tool from the agent entirely
+//     (see VisibleTools).
+//   - A scoped rule leaves the tool visible and blocks matching calls.
 type Rule struct {
 	Tool    string
 	Pattern string

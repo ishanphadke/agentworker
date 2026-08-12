@@ -51,9 +51,12 @@ func ruleMatches(r *Rule, call ToolCall) bool {
 }
 
 // VisibleTools filters the registry's tool list down to what the agent may
-// see. A bare deny rule hides its tool entirely: the model is never told
-// it exists. Scoped deny rules do not hide anything; their tools stay
-// visible and matching calls are blocked at Evaluate time.
+// see. A deny rule's two forms behave differently:
+//
+//   - A bare rule hides its tool entirely: the model is never told it
+//     exists.
+//   - A scoped rule hides nothing: the tool stays visible, and matching
+//     calls are blocked at Evaluate time.
 //
 // The model layer must build the tool list it advertises through this
 // function, never from the registry directly.
