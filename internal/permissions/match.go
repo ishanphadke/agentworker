@@ -8,9 +8,10 @@ import "strings"
 //
 //   - '*' matches any run of characters, including the empty run and
 //     spaces. "rm *" matches "rm -rf /" and also "rm " but not "rm".
-//   - `\*` matches a literal asterisk; `\\` matches a literal backslash.
-//     A backslash before any other character, or at the end of the
-//     pattern, is a literal backslash.
+//   - `\*` matches a literal asterisk.
+//   - `\\` matches a literal backslash.
+//   - A backslash before any other character, or at the end of the
+//     pattern, is itself literal.
 //   - Everything else matches itself, case-sensitively.
 //
 // There are no other metacharacters: no '?', no character classes, no
