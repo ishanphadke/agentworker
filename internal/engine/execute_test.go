@@ -1,0 +1,645 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// scripted is one queued outcome for a node.
+type scripted struct {
+	res Result
+	err error
+}
+
+// scriptRunner returns queued outcomes per node, so a test can make a node
+// fail twice and then succeed. A node with no script succeeds silently, and
+// a node that runs past its script repeats its last outcome, which is how
+// an always-failing node is expressed.
+type scriptRunner struct {
+	mu     sync.Mutex
+	script map[string][]scripted
+	calls  map[string]int
+}
+
+func newRunner() *scriptRunner {
+	return &scriptRunner{script: map[string][]scripted{}, calls: map[string]int{}}
+}
+
+func (r *scriptRunner) on(id string, outcomes ...scripted) *scriptRunner {
+	r.script[id] = outcomes
+	return r
+}
+
+func (r *scriptRunner) Run(ctx context.Context, n *Node, s *State) (Result, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	i := r.calls[n.ID]
+	r.calls[n.ID]++
+
+	seq, ok := r.script[n.ID]
+	if !ok || len(seq) == 0 {
+		return Result{}, nil
+	}
+	if i >= len(seq) {
+		i = len(seq) - 1
+	}
+	return seq[i].res, seq[i].err
+}
+
+func (r *scriptRunner) count(id string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls[id]
+}
+
+func mustGraph(t *testing.T, def string) *Graph {
+	t.Helper()
+	g, err := Load([]byte(def), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return g
+}
+
+func newExec(t *testing.T, def string, r Runner) (*Executor, *MemoryCheckpointer) {
+	t.Helper()
+	cp := NewMemoryCheckpointer()
+	return &Executor{Graph: mustGraph(t, def), Runner: r, Checkpointer: cp}, cp
+}
+
+const linearGraph = `
+version: v1
+name: linear
+entry: a
+state:
+  log: { type: array, reducer: append }
+nodes:
+  a: { kind: function, fn: step, routes: [next] }
+  b: { kind: function, fn: step, routes: [next] }
+  c: { kind: function, fn: step }
+edges:
+  a:
+    next: b
+  b:
+    next: c
+`
+
+func TestExecuteRunsToCompletion(t *testing.T) {
+	r := newRunner().
+		on("a", scripted{res: Result{Route: "next", Writes: Writes{"log": "a"}}}).
+		on("b", scripted{res: Result{Route: "next", Writes: Writes{"log": "b"}}}).
+		on("c", scripted{res: Result{Writes: Writes{"log": "c"}}})
+
+	e, cp := newExec(t, linearGraph, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("status = %v, want succeeded", final.Status)
+	}
+
+	log, _ := final.State.Get("log")
+	items, _ := log.([]any)
+	if len(items) != 3 || items[0] != "a" || items[2] != "c" {
+		t.Errorf("log = %v, want the three nodes in order", items)
+	}
+
+	saved, _ := cp.List(context.Background(), "t1")
+	if len(saved) < 3 {
+		t.Errorf("got %d checkpoints, want one per super-step plus the terminal one", len(saved))
+	}
+}
+
+func TestExecuteFollowsRoutes(t *testing.T) {
+	const def = `
+version: v1
+name: branch
+entry: pick
+state:
+  taken: string
+nodes:
+  pick: { kind: function, fn: choose, routes: [left, right] }
+  left: { kind: function, fn: l }
+  right: { kind: function, fn: r }
+edges:
+  pick:
+    left: left
+    right: right
+`
+	r := newRunner().
+		on("pick", scripted{res: Result{Route: "right"}}).
+		on("right", scripted{res: Result{Writes: Writes{"taken": "right"}}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, _ := final.State.Get("taken"); v != "right" {
+		t.Errorf("taken = %v, want right", v)
+	}
+	if r.count("left") != 0 {
+		t.Error("the untaken branch should not have run")
+	}
+}
+
+// Fan-out is the voting pattern. Every forked node observes the same input
+// state and their writes merge through the append reducer, so none is lost.
+func TestExecuteFanOutMergesEveryWrite(t *testing.T) {
+	const def = `
+version: v1
+name: vote
+entry: start
+state:
+  scores: { type: array, reducer: append }
+nodes:
+  start: { kind: function, fn: noop, routes: [go] }
+  a: { kind: model, model: fast, prompt: p }
+  b: { kind: model, model: fast, prompt: p }
+  c: { kind: model, model: fast, prompt: p }
+edges:
+  start:
+    go: [a, b, c]
+`
+	r := newRunner().
+		on("start", scripted{res: Result{Route: "go"}}).
+		on("a", scripted{res: Result{Writes: Writes{"scores": 1}}}).
+		on("b", scripted{res: Result{Writes: Writes{"scores": 2}}}).
+		on("c", scripted{res: Result{Writes: Writes{"scores": 3}}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	scores, _ := final.State.Get("scores")
+	items, _ := scores.([]any)
+	if len(items) != 3 {
+		t.Fatalf("scores = %v, want all three samples", items)
+	}
+}
+
+// Two nodes writing one replace channel in a step is the conflict the state
+// layer refuses, and the executor surfaces it rather than picking a winner.
+func TestExecuteSurfacesMergeConflicts(t *testing.T) {
+	const def = `
+version: v1
+name: clash
+entry: start
+state:
+  answer: string
+nodes:
+  start: { kind: function, fn: noop, routes: [go] }
+  a: { kind: model, model: fast, prompt: p }
+  b: { kind: model, model: fast, prompt: p }
+edges:
+  start:
+    go: [a, b]
+`
+	r := newRunner().
+		on("start", scripted{res: Result{Route: "go"}}).
+		on("a", scripted{res: Result{Writes: Writes{"answer": "from a"}}}).
+		on("b", scripted{res: Result{Writes: Writes{"answer": "from b"}}})
+
+	e, _ := newExec(t, def, r)
+	_, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("two writers on a replace channel should be an error")
+	}
+	if !strings.Contains(err.Error(), "replace reducer cannot combine") {
+		t.Errorf("want the merge conflict, got: %v", err)
+	}
+}
+
+// A crash costs only the step in flight. The process dies leaving a running
+// checkpoint, and the next Run picks up from it rather than from the entry.
+func TestExecuteResumesFromTheLastCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	g := mustGraph(t, linearGraph)
+
+	// What a process killed after finishing node a would have left behind.
+	state := NewState(g.Channels)
+	if err := state.Merge(g.Channels, map[string]Writes{"a": {"log": "a"}}); err != nil {
+		t.Fatalf("seeding state: %v", err)
+	}
+	if _, err := cp.Save(ctx, &Checkpoint{
+		ThreadID: "t1",
+		Status:   StatusRunning,
+		Node:     "a",
+		State:    state,
+		Next:     []string{"b"},
+		Attempts: map[string]int{},
+	}); err != nil {
+		t.Fatalf("seeding checkpoint: %v", err)
+	}
+
+	r := newRunner().
+		on("a", scripted{res: Result{Route: "next", Writes: Writes{"log": "a"}}}).
+		on("b", scripted{res: Result{Route: "next", Writes: Writes{"log": "b"}}}).
+		on("c", scripted{res: Result{Writes: Writes{"log": "c"}}})
+
+	e := &Executor{Graph: g, Runner: r, Checkpointer: cp}
+	final, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("status = %v, want succeeded", final.Status)
+	}
+	if r.count("a") != 0 {
+		t.Errorf("node a ran %d times on resume, want 0: its work was already checkpointed", r.count("a"))
+	}
+
+	log, _ := final.State.Get("log")
+	items, _ := log.([]any)
+	if len(items) != 3 || items[0] != "a" {
+		t.Errorf("log = %v, want a's checkpointed write plus b and c", items)
+	}
+}
+
+// A run that failed for a reason the graph could not handle stays failed.
+// Rewinding to an earlier checkpoint is the way back, not calling Run again.
+func TestExecuteDoesNotRestartAFinishedRun(t *testing.T) {
+	r := newRunner().on("b", scripted{err: errors.New("boom")})
+	e, _ := newExec(t, linearGraph, r)
+
+	if _, err := e.Run(context.Background(), "t1"); err == nil {
+		t.Fatal("the run should have failed at b")
+	}
+	before := r.count("a") + r.count("b")
+
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("a second Run on a failed thread should be a no-op: %v", err)
+	}
+	if final.Status != StatusFailed {
+		t.Errorf("status = %v, want it to stay failed", final.Status)
+	}
+	if got := r.count("a") + r.count("b"); got != before {
+		t.Errorf("nodes ran again: %d then %d", before, got)
+	}
+}
+
+// A transient failure inside one entry is invisible to the graph.
+func TestExecuteRetriesWithinAnEntry(t *testing.T) {
+	const def = `
+version: v1
+name: flaky
+entry: work
+nodes:
+  work:
+    kind: tool
+    tool: web_fetch
+    retry: { per_entry: 3, max_entries: 1 }
+`
+	r := newRunner().on("work",
+		scripted{err: errors.New("timeout")},
+		scripted{err: errors.New("timeout")},
+		scripted{res: Result{}},
+	)
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("two transient failures should be absorbed: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("status = %v, want succeeded", final.Status)
+	}
+	if r.count("work") != 3 {
+		t.Errorf("work ran %d times, want 3", r.count("work"))
+	}
+}
+
+// Once the retries in an entry are spent the node fails, and the error
+// route decides what happens next.
+func TestExecuteTakesTheErrorRoute(t *testing.T) {
+	const def = `
+version: v1
+name: recover
+entry: work
+state:
+  handled: string
+nodes:
+  work:
+    kind: tool
+    tool: web_fetch
+    retry: { per_entry: 2, max_entries: 1 }
+  cleanup: { kind: function, fn: notify }
+edges:
+  work:
+    error: cleanup
+`
+	r := newRunner().
+		on("work", scripted{err: errors.New("down")}).
+		on("cleanup", scripted{res: Result{Writes: Writes{"handled": "yes"}}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("the error route should have handled it: %v", err)
+	}
+	if v, _ := final.State.Get("handled"); v != "yes" {
+		t.Errorf("cleanup did not run, handled = %v", v)
+	}
+	if r.count("work") != 2 {
+		t.Errorf("work ran %d times, want its 2 per-entry attempts", r.count("work"))
+	}
+}
+
+// The ceiling from DESIGN.md: three retries per entry with three entries
+// allowed means a node runs at most nine times, even when the error route
+// leads straight back to it. A per-entry counter would reset here and spin
+// forever.
+func TestExecuteErrorRouteBackToSelfIsBounded(t *testing.T) {
+	const def = `
+version: v1
+name: backoff
+entry: work
+nodes:
+  work:
+    kind: tool
+    tool: web_fetch
+    retry: { per_entry: 3, max_entries: 3 }
+edges:
+  work:
+    error: work
+`
+	r := newRunner().on("work", scripted{err: errors.New("always down")})
+
+	e, _ := newExec(t, def, r)
+	_, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("a node that never succeeds should eventually fail the run")
+	}
+	if got := r.count("work"); got != 9 {
+		t.Errorf("work ran %d times, want the 3x3 ceiling of 9", got)
+	}
+}
+
+func TestExecuteFailsWithoutAnErrorRoute(t *testing.T) {
+	r := newRunner().on("b", scripted{err: errors.New("boom")})
+
+	e, cp := newExec(t, linearGraph, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("a failing node with no error route should fail the run")
+	}
+	if !strings.Contains(err.Error(), "no error route") {
+		t.Errorf("want the missing-route explanation, got: %v", err)
+	}
+	if final == nil || final.Status != StatusFailed {
+		t.Fatalf("want a saved failed checkpoint, got %v", final)
+	}
+
+	// The checkpoints survive, because a failure is when someone wants to
+	// rewind and look.
+	saved, _ := cp.List(context.Background(), "t1")
+	if len(saved) == 0 {
+		t.Error("a failed run should keep its checkpoints")
+	}
+}
+
+// An agent loop checkpoints every step, so a crash forty tool calls in
+// resumes at the last one rather than the top of the loop.
+func TestExecuteCheckpointsEveryAgentStep(t *testing.T) {
+	const def = `
+version: v1
+name: agentic
+entry: work
+state:
+  log: { type: array, reducer: append }
+nodes:
+  work:
+    kind: agent
+    model: smart
+    budget: { tokens: 1000 }
+`
+	r := newRunner().on("work",
+		scripted{res: Result{More: true, Writes: Writes{"log": "step1"}}},
+		scripted{res: Result{More: true, Writes: Writes{"log": "step2"}}},
+		scripted{res: Result{Writes: Writes{"log": "done"}}},
+	)
+
+	e, cp := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("status = %v, want succeeded", final.Status)
+	}
+
+	saved, _ := cp.List(context.Background(), "t1")
+	var inner int
+	for _, c := range saved {
+		if c.Depth == 1 && c.Node == "work" {
+			inner++
+		}
+	}
+	if inner < 2 {
+		t.Errorf("got %d inner checkpoints, want one per agent iteration", inner)
+	}
+
+	log, _ := final.State.Get("log")
+	if items, _ := log.([]any); len(items) != 3 {
+		t.Errorf("log = %v, want every iteration's write", items)
+	}
+}
+
+// A human node stops the run and waits, and both a planned pause and a
+// permission ask land in the same place.
+func TestExecuteParksOnAHumanNode(t *testing.T) {
+	const def = `
+version: v1
+name: review
+entry: draft
+state:
+  verdict: string
+nodes:
+  draft: { kind: function, fn: write, routes: [done] }
+  review: { kind: human, prompt: Approve this? , routes: [ok] }
+  publish: { kind: function, fn: publish }
+edges:
+  draft:
+    done: review
+  review:
+    ok: publish
+`
+	r := newRunner().on("draft", scripted{res: Result{Route: "done"}})
+
+	e, _ := newExec(t, def, r)
+	parked, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != StatusAwaitingApproval {
+		t.Fatalf("status = %v, want awaiting_approval", parked.Status)
+	}
+	if parked.Node != "review" {
+		t.Errorf("parked on %q, want review", parked.Node)
+	}
+	if r.count("publish") != 0 {
+		t.Error("publish should not run before approval")
+	}
+
+	// Running again while parked changes nothing.
+	again, err := e.Run(context.Background(), "t1")
+	if err != nil || again.Status != StatusAwaitingApproval {
+		t.Fatalf("a parked run should stay parked, got %v, %v", again.Status, err)
+	}
+
+	if _, err := e.Approve(context.Background(), "t1", Writes{"verdict": "approved"}); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("run after approval: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("status = %v, want succeeded", final.Status)
+	}
+	if v, _ := final.State.Get("verdict"); v != "approved" {
+		t.Errorf("verdict = %v, want the human's write", v)
+	}
+	if r.count("publish") != 1 {
+		t.Errorf("publish ran %d times after approval, want 1", r.count("publish"))
+	}
+}
+
+func TestApproveRejectsARunThatIsNotWaiting(t *testing.T) {
+	r := newRunner()
+	e, _ := newExec(t, linearGraph, r)
+	if _, err := e.Run(context.Background(), "t1"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	_, err := e.Approve(context.Background(), "t1", nil)
+	if err == nil || !strings.Contains(err.Error(), "not waiting for approval") {
+		t.Errorf("approving a finished run should be refused, got: %v", err)
+	}
+}
+
+// A cycle whose counter never advances spends no tokens, so no budget
+// catches it. The step ceiling does.
+func TestExecuteStopsAnEndlessCycle(t *testing.T) {
+	const def = `
+version: v1
+name: spin
+entry: a
+nodes:
+  a: { kind: function, fn: noop, routes: [again] }
+edges:
+  a:
+    again: a
+`
+	r := newRunner().on("a", scripted{res: Result{Route: "again"}})
+
+	e, _ := newExec(t, def, r)
+	e.MaxSteps = 25
+
+	_, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("an endless cycle should be stopped")
+	}
+	if !strings.Contains(err.Error(), "super-steps") {
+		t.Errorf("want the step ceiling, got: %v", err)
+	}
+	if r.count("a") > 30 {
+		t.Errorf("node ran %d times, the ceiling should have stopped it near 25", r.count("a"))
+	}
+}
+
+// Cancelling keeps the checkpoints, because cancelling usually means
+// something looked wrong and forking from an earlier step is the point.
+func TestExecuteCancellationIsRecoverable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	r := newRunner()
+	r.on("a", scripted{res: Result{Route: "next"}})
+	r.on("b", scripted{res: Result{Route: "next"}})
+
+	e, cp := newExec(t, linearGraph, r)
+
+	// Cancel once the run is under way.
+	cancelled := &cancellingRunner{inner: r, cancel: cancel, after: "a"}
+	e.Runner = cancelled
+
+	final, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("cancellation should stop cleanly, got: %v", err)
+	}
+	if final.Status != StatusCancelled {
+		t.Errorf("status = %v, want cancelled", final.Status)
+	}
+	if !final.Status.Failure() {
+		t.Error("cancelled should count as a failure for retention")
+	}
+
+	saved, _ := cp.List(context.Background(), "t1")
+	if len(saved) == 0 {
+		t.Error("a cancelled run should keep its checkpoints for forking")
+	}
+}
+
+// cancellingRunner cancels the context after a named node runs, which is
+// how the test interrupts a run mid-flight.
+type cancellingRunner struct {
+	inner  Runner
+	cancel context.CancelFunc
+	after  string
+}
+
+func (c *cancellingRunner) Run(ctx context.Context, n *Node, s *State) (Result, error) {
+	res, err := c.inner.Run(ctx, n, s)
+	if n.ID == c.after {
+		c.cancel()
+	}
+	return res, err
+}
+
+func TestExecuteRequiresItsCollaborators(t *testing.T) {
+	if _, err := (&Executor{}).Run(context.Background(), "t1"); err == nil {
+		t.Error("an executor with no graph should refuse")
+	}
+	e, _ := newExec(t, linearGraph, newRunner())
+	if _, err := e.Run(context.Background(), ""); err == nil {
+		t.Error("a run with no thread id should refuse")
+	}
+}
+
+// A node with one way out need not name it, which keeps simple graphs from
+// repeating themselves.
+func TestExecuteTakesTheSoleRouteWhenNoneIsNamed(t *testing.T) {
+	const def = `
+version: v1
+name: implicit
+entry: a
+state:
+  seen: string
+nodes:
+  a: { kind: function, fn: f, routes: [next] }
+  b: { kind: function, fn: g }
+edges:
+  a:
+    next: b
+`
+	r := newRunner().
+		on("a", scripted{res: Result{}}).
+		on("b", scripted{res: Result{Writes: Writes{"seen": "b"}}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, _ := final.State.Get("seen"); v != "b" {
+		t.Errorf("the sole route should have been taken, seen = %v", v)
+	}
+}

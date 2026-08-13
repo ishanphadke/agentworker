@@ -1,0 +1,392 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+)
+
+// DefaultMaxSteps bounds how many super-steps one run may take. A cycle
+// with a counter is how the format expresses a loop, so a graph whose
+// counter never advances would otherwise spin forever without spending
+// tokens, which no budget catches.
+const DefaultMaxSteps = 1000
+
+// Runner executes one node. Implementations live outside the engine, which
+// is what lets the executor be tested with stubs and no model calls.
+//
+// A Runner receives the state as it stood at the start of the super-step
+// and returns what the node wrote. It must not mutate the state it is
+// given, because every node in a step sees the same input.
+type Runner interface {
+	Run(ctx context.Context, n *Node, s *State) (Result, error)
+}
+
+// RunnerFunc adapts a function to Runner.
+type RunnerFunc func(ctx context.Context, n *Node, s *State) (Result, error)
+
+func (f RunnerFunc) Run(ctx context.Context, n *Node, s *State) (Result, error) {
+	return f(ctx, n, s)
+}
+
+// Result is what one node produced.
+type Result struct {
+	// Writes are the channel updates, merged through each channel's
+	// reducer once every node in the step has run.
+	Writes Writes
+
+	// Route is the label the node emitted. A node with one way out may
+	// leave it empty, and the executor takes the sole route.
+	Route string
+
+	// More reports that the node has not finished. An agent loop returns
+	// it between iterations so the executor checkpoints every step rather
+	// than only when the whole loop ends. The node stays active and runs
+	// again in the next super-step.
+	More bool
+}
+
+// Executor runs a graph to a terminal state.
+type Executor struct {
+	Graph        *Graph
+	Runner       Runner
+	Checkpointer Checkpointer
+
+	// MaxSteps overrides DefaultMaxSteps when set.
+	MaxSteps int
+}
+
+// Run executes a thread until it reaches a terminal state or parks waiting
+// for a person, and returns the last checkpoint written.
+//
+// A thread with no checkpoints starts at the graph's entry node. One with
+// checkpoints resumes from the newest, which is what makes a crash cost
+// only the step that was in flight. Calling Run on a thread that has
+// already finished returns its final checkpoint without doing anything.
+//
+// Nodes in a super-step all observe the state as it stood at the start of
+// that step, and their writes merge together at the end. They run
+// sequentially here, since the observable semantics come from that merge
+// barrier rather than from real concurrency, and running them in parallel
+// later changes nothing a graph can detect.
+func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error) {
+	if e.Graph == nil || e.Runner == nil || e.Checkpointer == nil {
+		return nil, errors.New("executor needs a graph, a runner, and a checkpointer")
+	}
+	if threadID == "" {
+		return nil, errors.New("run needs a thread id")
+	}
+
+	cur, err := e.start(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	if cur.Status.Terminal() || cur.Status == StatusAwaitingApproval {
+		return cur, nil
+	}
+
+	maxSteps := e.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = DefaultMaxSteps
+	}
+
+	for steps := 0; ; steps++ {
+		if err := ctx.Err(); err != nil {
+			// A cancelled run keeps its checkpoints, because cancelling
+			// usually means something looked wrong and forking from an
+			// earlier step is the point.
+			return e.finish(context.WithoutCancel(ctx), cur, StatusCancelled)
+		}
+		if len(cur.Next) == 0 {
+			return e.finish(ctx, cur, StatusSucceeded)
+		}
+		if steps >= maxSteps {
+			return e.fail(ctx, cur, fmt.Errorf("run exceeded %d super-steps, which usually means a cycle whose counter never advances", maxSteps))
+		}
+
+		// A human node parks the run rather than being executed. Both a
+		// planned pause and a permission ask land in the same inbox, so
+		// this is the only place the executor stops for a person.
+		if parked := e.parkedOn(cur.Next); parked != "" {
+			cur.Status = StatusAwaitingApproval
+			cur.Node = parked
+			return e.Checkpointer.Save(ctx, cur)
+		}
+
+		next, err := e.step(ctx, cur)
+		if err != nil {
+			// Cancellation surfaces as a step error, since the store
+			// refuses writes on a dead context. It is not a failure of
+			// the graph, so it keeps its own status.
+			if ctx.Err() != nil {
+				return e.finish(context.WithoutCancel(ctx), cur, StatusCancelled)
+			}
+			return e.fail(ctx, cur, err)
+		}
+		cur = next
+	}
+}
+
+// start returns the checkpoint a run continues from, creating the first one
+// when the thread is new.
+func (e *Executor) start(ctx context.Context, threadID string) (*Checkpoint, error) {
+	latest, err := e.Checkpointer.Latest(ctx, threadID)
+	if err == nil {
+		return latest, nil
+	}
+	if !errors.Is(err, ErrNoCheckpoint) {
+		return nil, err
+	}
+
+	if _, ok := e.Graph.Node(e.Graph.Entry); !ok {
+		return nil, fmt.Errorf("entry node %q does not exist", e.Graph.Entry)
+	}
+	return &Checkpoint{
+		ThreadID: threadID,
+		Status:   StatusRunning,
+		State:    NewState(e.Graph.Channels),
+		Next:     []string{e.Graph.Entry},
+		Attempts: map[string]int{},
+	}, nil
+}
+
+// step runs one super-step and saves the checkpoint that results.
+func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, error) {
+	state := cur.State.Clone()
+	attempts := cloneAttempts(cur.Attempts)
+
+	writes := map[string]Writes{}
+	routes := map[string]string{}
+	continuing := map[string]bool{}
+
+	for _, id := range cur.Next {
+		n, ok := e.Graph.Node(id)
+		if !ok {
+			return nil, fmt.Errorf("node %q does not exist", id)
+		}
+
+		res, err := e.runNode(ctx, n, cur.State, attempts)
+		if err != nil {
+			// The node is out of attempts. Its error route decides what
+			// happens next, and a node without one fails the run.
+			if !e.hasErrorRoute(id) {
+				return nil, fmt.Errorf("node %q failed with no error route: %w", id, err)
+			}
+			routes[id] = ErrorRoute
+			continue
+		}
+
+		if len(res.Writes) > 0 {
+			writes[id] = res.Writes
+		}
+		if res.More {
+			continuing[id] = true
+			continue
+		}
+		routes[id] = res.Route
+	}
+
+	if err := state.Merge(e.Graph.Channels, writes); err != nil {
+		return nil, err
+	}
+
+	next, err := e.advance(cur.Next, routes, continuing)
+	if err != nil {
+		return nil, err
+	}
+
+	out := &Checkpoint{
+		ThreadID: cur.ThreadID,
+		Status:   StatusRunning,
+		State:    state,
+		Next:     next,
+		Attempts: attempts,
+	}
+	// Depth marks a checkpoint written inside a node rather than between
+	// them, which is what lets the dashboard collapse a long agent loop
+	// under its node and lets rewind address graph steps by name.
+	if len(cur.Next) == 1 && continuing[cur.Next[0]] {
+		out.Node = cur.Next[0]
+		out.Depth = 1
+	} else if len(cur.Next) == 1 {
+		out.Node = cur.Next[0]
+	}
+
+	return e.Checkpointer.Save(ctx, out)
+}
+
+// runNode runs one node, retrying inside the entry until it succeeds or the
+// node's run-scoped ceiling is spent.
+//
+// Only failures draw down the budget. A node that succeeds costs nothing,
+// which is what lets an agent iterate and a cycle revisit a node without
+// tripping a retry ceiling that exists for failures. The budget is scoped
+// to the run rather than the entry, so an error route leading back to the
+// node cannot reset it.
+func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[string]int) (Result, error) {
+	ceiling := n.Retry.Attempts()
+	if ceiling < 1 {
+		ceiling = 1
+	}
+	perEntry := n.Retry.PerEntry
+	if perEntry < 1 {
+		perEntry = 1
+	}
+
+	var lastErr error
+	for try := 0; try < perEntry; try++ {
+		if attempts[n.ID] >= ceiling {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("node %q has used all %d failed attempts allowed in this run", n.ID, ceiling)
+			}
+			return Result{}, lastErr
+		}
+
+		res, err := e.Runner.Run(ctx, n, s)
+		if err == nil {
+			return res, nil
+		}
+		attempts[n.ID]++
+		lastErr = err
+	}
+	return Result{}, fmt.Errorf("node %q failed %d times in one entry: %w", n.ID, perEntry, lastErr)
+}
+
+// advance computes the nodes active in the next super-step.
+func (e *Executor) advance(ran []string, routes map[string]string, continuing map[string]bool) ([]string, error) {
+	seen := map[string]bool{}
+	var next []string
+	add := func(id string) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		next = append(next, id)
+	}
+
+	for _, id := range ran {
+		if continuing[id] {
+			add(id)
+			continue
+		}
+
+		label, ok := routes[id]
+		if !ok {
+			continue
+		}
+
+		edge, hasEdge := e.Graph.Edge(id)
+		if !hasEdge {
+			// No outgoing edge means this branch of the graph is done.
+			continue
+		}
+
+		// A node with one way out may leave the label empty rather than
+		// naming its only route.
+		if label == "" {
+			if len(edge.Routes) != 1 {
+				return nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(edge.Routes))
+			}
+			for only := range edge.Routes {
+				label = only
+			}
+		}
+
+		targets, ok := edge.Targets(label)
+		if !ok {
+			return nil, fmt.Errorf("node %q emitted route %q, which has no edge", id, label)
+		}
+		for _, t := range targets {
+			add(t)
+		}
+	}
+
+	sort.Strings(next)
+	return next, nil
+}
+
+// parkedOn returns the first human node among the active set, which is
+// where the run stops and waits for a person.
+func (e *Executor) parkedOn(active []string) string {
+	for _, id := range active {
+		if n, ok := e.Graph.Node(id); ok && n.Kind == KindHuman {
+			return id
+		}
+	}
+	return ""
+}
+
+func (e *Executor) hasErrorRoute(id string) bool {
+	edge, ok := e.Graph.Edge(id)
+	if !ok {
+		return false
+	}
+	targets, ok := edge.Targets(ErrorRoute)
+	return ok && len(targets) > 0
+}
+
+// finish writes the terminal checkpoint for a run.
+func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus) (*Checkpoint, error) {
+	out := cur.Clone()
+	out.Status = status
+	out.Next = nil
+	return e.Checkpointer.Save(ctx, out)
+}
+
+// fail records a failed run and returns the error alongside the checkpoint,
+// so a caller can both see what went wrong and rewind to it.
+func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Checkpoint, error) {
+	out := cur.Clone()
+	out.Status = StatusFailed
+	out.Next = nil
+	saved, err := e.Checkpointer.Save(ctx, out)
+	if err != nil {
+		return nil, errors.Join(cause, err)
+	}
+	return saved, cause
+}
+
+// Approve records a person's decision on a parked run and clears the way
+// for the next call to Run. Writes are the values the human supplied, which
+// may be empty when the decision is a plain yes.
+//
+// A run that is not waiting for anyone is left alone.
+func (e *Executor) Approve(ctx context.Context, threadID string, writes Writes) (*Checkpoint, error) {
+	cur, err := e.Checkpointer.Latest(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	if cur.Status != StatusAwaitingApproval {
+		return nil, fmt.Errorf("thread %q is %s, not waiting for approval", threadID, cur.Status)
+	}
+
+	state := cur.State.Clone()
+	if len(writes) > 0 {
+		if err := state.Merge(e.Graph.Channels, map[string]Writes{cur.Node: writes}); err != nil {
+			return nil, err
+		}
+	}
+
+	next, err := e.advance(cur.Next, map[string]string{cur.Node: ""}, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return e.Checkpointer.Save(ctx, &Checkpoint{
+		ThreadID: threadID,
+		Status:   StatusRunning,
+		Node:     cur.Node,
+		State:    state,
+		Next:     next,
+		Attempts: cloneAttempts(cur.Attempts),
+	})
+}
+
+func cloneAttempts(in map[string]int) map[string]int {
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}

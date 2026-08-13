@@ -92,10 +92,11 @@ type Checkpoint struct {
 	// terminal checkpoint.
 	Next []string
 
-	// Attempts counts how many times each node has run in this thread.
-	// It lives here rather than in State because the retry ceiling is
-	// scoped to the run, and an error route leading back to a node must
-	// not reset it.
+	// Attempts counts the failed runs of each node in this thread. It
+	// lives here rather than in State because the retry ceiling is scoped
+	// to the run, and an error route leading back to a node must not reset
+	// it. Successful runs cost nothing, so a node an agent loop or a cycle
+	// visits repeatedly does not exhaust a budget meant for failures.
 	Attempts map[string]int
 
 	CreatedAt time.Time
