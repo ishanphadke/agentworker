@@ -192,7 +192,7 @@
             "type": "object",
             "required": ["tokens"],
             "additionalProperties": false,
-            "description": "Required, not optional. Exhausting it is a failure, not a completion.",
+            "description": "Required to provide a signal to optimize the prompt or avoid endless loops. Exhausting it is a failure, not a completion.",
             "properties": {
               "tokens": {
                 "type": "integer",
