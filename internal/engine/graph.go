@@ -231,11 +231,36 @@ type Node struct {
 }
 
 // Edge maps the route labels one node emits onto the nodes they lead to.
-// Routes is keyed by label. The reserved label "error" is where a node goes
-// once its retries are spent.
+// Routes is keyed by label.
+//
+// A label may name several targets, and all of them activate together in
+// the next super-step. That is how fan-out is expressed: a single target is
+// a branch, and several targets are a fork. Without the slice a route label
+// could only ever switch between paths, which would leave parallelism
+// inexpressible.
+//
+// The reserved label "error" is where a node goes once its retries are
+// spent.
 type Edge struct {
 	From   string
-	Routes map[string]string
+	Routes map[string][]string
+}
+
+// Targets returns the nodes a label leads to.
+func (e Edge) Targets(label string) ([]string, bool) {
+	t, ok := e.Routes[label]
+	return t, ok
+}
+
+// FansOut reports whether any label activates more than one node, which
+// means the graph has a parallel super-step.
+func (e Edge) FansOut() bool {
+	for _, targets := range e.Routes {
+		if len(targets) > 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // ErrorRoute is the reserved label a node takes when its retries are spent.

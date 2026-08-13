@@ -172,7 +172,10 @@ func testGraph() *Graph {
 			{ID: "publish", Kind: KindTool, Tool: &ToolNode{Tool: "web_fetch"}},
 		},
 		Edges: []Edge{
-			{From: "check", Routes: map[string]string{"ok": "publish", ErrorRoute: "publish"}},
+			{From: "check", Routes: map[string][]string{
+				"ok":       {"publish"},
+				ErrorRoute: {"publish"},
+			}},
 		},
 		Retention: DefaultRetention(),
 	}
@@ -198,11 +201,37 @@ func TestGraphLookups(t *testing.T) {
 	}
 
 	e, ok := g.Edge("check")
-	if !ok || e.Routes["ok"] != "publish" {
+	if !ok || len(e.Routes["ok"]) != 1 || e.Routes["ok"][0] != "publish" {
 		t.Fatalf("Edge(check) = %v, %v", e, ok)
 	}
 	if _, ok := g.Edge("publish"); ok {
 		t.Error("Edge should report nodes with no outgoing edge")
+	}
+}
+
+// A label naming several targets is how the format expresses fan-out. One
+// target is a branch, several are a fork that runs in one super-step.
+func TestEdgeFanOut(t *testing.T) {
+	branch := Edge{From: "route", Routes: map[string][]string{
+		"simple": {"small_model"},
+		"hard":   {"big_model"},
+	}}
+	if branch.FansOut() {
+		t.Error("one target per label is a branch, not a fork")
+	}
+
+	fork := Edge{From: "start", Routes: map[string][]string{
+		"go": {"sample_a", "sample_b", "sample_c"},
+	}}
+	if !fork.FansOut() {
+		t.Error("a label with several targets is a fork")
+	}
+	targets, ok := fork.Targets("go")
+	if !ok || len(targets) != 3 {
+		t.Fatalf("Targets(go) = %v, %v, want 3 targets", targets, ok)
+	}
+	if _, ok := fork.Targets("missing"); ok {
+		t.Error("Targets should report an undeclared label")
 	}
 }
 
