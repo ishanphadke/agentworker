@@ -1,0 +1,399 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	_ "modernc.org/sqlite"
+)
+
+// SQLiteCheckpointer stores checkpoints in one SQLite file, which is the
+// local-first default. It is the durable counterpart to
+// MemoryCheckpointer, and the two are held to the same behaviour by a
+// shared conformance suite.
+//
+// Channel values are stored content-addressed rather than inline with each
+// checkpoint. A step that touches one channel writes one new value, and
+// every channel it left alone still points at the value already there.
+// Without that, checkpointing every agent step would rewrite the whole of
+// state each time, and the file would grow with the square of a run's
+// length rather than its size.
+//
+// Note what this does not fix. A channel that grows on every step, such as
+// an append-only message list, has a different value at every version, so
+// each one is stored in full. Bounding that needs delta storage for append
+// channels, which the design defers until storage becomes a real
+// complaint. Retention already prunes the common case.
+type SQLiteCheckpointer struct {
+	db *sql.DB
+}
+
+var _ Checkpointer = (*SQLiteCheckpointer)(nil)
+
+// OpenSQLite opens or creates a checkpoint store at path. Pass ":memory:"
+// for a throwaway store.
+//
+// WAL is enabled so the daemon can checkpoint a running graph while the
+// server reads sessions for the dashboard. SQLite still serializes
+// writers, and busy_timeout means the loser waits rather than failing.
+func OpenSQLite(path string) (*SQLiteCheckpointer, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", path, err)
+	}
+
+	pragmas := []string{
+		"PRAGMA journal_mode = WAL",
+		"PRAGMA busy_timeout = 5000",
+		"PRAGMA foreign_keys = ON",
+		"PRAGMA synchronous = NORMAL",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+	}
+
+	if _, err := db.Exec(schemaSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("creating schema: %w", err)
+	}
+	return &SQLiteCheckpointer{db: db}, nil
+}
+
+// Close releases the underlying database.
+func (s *SQLiteCheckpointer) Close() error { return s.db.Close() }
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS checkpoints (
+	thread_id  TEXT    NOT NULL,
+	seq        INTEGER NOT NULL,
+	node       TEXT    NOT NULL DEFAULT '',
+	depth      INTEGER NOT NULL DEFAULT 0,
+	status     INTEGER NOT NULL,
+	next       TEXT    NOT NULL DEFAULT '[]',
+	attempts   TEXT    NOT NULL DEFAULT '{}',
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (thread_id, seq)
+);
+
+-- Values are keyed by the hash of their contents, so a channel that did
+-- not change between steps is stored once and referenced twice.
+CREATE TABLE IF NOT EXISTS channel_values (
+	hash  TEXT PRIMARY KEY,
+	value BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoint_channels (
+	thread_id TEXT NOT NULL,
+	seq       INTEGER NOT NULL,
+	channel   TEXT NOT NULL,
+	hash      TEXT NOT NULL REFERENCES channel_values(hash),
+	PRIMARY KEY (thread_id, seq, channel)
+);
+
+CREATE INDEX IF NOT EXISTS checkpoint_channels_hash ON checkpoint_channels(hash);
+`
+
+func (s *SQLiteCheckpointer) Save(ctx context.Context, c *Checkpoint) (*Checkpoint, error) {
+	if c.ThreadID == "" {
+		return nil, errors.New("checkpoint has no thread id")
+	}
+
+	stored := c.Clone()
+	if stored.CreatedAt.IsZero() {
+		stored.CreatedAt = nowFunc()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	// The store assigns the sequence number inside the transaction, so two
+	// writers on one thread cannot land on the same one.
+	var next sql.NullInt64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT MAX(seq) FROM checkpoints WHERE thread_id = ?`, stored.ThreadID).Scan(&next); err != nil {
+		return nil, err
+	}
+	stored.Seq = 0
+	if next.Valid {
+		stored.Seq = int(next.Int64) + 1
+	}
+
+	nextJSON, err := json.Marshal(stored.Next)
+	if err != nil {
+		return nil, err
+	}
+	attemptsJSON, err := json.Marshal(stored.Attempts)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO checkpoints (thread_id, seq, node, depth, status, next, attempts, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		stored.ThreadID, stored.Seq, stored.Node, stored.Depth, int(stored.Status),
+		string(nextJSON), string(attemptsJSON), stored.CreatedAt.UnixNano()); err != nil {
+		return nil, err
+	}
+
+	if stored.State != nil {
+		for name, value := range stored.State.values {
+			encoded, err := json.Marshal(value)
+			if err != nil {
+				return nil, fmt.Errorf("encoding channel %q: %w", name, err)
+			}
+			sum := sha256.Sum256(encoded)
+			hash := hex.EncodeToString(sum[:])
+
+			// An unchanged channel already has its value here, so this
+			// write is a no-op and costs nothing.
+			if _, err := tx.ExecContext(ctx,
+				`INSERT OR IGNORE INTO channel_values (hash, value) VALUES (?, ?)`, hash, encoded); err != nil {
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO checkpoint_channels (thread_id, seq, channel, hash) VALUES (?, ?, ?, ?)`,
+				stored.ThreadID, stored.Seq, name, hash); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return stored.Clone(), nil
+}
+
+func (s *SQLiteCheckpointer) Latest(ctx context.Context, threadID string) (*Checkpoint, error) {
+	var seq int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT MAX(seq) FROM checkpoints WHERE thread_id = ?`, threadID).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %q", ErrNoCheckpoint, threadID)
+	}
+	if err != nil {
+		// MAX over no rows yields NULL, which will not scan into an int.
+		return nil, fmt.Errorf("%w: %q", ErrNoCheckpoint, threadID)
+	}
+	return s.Get(ctx, threadID, seq)
+}
+
+func (s *SQLiteCheckpointer) Get(ctx context.Context, threadID string, seq int) (*Checkpoint, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT node, depth, status, next, attempts, created_at
+		 FROM checkpoints WHERE thread_id = ? AND seq = ?`, threadID, seq)
+
+	c, err := scanCheckpoint(row, threadID, seq)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.loadState(ctx, c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (s *SQLiteCheckpointer) List(ctx context.Context, threadID string) ([]*Checkpoint, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT seq, node, depth, status, next, attempts, created_at
+		 FROM checkpoints WHERE thread_id = ? ORDER BY seq`, threadID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Checkpoint
+	for rows.Next() {
+		var (
+			c                      Checkpoint
+			nextJSON, attemptsJSON string
+			createdAt              int64
+			status                 int
+		)
+		if err := rows.Scan(&c.Seq, &c.Node, &c.Depth, &status, &nextJSON, &attemptsJSON, &createdAt); err != nil {
+			return nil, err
+		}
+		c.ThreadID = threadID
+		c.Status = RunStatus(status)
+		c.CreatedAt = timeFromUnixNano(createdAt)
+		if err := decodeInto(nextJSON, &c.Next); err != nil {
+			return nil, err
+		}
+		if err := decodeInto(attemptsJSON, &c.Attempts); err != nil {
+			return nil, err
+		}
+		out = append(out, &c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, c := range out {
+		if err := s.loadState(ctx, c); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *SQLiteCheckpointer) Prune(ctx context.Context, threadID string, keep []int) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	keeping := make(map[int]bool, len(keep))
+	for _, s := range keep {
+		keeping[s] = true
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT seq FROM checkpoints WHERE thread_id = ?`, threadID)
+	if err != nil {
+		return 0, err
+	}
+	var doomed []int
+	for rows.Next() {
+		var seq int
+		if err := rows.Scan(&seq); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if !keeping[seq] {
+			doomed = append(doomed, seq)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	for _, seq := range doomed {
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM checkpoint_channels WHERE thread_id = ? AND seq = ?`, threadID, seq); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM checkpoints WHERE thread_id = ? AND seq = ?`, threadID, seq); err != nil {
+			return 0, err
+		}
+	}
+
+	// A value nothing references any more is dead weight. Content
+	// addressing means it may still be referenced by a checkpoint that
+	// survived, so this cannot delete by checkpoint alone.
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM channel_values
+		 WHERE hash NOT IN (SELECT hash FROM checkpoint_channels)`); err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(doomed), nil
+}
+
+func (s *SQLiteCheckpointer) Threads(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT DISTINCT thread_id FROM checkpoints ORDER BY thread_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// loadState fills in a checkpoint's channels from the content-addressed
+// store.
+func (s *SQLiteCheckpointer) loadState(ctx context.Context, c *Checkpoint) error {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT cc.channel, cv.value
+		 FROM checkpoint_channels cc
+		 JOIN channel_values cv ON cv.hash = cc.hash
+		 WHERE cc.thread_id = ? AND cc.seq = ?`, c.ThreadID, c.Seq)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	values := map[string]any{}
+	for rows.Next() {
+		var (
+			name string
+			raw  []byte
+		)
+		if err := rows.Scan(&name, &raw); err != nil {
+			return err
+		}
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return fmt.Errorf("decoding channel %q: %w", name, err)
+		}
+		values[name] = v
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	if len(values) == 0 {
+		return nil
+	}
+	c.State = &State{values: values}
+	return nil
+}
+
+func scanCheckpoint(row *sql.Row, threadID string, seq int) (*Checkpoint, error) {
+	var (
+		c                      Checkpoint
+		nextJSON, attemptsJSON string
+		createdAt              int64
+		status                 int
+	)
+	err := row.Scan(&c.Node, &c.Depth, &status, &nextJSON, &attemptsJSON, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %q step %d", ErrNoCheckpoint, threadID, seq)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	c.ThreadID = threadID
+	c.Seq = seq
+	c.Status = RunStatus(status)
+	c.CreatedAt = timeFromUnixNano(createdAt)
+	if err := decodeInto(nextJSON, &c.Next); err != nil {
+		return nil, err
+	}
+	if err := decodeInto(attemptsJSON, &c.Attempts); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func decodeInto(raw string, dst any) error {
+	if raw == "" {
+		return nil
+	}
+	return json.Unmarshal([]byte(raw), dst)
+}

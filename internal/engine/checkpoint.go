@@ -182,9 +182,18 @@ func (m *MemoryCheckpointer) Save(ctx context.Context, c *Checkpoint) (*Checkpoi
 	defer m.mu.Unlock()
 
 	stored := c.Clone()
-	stored.Seq = len(m.threads[c.ThreadID])
+	// One past the highest sequence in use, rather than the count. After
+	// retention prunes a thread down to its last checkpoint, a count would
+	// hand out a number that step already holds, and Latest would start
+	// returning something other than the newest.
+	stored.Seq = 0
+	for _, existing := range m.threads[c.ThreadID] {
+		if existing.Seq >= stored.Seq {
+			stored.Seq = existing.Seq + 1
+		}
+	}
 	if stored.CreatedAt.IsZero() {
-		stored.CreatedAt = time.Now()
+		stored.CreatedAt = nowFunc()
 	}
 	m.threads[c.ThreadID] = append(m.threads[c.ThreadID], stored)
 
@@ -273,4 +282,16 @@ func (m *MemoryCheckpointer) Threads(ctx context.Context) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// nowFunc is the clock the stores use, replaceable in tests.
+var nowFunc = time.Now
+
+// timeFromUnixNano converts a stored timestamp back to a Time, mapping zero
+// to the zero Time rather than to the epoch.
+func timeFromUnixNano(n int64) time.Time {
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
 }
