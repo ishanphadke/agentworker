@@ -67,7 +67,7 @@ retention:
 `
 
 func TestLoadFullDefinition(t *testing.T) {
-	g, err := Load([]byte(fullDefinition))
+	g, err := parse([]byte(fullDefinition))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestLoadFullDefinition(t *testing.T) {
 // Document order has to survive loading, because the file the user wrote
 // must round-trip without reordering.
 func TestLoadPreservesDocumentOrder(t *testing.T) {
-	g, err := Load([]byte(fullDefinition))
+	g, err := parse([]byte(fullDefinition))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -164,7 +164,7 @@ edges:
   start:
     go: [a, b, c]
 `
-	g, err := Load([]byte(def))
+	g, err := parse([]byte(def))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -185,7 +185,7 @@ entry: n
 nodes:
   n: { kind: function, fn: noop }
 `
-	g, err := Load([]byte(def))
+	g, err := parse([]byte(def))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -252,7 +252,7 @@ func TestLoadErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Load([]byte(tt.def))
+			_, err := parse([]byte(tt.def))
 			if err == nil {
 				t.Fatalf("expected an error containing %q", tt.wantErr)
 			}
@@ -278,7 +278,7 @@ nodes:
 retention:
   on_failure: burn_it
 `
-	_, err := Load([]byte(def))
+	_, err := parse([]byte(def))
 	if err == nil {
 		t.Fatal("expected errors")
 	}
@@ -336,7 +336,7 @@ entry: n
 nodes:
   n: { kind: human, prompt: Approve? }
 `
-	g, err := Load([]byte(def))
+	g, err := parse([]byte(def))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}

@@ -36,8 +36,16 @@ const MaxInlineDepth = 10
 // untouched by composition because none of them ever sees a subgraph.
 //
 // Inline is a no-op on a graph with no subgraph nodes, and it does not
-// modify its argument.
+// modify its argument. r may be nil for such a graph, since nothing needs
+// resolving. A graph that does name subgraphs gets an error rather than a
+// panic.
+//
+// Load calls this in the right place. Reach for it directly only when
+// inspecting the stages separately.
 func Inline(g *Graph, r Resolver) (*Graph, error) {
+	if r == nil && hasSubgraph(g) {
+		return nil, errors.New("graph has subgraph nodes but no resolver was given")
+	}
 	return inline(g, r, nil)
 }
 

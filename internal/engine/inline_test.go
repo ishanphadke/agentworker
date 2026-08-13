@@ -15,7 +15,9 @@ func (m mapResolver) Resolve(source string) (*Graph, error) {
 	if !ok {
 		return nil, errors.New("no such subgraph")
 	}
-	return Load([]byte(def))
+	// parse, not Load: a subgraph is inlined into its parent and validated
+	// there, so it need not stand alone as a runnable graph.
+	return parse([]byte(def))
 }
 
 const validatorSub = `
@@ -54,6 +56,7 @@ nodes:
     model: fast
     prompt: Write something.
     routes: [done]
+    output_schema: { type: object }
   validate:
     kind: subgraph
     source: validator.yaml
@@ -65,7 +68,7 @@ edges:
 `
 
 func TestInlineReplacesSubgraphNodes(t *testing.T) {
-	g := mustLoad(t, parentWithSub)
+	g := mustParse(t, parentWithSub)
 	r := mapResolver{"validator.yaml": validatorSub}
 
 	out, err := Inline(g, r)
@@ -92,7 +95,7 @@ func TestInlineReplacesSubgraphNodes(t *testing.T) {
 
 // An edge that pointed at the subgraph node now points at its entry.
 func TestInlineRewritesEdgesToTheSubgraphEntry(t *testing.T) {
-	out, err := Inline(mustLoad(t, parentWithSub), mapResolver{"validator.yaml": validatorSub})
+	out, err := Inline(mustParse(t, parentWithSub), mapResolver{"validator.yaml": validatorSub})
 	if err != nil {
 		t.Fatalf("Inline: %v", err)
 	}
@@ -107,7 +110,7 @@ func TestInlineRewritesEdgesToTheSubgraphEntry(t *testing.T) {
 
 // The subgraph's own edges come along, namespaced on both ends.
 func TestInlineNamespacesSubgraphEdges(t *testing.T) {
-	out, err := Inline(mustLoad(t, parentWithSub), mapResolver{"validator.yaml": validatorSub})
+	out, err := Inline(mustParse(t, parentWithSub), mapResolver{"validator.yaml": validatorSub})
 	if err != nil {
 		t.Fatalf("Inline: %v", err)
 	}
@@ -124,7 +127,7 @@ func TestInlineNamespacesSubgraphEdges(t *testing.T) {
 // handed. A subgraph channel the parent maps is rewritten to the parent's
 // name wherever the subgraph referenced it.
 func TestInlineAppliesChannelMapping(t *testing.T) {
-	out, err := Inline(mustLoad(t, parentWithSub), mapResolver{"validator.yaml": validatorSub})
+	out, err := Inline(mustParse(t, parentWithSub), mapResolver{"validator.yaml": validatorSub})
 	if err != nil {
 		t.Fatalf("Inline: %v", err)
 	}
@@ -157,7 +160,7 @@ nodes:
     source: validator.yaml
     inputs: { text: draft }
 `
-	out, err := Inline(mustLoad(t, parent), mapResolver{"validator.yaml": validatorSub})
+	out, err := Inline(mustParse(t, parent), mapResolver{"validator.yaml": validatorSub})
 	if err != nil {
 		t.Fatalf("Inline: %v", err)
 	}
@@ -186,7 +189,7 @@ nodes:
     source: validator.yaml
     inputs: { text: draft }
 `
-	out, err := Inline(mustLoad(t, parent), mapResolver{"validator.yaml": validatorSub})
+	out, err := Inline(mustParse(t, parent), mapResolver{"validator.yaml": validatorSub})
 	if err != nil {
 		t.Fatalf("Inline: %v", err)
 	}
@@ -205,7 +208,7 @@ nodes:
     kind: subgraph
     source: loop.yaml
 `
-	_, err := Inline(mustLoad(t, selfReferential), mapResolver{"loop.yaml": selfReferential})
+	_, err := Inline(mustParse(t, selfReferential), mapResolver{"loop.yaml": selfReferential})
 	if err == nil {
 		t.Fatal("a subgraph including itself should be rejected")
 	}
@@ -229,7 +232,7 @@ entry: n
 nodes:
   n: { kind: subgraph, source: a.yaml }
 `
-	_, err := Inline(mustLoad(t, a), mapResolver{"a.yaml": a, "b.yaml": b})
+	_, err := Inline(mustParse(t, a), mapResolver{"a.yaml": a, "b.yaml": b})
 	if err == nil {
 		t.Fatal("a mutual cycle should be rejected")
 	}
@@ -253,7 +256,7 @@ nodes:
     source: validator.yaml
     inputs: { nonexistent: draft }
 `
-	_, err := Inline(mustLoad(t, parent), mapResolver{"validator.yaml": validatorSub})
+	_, err := Inline(mustParse(t, parent), mapResolver{"validator.yaml": validatorSub})
 	if err == nil {
 		t.Fatal("mapping an undeclared channel should be rejected")
 	}
@@ -263,7 +266,7 @@ nodes:
 }
 
 func TestInlineReportsUnresolvableSource(t *testing.T) {
-	_, err := Inline(mustLoad(t, parentWithSub), mapResolver{})
+	_, err := Inline(mustParse(t, parentWithSub), mapResolver{})
 	if err == nil {
 		t.Fatal("an unresolvable source should be reported")
 	}
@@ -296,7 +299,7 @@ entry: nest
 nodes:
   nest: { kind: subgraph, source: middle.yaml }
 `
-	out, err := Inline(mustLoad(t, outer), mapResolver{"inner.yaml": inner, "middle.yaml": middle})
+	out, err := Inline(mustParse(t, outer), mapResolver{"inner.yaml": inner, "middle.yaml": middle})
 	if err != nil {
 		t.Fatalf("Inline: %v", err)
 	}
@@ -315,7 +318,7 @@ nodes:
 // A graph with no subgraphs passes straight through, and the original is
 // never modified.
 func TestInlineLeavesPlainGraphsAlone(t *testing.T) {
-	g := mustLoad(t, validDefinition)
+	g := mustParse(t, validDefinition)
 	before := len(g.Nodes)
 
 	out, err := Inline(g, mapResolver{})
@@ -352,7 +355,7 @@ edges:
   start:
     go: [a, b]
 `
-	inlined, err := Inline(mustLoad(t, parent), mapResolver{"worker.yaml": agentSub})
+	inlined, err := Inline(mustParse(t, parent), mapResolver{"worker.yaml": agentSub})
 	if err != nil {
 		t.Fatalf("Inline: %v", err)
 	}

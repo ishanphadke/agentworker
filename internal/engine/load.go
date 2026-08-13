@@ -10,17 +10,40 @@ import (
 	"github.com/goccy/go-yaml"
 )
 
-// Load parses an agent definition into a Graph.
+// Load turns a definition into a graph that is ready to run.
 //
-// Load handles shape and spelling. It rejects unknown fields, unknown enum
-// values, and a version it does not recognize, and it applies the defaults
-// the format documents. It does not check that the graph hangs together,
-// which is Validate's job, so a Graph returned here may still name an entry
-// node that does not exist.
+// The three stages have to happen in order. Parsing produces a graph whose
+// fields are individually legal. Inlining pastes in subgraphs, which is
+// what makes their contents visible. Validation then checks the whole
+// thing, including everything inlining just revealed. Running them out of
+// order, or skipping one, produces a graph that looks fine and is not, so
+// Load owns the sequence instead of leaving it to callers.
+//
+// r resolves the sources subgraph nodes name. It may be nil for a
+// definition that has none, and a definition that has some gets a clear
+// error rather than a panic.
+func Load(data []byte, r Resolver) (*Graph, error) {
+	g, err := parse(data)
+	if err != nil {
+		return nil, err
+	}
+	g, err = Inline(g, r)
+	if err != nil {
+		return nil, err
+	}
+	if err := Validate(g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+// parse reads a definition into a Graph without checking that it hangs
+// together. It handles shape and spelling: unknown fields, unknown enum
+// values, an unrecognized version, and the defaults the format documents.
 //
 // Every invalid enum is reported, joined into one error, so a user fixing a
 // definition sees the whole list rather than one problem per attempt.
-func Load(data []byte) (*Graph, error) {
+func parse(data []byte) (*Graph, error) {
 	var w wireGraph
 	if err := yaml.UnmarshalWithOptions(data, &w, yaml.Strict()); err != nil {
 		return nil, fmt.Errorf("parsing definition: %w", err)

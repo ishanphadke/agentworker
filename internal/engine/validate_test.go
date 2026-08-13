@@ -5,13 +5,13 @@ import (
 	"testing"
 )
 
-// mustLoad loads a definition that is expected to parse, so validation
-// tests start from the same place a real run would.
-func mustLoad(t *testing.T, def string) *Graph {
+// mustParse reads a definition without validating it, so validation
+// tests can exercise Validate on its own.
+func mustParse(t *testing.T, def string) *Graph {
 	t.Helper()
-	g, err := Load([]byte(def))
+	g, err := parse([]byte(def))
 	if err != nil {
-		t.Fatalf("Load: %v", err)
+		t.Fatalf("parse: %v", err)
 	}
 	return g
 }
@@ -46,7 +46,7 @@ edges:
 `
 
 func TestValidateAcceptsAGoodGraph(t *testing.T) {
-	if err := Validate(mustLoad(t, validDefinition)); err != nil {
+	if err := Validate(mustParse(t, validDefinition)); err != nil {
 		t.Fatalf("Validate rejected a valid graph: %v", err)
 	}
 }
@@ -120,7 +120,7 @@ func TestValidate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := Validate(mustLoad(t, tt.def))
+			err := Validate(mustParse(t, tt.def))
 			if err == nil {
 				t.Fatalf("expected an error containing %q", tt.wantErr)
 			}
@@ -145,7 +145,7 @@ edges:
   work:
     error: cleanup
 `
-	if err := Validate(mustLoad(t, def)); err != nil {
+	if err := Validate(mustParse(t, def)); err != nil {
 		t.Fatalf("an undeclared error route should be allowed: %v", err)
 	}
 }
@@ -165,7 +165,7 @@ edges:
   start:
     go: [a, b]
 `
-	err := Validate(mustLoad(t, def))
+	err := Validate(mustParse(t, def))
 	if err == nil {
 		t.Fatal("parallel agent nodes should be rejected in v1")
 	}
@@ -195,7 +195,7 @@ edges:
   start:
     go: [a, b, c]
 `
-	if err := Validate(mustLoad(t, def)); err != nil {
+	if err := Validate(mustParse(t, def)); err != nil {
 		t.Fatalf("one agent in a fork should be allowed: %v", err)
 	}
 }
@@ -217,7 +217,7 @@ edges:
   start:
     go: [a, b, c]
 `
-	if err := Validate(mustLoad(t, def)); err != nil {
+	if err := Validate(mustParse(t, def)); err != nil {
 		t.Fatalf("model fan-out is the voting pattern and must be allowed: %v", err)
 	}
 }
@@ -270,7 +270,7 @@ state:
 nodes:
   n: { kind: agent, model: smart, budget: { tokens: 0 } }
 `
-	err := Validate(mustLoad(t, def))
+	err := Validate(mustParse(t, def))
 	if err == nil {
 		t.Fatal("expected errors")
 	}
