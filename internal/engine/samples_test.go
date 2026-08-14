@@ -317,6 +317,7 @@ var invalidSampleErrors = map[string]string{
 	"reducer-type-mismatch.yaml": "append reducer but is a string",
 	"field-on-wrong-kind.yaml":   "is not valid on a function node",
 	"unreachable-node.yaml":      "is unreachable",
+	"human-fork.yaml":            "parks before those can run",
 }
 
 func TestInvalidSamplesAreRejected(t *testing.T) {

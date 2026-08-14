@@ -1,0 +1,58 @@
+# INVALID: a human node forked alongside other work.
+#
+# Expected: the run parks before those can run
+#
+# A human node is not executed. It parks the run and waits, and the whole
+# super-step waits with it, so draft_announcement never runs. The editor
+# then answers for their node alone, the run advances from that answer, and
+# the draft is left behind: it never runs, never writes, and the run still
+# reports success.
+#
+# The author wanted the announcement drafted while the editor reads the
+# piece. Sequencing it before the review gets that, and the draft is on the
+# table when the question is asked.
+version: v1
+name: human-fork
+entry: prepare
+
+state:
+  article: string
+  announcement: string
+  decision: string
+
+nodes:
+  prepare:
+    kind: function
+    fn: load_article
+    routes: [ready]
+
+  review:
+    kind: human
+    prompt: Read the piece and say whether it runs.
+    routes: [approved]
+
+  draft_announcement:
+    kind: model
+    model: fast
+    prompt: Draft the social announcement for this piece.
+    output_schema:
+      type: object
+      properties:
+        announcement: { type: string }
+      required: [announcement]
+    routes: [drafted]
+
+  publish:
+    kind: tool
+    tool: cms_publish
+    args:
+      body: article
+      blurb: announcement
+
+edges:
+  prepare:
+    ready: [review, draft_announcement]
+  review:
+    approved: publish
+  draft_announcement:
+    drafted: publish

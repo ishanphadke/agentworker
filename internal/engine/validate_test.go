@@ -200,6 +200,87 @@ edges:
 	}
 }
 
+// A human node parks the whole super-step, so anything forked beside it
+// never runs and is never heard from again.
+func TestValidateRejectsAHumanForkedBesideOtherWork(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: start
+nodes:
+  start: { kind: function, fn: noop, routes: [go] }
+  reviewer: { kind: human, prompt: Sign this off, routes: [ok] }
+  worker: { kind: function, fn: prepare, routes: [done] }
+  end: { kind: function, fn: finish }
+edges:
+  start:
+    go: [reviewer, worker]
+  reviewer:
+    ok: end
+  worker:
+    done: end
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("a human forked beside other work should be rejected: the other work never runs")
+	}
+	for _, want := range []string{"reviewer", "worker", "parks"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error should mention %q, got: %v", want, err)
+		}
+	}
+}
+
+// Two humans in one fork strand each other for the same reason, since the
+// run parks on the first and the second is never asked.
+func TestValidateRejectsTwoHumansInAFork(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: start
+nodes:
+  start: { kind: function, fn: noop, routes: [go] }
+  legal: { kind: human, prompt: Legal sign-off, routes: [ok] }
+  finance: { kind: human, prompt: Finance sign-off, routes: [ok] }
+  end: { kind: function, fn: finish }
+edges:
+  start:
+    go: [legal, finance]
+  legal:
+    ok: end
+  finance:
+    ok: end
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("two humans in one fork should be rejected")
+	}
+	if !strings.Contains(err.Error(), "finance") {
+		t.Errorf("error should name the human left waiting, got: %v", err)
+	}
+}
+
+// A human reached on its own is the ordinary approval shape and stays legal.
+func TestValidateAllowsAHumanOnItsOwn(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: start
+nodes:
+  start: { kind: function, fn: noop, routes: [go] }
+  reviewer: { kind: human, prompt: Sign this off, routes: [ok] }
+  end: { kind: function, fn: finish }
+edges:
+  start:
+    go: reviewer
+  reviewer:
+    ok: end
+`
+	if err := Validate(mustParse(t, def)); err != nil {
+		t.Fatalf("a human node reached on its own should be allowed: %v", err)
+	}
+}
+
 // Voting fans out several model nodes, which must stay legal.
 func TestValidateAllowsModelFanOut(t *testing.T) {
 	const def = `

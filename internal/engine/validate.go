@@ -96,6 +96,7 @@ func Validate(g *Graph) error {
 	validateRoutes(g, &errs)
 	validateReachable(g, ids, &errs)
 	validateParallelAgents(g, &errs)
+	validateHumanForks(g, &errs)
 
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -302,6 +303,55 @@ func validateParallelAgents(g *Graph, errs *[]error) {
 					"route %q from %q runs agent nodes %v in one super-step, which v1 does not support",
 					label, e.From, agents))
 			}
+		}
+	}
+}
+
+// validateHumanForks rejects a fork that activates a human node alongside
+// anything else in the same super-step.
+//
+// A human node is not executed. It parks the run and waits, and the whole
+// super-step waits with it, so the nodes forked beside it never get to run.
+// The person then answers for their node alone, the run advances from that
+// answer, and the siblings are left behind: their work never happens, their
+// writes never land, and the run still reports success. Rejecting the shape
+// is the only way to say so, since nothing at runtime can tell a sibling
+// that was skipped from one that was never there.
+//
+// Sequence the work instead. A step placed before the human node runs and
+// its writes are on the table when the question is asked, which is usually
+// what an author fanning out beside an approval wanted.
+func validateHumanForks(g *Graph, errs *[]error) {
+	kinds := map[string]NodeKind{}
+	for _, n := range g.Nodes {
+		kinds[n.ID] = n.Kind
+	}
+
+	for _, e := range g.Edges {
+		for _, label := range sortedKeys(e.Routes) {
+			targets := e.Routes[label]
+			if len(targets) < 2 {
+				continue
+			}
+			var humans, others []string
+			for _, t := range targets {
+				if kinds[t] == KindHuman {
+					humans = append(humans, t)
+				} else {
+					others = append(others, t)
+				}
+			}
+			if len(humans) == 0 {
+				continue
+			}
+			sort.Strings(humans)
+			// The active set is sorted, so the run parks on the first human
+			// and everything else in the step is what gets stranded.
+			stranded := append(append([]string(nil), humans[1:]...), others...)
+			sort.Strings(stranded)
+			*errs = append(*errs, fmt.Errorf(
+				"route %q from %q activates human node %q alongside %v in one super-step, and the run parks before those can run",
+				label, e.From, humans[0], stranded))
 		}
 	}
 }
