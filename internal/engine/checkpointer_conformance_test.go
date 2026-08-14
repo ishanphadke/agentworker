@@ -260,6 +260,70 @@ func TestCancelledResumeKeepsTheTerminalCheckpoint(t *testing.T) {
 	})
 }
 
+// A graph need not declare any channels, and such a run checkpoints an
+// empty state. The executor dereferences State on every step, so a store
+// that hands back nothing takes the run down on resume.
+func TestCheckpointerRoundTripsAnEmptyState(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Save(ctx, &Checkpoint{
+			ThreadID: "t1", Status: StatusRunning, State: NewState(nil), Next: []string{"a"},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.State == nil {
+			t.Fatal("a checkpoint came back with no state, which the executor will dereference")
+		}
+		if _, ok := got.State.Get("anything"); ok {
+			t.Error("the state should be empty, not populated")
+		}
+		// Clone is what the executor calls first on a resumed checkpoint.
+		if got.State.Clone() == nil {
+			t.Error("cloning the reloaded state produced nothing")
+		}
+	})
+}
+
+// The run-level consequence: a graph with no state block has to survive
+// being picked up by a second process.
+func TestStatelessGraphResumes(t *testing.T) {
+	const def = `
+version: v1
+name: stateless
+entry: a
+nodes:
+  a: { kind: function, fn: f, routes: [next] }
+  b: { kind: function, fn: g }
+edges:
+  a:
+    next: b
+`
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		g := mustGraph(t, def)
+		ctx := context.Background()
+
+		// One step, then stop as if the process died.
+		first := &Executor{Graph: g, Checkpointer: cp, MaxSteps: 1,
+			Runner: newRunner().on("a", scripted{res: Result{Route: "next"}})}
+		if _, err := first.Run(ctx, "t1"); err == nil {
+			t.Fatal("want the step ceiling to stop the run partway")
+		}
+
+		latest, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if latest.State == nil {
+			t.Fatal("the interrupted checkpoint came back with no state")
+		}
+	})
+}
+
 func TestCheckpointerPruneKeepsWhatItIsTold(t *testing.T) {
 	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
 		ctx := context.Background()

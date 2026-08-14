@@ -360,9 +360,9 @@ func (s *SQLiteCheckpointer) loadState(ctx context.Context, c *Checkpoint) error
 		return err
 	}
 
-	if len(values) == 0 {
-		return nil
-	}
+	// Assigned even when the checkpoint has no channels, since a graph
+	// declaring no state saves zero rows here and the executor dereferences
+	// State on every step.
 	c.State = &State{values: values}
 	return nil
 }
