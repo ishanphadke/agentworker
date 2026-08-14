@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -365,5 +366,222 @@ edges:
 	}
 	if !strings.Contains(err.Error(), "one super-step") {
 		t.Errorf("error should be the parallel-agent rejection, got: %v", err)
+	}
+}
+
+// A subgraph that does not end the branch hands its exits whatever left the
+// subgraph node. Dropping that edge instead would leave everything
+// downstream unreachable, and since a node nothing points at is not a
+// validation error, the run would simply stop early without complaint.
+func TestInlineChainsPastASubgraph(t *testing.T) {
+	const sub = `
+version: v1
+name: checker
+entry: check
+state:
+  text: string
+nodes:
+  check: { kind: function, fn: validate, routes: [done] }
+`
+	const parent = `
+version: v1
+name: parent
+entry: prep
+state:
+  body: string
+nodes:
+  prep: { kind: function, fn: prep, routes: [go] }
+  checked:
+    kind: subgraph
+    source: checker.yaml
+    inputs: { text: body }
+    routes: [done]
+  after: { kind: function, fn: finish }
+edges:
+  prep:
+    go: checked
+  checked:
+    done: after
+`
+	g, err := Load([]byte(parent), mapResolver{"checker.yaml": sub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	e, ok := g.Edge("checked.check")
+	if !ok {
+		t.Fatal("the subgraph's exit node has no outgoing edge")
+	}
+	if got := e.Routes["done"]; len(got) != 1 || got[0] != "after" {
+		t.Fatalf("exit routes to %v, want the parent's target [after]", got)
+	}
+
+	// And it runs, which is the part that was silently broken.
+	r := newRunner().
+		on("prep", scripted{res: Result{Route: "go"}}).
+		on("checked.check", scripted{res: Result{Route: "done"}})
+
+	ex := &Executor{Graph: g, Runner: r, Checkpointer: NewMemoryCheckpointer()}
+	if _, err := ex.Run(context.Background(), "t1"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if r.count("after") != 1 {
+		t.Errorf("the node after the subgraph ran %d times, want 1", r.count("after"))
+	}
+}
+
+// A subgraph that ends the branch keeps working, so the fix does not
+// require every subgraph to declare exits.
+func TestInlineTerminalSubgraphNeedsNoOnwardEdge(t *testing.T) {
+	const sub = `
+version: v1
+name: finisher
+entry: last
+nodes:
+  last: { kind: tool, tool: notify }
+`
+	const parent = `
+version: v1
+name: parent
+entry: done
+nodes:
+  done: { kind: subgraph, source: finisher.yaml }
+`
+	g, err := Load([]byte(parent), mapResolver{"finisher.yaml": sub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, ok := g.Edge("done.last"); ok {
+		t.Error("a terminal subgraph should gain no edges")
+	}
+}
+
+// Every exit inherits the onward edge, not just one of them.
+func TestInlineChainsFromEveryExit(t *testing.T) {
+	const sub = `
+version: v1
+name: forked
+entry: split
+nodes:
+  split: { kind: function, fn: split, routes: [a, b] }
+  left: { kind: function, fn: l, routes: [done] }
+  right: { kind: function, fn: r, routes: [done] }
+edges:
+  split:
+    a: left
+    b: right
+`
+	const parent = `
+version: v1
+name: parent
+entry: work
+nodes:
+  work: { kind: subgraph, source: forked.yaml, routes: [done] }
+  after: { kind: function, fn: finish }
+edges:
+  work:
+    done: after
+`
+	g, err := Load([]byte(parent), mapResolver{"forked.yaml": sub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, exit := range []string{"work.left", "work.right"} {
+		e, ok := g.Edge(exit)
+		if !ok {
+			t.Errorf("exit %q gained no onward edge", exit)
+			continue
+		}
+		if got := e.Routes["done"]; len(got) != 1 || got[0] != "after" {
+			t.Errorf("exit %q routes to %v, want [after]", exit, got)
+		}
+	}
+	// The internal node that already routes onward is left alone.
+	e, _ := g.Edge("work.split")
+	if _, hasDone := e.Routes["done"]; hasDone {
+		t.Error("a node that already routes onward should not inherit the parent's edge")
+	}
+}
+
+// Exits that report different outcomes take different edges. A subgraph
+// whose clean path exits on "ok" must not also own the edge for
+// "rejected", or validation rejects the graph for carrying an edge the
+// node never emits.
+func TestInlineSplitsOnwardEdgesByExitLabel(t *testing.T) {
+	const sub = `
+version: v1
+name: gate
+entry: scan
+nodes:
+  scan: { kind: function, fn: scan, routes: [clean, dirty] }
+  passed: { kind: function, fn: pass, routes: [ok] }
+  blocked: { kind: function, fn: block, routes: [rejected] }
+edges:
+  scan:
+    clean: passed
+    dirty: blocked
+`
+	const parent = `
+version: v1
+name: parent
+entry: check
+nodes:
+  check: { kind: subgraph, source: gate.yaml, routes: [ok, rejected] }
+  ship: { kind: tool, tool: publish }
+  fix: { kind: function, fn: repair }
+edges:
+  check:
+    ok: ship
+    rejected: fix
+`
+	g, err := Load([]byte(parent), mapResolver{"gate.yaml": sub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	passed, ok := g.Edge("check.passed")
+	if !ok {
+		t.Fatal("the clean exit gained no edge")
+	}
+	if len(passed.Routes) != 1 || passed.Routes["ok"][0] != "ship" {
+		t.Errorf("clean exit routes = %v, want only ok -> ship", passed.Routes)
+	}
+
+	blocked, ok := g.Edge("check.blocked")
+	if !ok {
+		t.Fatal("the blocked exit gained no edge")
+	}
+	if len(blocked.Routes) != 1 || blocked.Routes["rejected"][0] != "fix" {
+		t.Errorf("blocked exit routes = %v, want only rejected -> fix", blocked.Routes)
+	}
+}
+
+// A subgraph that promises an exit the parent never wired is a mistake
+// worth naming, rather than a branch that quietly stops.
+func TestInlineExitWithoutAParentEdgeIsRejected(t *testing.T) {
+	const sub = `
+version: v1
+name: gate
+entry: scan
+nodes:
+  scan: { kind: function, fn: scan, routes: [ok, rejected] }
+`
+	const parent = `
+version: v1
+name: parent
+entry: check
+nodes:
+  check: { kind: subgraph, source: gate.yaml, routes: [ok] }
+  ship: { kind: tool, tool: publish }
+edges:
+  check:
+    ok: ship
+`
+	_, err := Load([]byte(parent), mapResolver{"gate.yaml": sub})
+	if err == nil {
+		t.Fatal("an exit label the parent never wired should be rejected")
+	}
+	if !strings.Contains(err.Error(), "rejected") {
+		t.Errorf("error should name the unwired label, got: %v", err)
 	}
 }

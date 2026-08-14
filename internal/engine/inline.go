@@ -95,7 +95,12 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 			continue
 		}
 
-		nodes, edges, entry, err := paste(n, sub)
+		// Whatever left the subgraph node has to be re-attached to the
+		// nodes the subgraph ends on, or the parent's edge would vanish
+		// with the node it belonged to.
+		onward, _ := g.Edge(n.ID)
+
+		nodes, edges, entry, err := paste(n, sub, onward)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -107,9 +112,9 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 
 	for _, e := range g.Edges {
 		from := e.From
-		// An edge block belonging to a subgraph node is dropped, because
-		// that node no longer exists. Its routes are re-attached by paste
-		// to the subgraph's exits.
+		// The edge block belonging to a subgraph node is dropped here
+		// because that node no longer exists. paste has already re-hung
+		// those routes on the nodes the subgraph ends at.
 		if _, replaced := rewrites[from]; replaced {
 			continue
 		}
@@ -141,7 +146,17 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 // paste namespaces a subgraph's nodes and edges under the id of the node
 // it replaces, applies the parent's channel mapping, and returns the id
 // that now stands in for the subgraph node.
-func paste(host Node, sub *Graph) (nodes []Node, edges []Edge, entry string, err error) {
+//
+// onward is the edge block that left the subgraph node, or nil when the
+// subgraph ends the branch. It is re-hung on the subgraph's exit nodes,
+// meaning the ones it never routes onward from. Dropping it instead would
+// leave everything downstream unreachable without saying so, since a node
+// nothing points at is not an error.
+//
+// The contract that makes this predictable: a subgraph meant to be chained
+// declares its exit labels on its terminal nodes and leaves them without
+// edges, and the parent names the same labels on its subgraph node.
+func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, entry string, err error) {
 	ns := func(id string) string { return host.ID + NamespaceSeparator + id }
 
 	inputs := host.Subgraph.Inputs
@@ -177,7 +192,9 @@ func paste(host Node, sub *Graph) (nodes []Node, edges []Edge, entry string, err
 		nodes = append(nodes, renameNodeChannels(n, rename))
 	}
 
+	routesOnward := map[string]bool{}
 	for _, e := range sub.Edges {
+		routesOnward[e.From] = true
 		routes := map[string][]string{}
 		for label, targets := range e.Routes {
 			out := make([]string, 0, len(targets))
@@ -187,6 +204,31 @@ func paste(host Node, sub *Graph) (nodes []Node, edges []Edge, entry string, err
 			routes[label] = out
 		}
 		edges = append(edges, Edge{From: ns(e.From), Routes: routes})
+	}
+
+	// Hand the parent's onward edge to the nodes the subgraph ends at.
+	// Targets are the parent's own ids, so they are not namespaced.
+	//
+	// An exit takes only the labels it declares. Giving it the whole route
+	// map would hand a node an edge for a label it never emits, which
+	// validation rejects, and rightly: an exit that reports "clean" has no
+	// business owning the edge for "rejected".
+	if onward != nil {
+		for _, n := range sub.Nodes {
+			if routesOnward[n.ID] {
+				continue
+			}
+			routes := map[string][]string{}
+			for _, label := range n.Routes {
+				if targets, ok := onward.Routes[label]; ok {
+					routes[label] = append([]string(nil), targets...)
+				}
+			}
+			if len(routes) == 0 {
+				continue
+			}
+			edges = append(edges, Edge{From: ns(n.ID), Routes: routes})
+		}
 	}
 
 	return nodes, edges, ns(sub.Entry), nil
