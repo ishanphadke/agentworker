@@ -1,0 +1,148 @@
+# Moves a submitted article from intake to publication.
+#
+# The mixed shape: a model routes, an agent does open-ended editing, two
+# subgraphs enforce standards, and a person signs off before anything is
+# published. The code steps between them are what make the run trustworthy.
+version: v1
+name: newspaper-desk
+description: Edits and publishes a submitted article.
+
+entry: triage
+
+state:
+  submission: string
+  article: string
+  desk: string
+  findings: { type: array, reducer: append }
+  evidence: { type: array, reducer: append }
+  claims: { type: array, reducer: append }
+  verdict: string
+  severity: string
+  revisions: { type: integer, reducer: add }
+
+nodes:
+  triage:
+    kind: model
+    model: fast
+    prompt: |
+      Decide which desk this submission belongs to. Spike anything that is
+      not a news or opinion piece.
+    output_schema:
+      type: object
+      properties:
+        desk:
+          type: string
+          enum: [news, opinion, spike]
+      required: [desk]
+    routes: [news, opinion, spike]
+
+  # Open-ended: the number of sources to chase is not knowable up front,
+  # which is the case for an agent rather than a fixed chain.
+  news_edit:
+    kind: agent
+    model: smart
+    prompt: |
+      Edit for accuracy and clarity. Chase down anything that reads as an
+      unsupported assertion.
+    tools: [web_fetch, archive_search, style_lookup]
+    budget:
+      tokens: 150000
+    retry:
+      per_entry: 2
+      max_entries: 2
+    routes: [edited]
+
+  opinion_edit:
+    kind: model
+    model: smart
+    prompt: |
+      Tighten the argument. Do not change the position being argued.
+    output_schema:
+      type: object
+      properties:
+        article: { type: string }
+      required: [article]
+    routes: [edited]
+
+  verify:
+    kind: subgraph
+    source: subgraphs/fact-check.yaml
+    inputs:
+      text: article
+    outputs:
+      verdict: verdict
+    routes: [done]
+
+  style:
+    kind: subgraph
+    source: subgraphs/house-style.yaml
+    inputs:
+      text: article
+    outputs:
+      findings: findings
+    routes: [ok, rejected]
+
+  editor_review:
+    kind: human
+    prompt: |
+      Approve for publication, or send back with notes.
+    expires: 2d
+    routes: [approved, rework]
+
+  rework:
+    kind: model
+    model: smart
+    prompt: Apply the editor's notes without rewriting the piece.
+    output_schema:
+      type: object
+      properties:
+        article: { type: string }
+      required: [article]
+    routes: [edited]
+
+  publish:
+    kind: tool
+    tool: cms_publish
+    args:
+      body: article
+    retry:
+      per_entry: 3
+      max_entries: 2
+
+  spike:
+    kind: function
+    fn: record_rejection
+    args:
+      reason: verdict
+
+  publish_failed:
+    kind: tool
+    tool: notify_desk
+    args:
+      detail: verdict
+
+edges:
+  triage:
+    news: news_edit
+    opinion: opinion_edit
+    spike: spike
+  news_edit:
+    edited: verify
+  opinion_edit:
+    edited: verify
+  verify:
+    done: style
+  style:
+    ok: editor_review
+    rejected: rework
+  editor_review:
+    approved: publish
+    rework: rework
+  rework:
+    edited: style
+  publish:
+    error: publish_failed
+
+retention:
+  on_success: report_only
+  on_failure: keep_all

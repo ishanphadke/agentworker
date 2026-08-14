@@ -1,0 +1,30 @@
+# INVALID: a field that belongs to another node kind.
+#
+# Expected: is not valid on a function node
+#
+# This one fails at parse rather than validation, and it is the case a
+# naive loader gets wrong. Every kind's fields live on one wire struct, so
+# strict decoding alone sees a field it recognizes and accepts it. The
+# budget would then be dropped on the floor, and the author would believe
+# their function node was bounded when nothing about it is.
+#
+# Caught by name so the message says which field and which kind.
+version: v1
+name: field-on-wrong-kind
+entry: summarize
+
+nodes:
+  summarize:
+    kind: function
+    fn: summarize_text
+    budget:
+      tokens: 50000
+    routes: [done]
+
+  store:
+    kind: tool
+    tool: notes_write
+
+edges:
+  summarize:
+    done: store

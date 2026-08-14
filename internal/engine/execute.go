@@ -348,11 +348,17 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 }
 
 // Approve records a person's decision on a parked run and clears the way
-// for the next call to Run. Writes are the values the human supplied, which
-// may be empty when the decision is a plain yes.
+// for the next call to Run.
+//
+// route is the label the person chose. A review step that can send work
+// back offers more than one, and there is no sensible default between
+// "approved" and "rework", so the caller has to say. It may be empty when
+// the node has a single way out, which covers a plain acknowledgement.
+//
+// writes are any values the person supplied, and may be empty.
 //
 // A run that is not waiting for anyone is left alone.
-func (e *Executor) Approve(ctx context.Context, threadID string, writes Writes) (*Checkpoint, error) {
+func (e *Executor) Approve(ctx context.Context, threadID, route string, writes Writes) (*Checkpoint, error) {
 	cur, err := e.Checkpointer.Latest(ctx, threadID)
 	if err != nil {
 		return nil, err
@@ -368,9 +374,9 @@ func (e *Executor) Approve(ctx context.Context, threadID string, writes Writes) 
 		}
 	}
 
-	next, err := e.advance(cur.Next, map[string]string{cur.Node: ""}, nil)
+	next, err := e.advance(cur.Next, map[string]string{cur.Node: route}, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("approving %q on thread %q: %w", cur.Node, threadID, err)
 	}
 
 	return e.Checkpointer.Save(ctx, &Checkpoint{

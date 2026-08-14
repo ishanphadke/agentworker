@@ -1,0 +1,67 @@
+# Reusable: verifies factual claims in a piece of text.
+#
+# Delegates the actual lookup to tools rather than asking a model to recall
+# facts, on the same reasoning that keeps symbolic maths in a tool.
+version: v1
+name: fact-check
+description: Extracts claims, checks each against sources, and reports back.
+
+entry: extract
+
+state:
+  text: string
+  claims: { type: array, reducer: append }
+  evidence: { type: array, reducer: append }
+  verdict: string
+
+nodes:
+  extract:
+    kind: model
+    model: fast
+    prompt: |
+      List every checkable factual claim in the text. Do not evaluate them.
+    output_schema:
+      type: object
+      properties:
+        claims:
+          type: array
+          items: { type: string }
+      required: [claims]
+    routes: [found, none]
+
+  research:
+    kind: agent
+    model: smart
+    prompt: |
+      For each claim, find a primary source that confirms or contradicts it.
+      Record what you found, including when you found nothing.
+    tools: [web_fetch, archive_search]
+    budget:
+      tokens: 80000
+    retry:
+      per_entry: 2
+      max_entries: 2
+    routes: [checked]
+
+  summarize:
+    kind: model
+    model: smart
+    prompt: Summarize which claims hold up and which do not.
+    output_schema:
+      type: object
+      properties:
+        verdict: { type: string }
+      required: [verdict]
+    routes: [done]
+
+  nothing_to_check:
+    kind: function
+    fn: mark_no_claims
+    routes: [done]
+
+edges:
+  extract:
+    found: research
+    none: nothing_to_check
+  research:
+    checked: summarize

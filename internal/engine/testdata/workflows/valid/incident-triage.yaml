@@ -1,0 +1,121 @@
+# Routes an incoming alert to the handling it deserves.
+#
+# Routing pattern. A cheap model classifies and an edge dispatches, which
+# matters more on a laptop than in the cloud: the small model is the one
+# that fits in memory alongside everything else.
+version: v1
+name: incident-triage
+description: Classifies an alert and handles it at the right level.
+
+entry: classify
+
+state:
+  alert: string
+  severity: string
+  timeline: { type: array, reducer: append }
+  remediation: string
+  paged: string
+
+nodes:
+  classify:
+    kind: model
+    model: fast
+    prompt: |
+      Rate this alert. Page only for something actively breaking users.
+    output_schema:
+      type: object
+      properties:
+        severity:
+          type: string
+          enum: [page, investigate, log]
+      required: [severity]
+    routes: [page, investigate, log]
+
+  # Open ended, so an agent rather than a fixed chain.
+  investigate:
+    kind: agent
+    model: smart
+    prompt: |
+      Work out what is failing. Read logs and recent deploys before
+      proposing anything.
+    tools: [log_search, deploy_history, metrics_query]
+    budget:
+      tokens: 200000
+    routes: [diagnosed, inconclusive]
+
+  page_oncall:
+    kind: tool
+    tool: pager_notify
+    args:
+      detail: alert
+    retry:
+      per_entry: 3
+      max_entries: 3
+    routes: [acknowledged]
+
+  wake_human:
+    kind: human
+    prompt: |
+      Paging failed. Reach the on-call engineer another way.
+    expires: 1h
+
+  propose_fix:
+    kind: model
+    model: smart
+    prompt: Write the remediation steps, most reversible first.
+    output_schema:
+      type: object
+      properties:
+        remediation: { type: string }
+      required: [remediation]
+    routes: [proposed]
+
+  approve_fix:
+    kind: human
+    prompt: |
+      Apply this remediation? It runs against production.
+    expires: 30m
+    routes: [apply, decline]
+
+  apply_fix:
+    kind: tool
+    tool: run_runbook
+    args:
+      steps: remediation
+
+  decline:
+    kind: function
+    fn: record_declined
+
+  escalate:
+    kind: function
+    fn: open_ticket
+    args:
+      body: alert
+
+  log_only:
+    kind: function
+    fn: append_timeline
+    args:
+      entry: alert
+
+edges:
+  classify:
+    page: page_oncall
+    investigate: investigate
+    log: log_only
+  page_oncall:
+    acknowledged: investigate
+    error: wake_human
+  investigate:
+    diagnosed: propose_fix
+    inconclusive: escalate
+  propose_fix:
+    proposed: approve_fix
+  approve_fix:
+    apply: apply_fix
+    decline: decline
+
+retention:
+  on_success: report_only
+  on_failure: keep_all

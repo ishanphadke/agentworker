@@ -1,0 +1,127 @@
+# Builds a maths worksheet with verified answers.
+#
+# The point of this one: the model writes the problems, and a computer
+# algebra system decides whether the answers are right. Asking a model to
+# check its own arithmetic reintroduces exactly the failure this avoids.
+version: v1
+name: math-worksheet
+description: Generates practice problems and verifies every answer symbolically.
+
+entry: outline
+
+state:
+  topic: string
+  grade_level: string
+  problems: { type: array, reducer: append }
+  solutions: { type: array, reducer: append }
+  failures: { type: array, reducer: append }
+  attempts: { type: integer, reducer: add }
+  worksheet: string
+
+nodes:
+  outline:
+    kind: model
+    model: fast
+    prompt: |
+      Plan a worksheet for the topic and grade level. Decide how many
+      problems and of what kinds.
+    output_schema:
+      type: object
+      properties:
+        sections:
+          type: array
+          items: { type: string }
+      required: [sections]
+    routes: [planned]
+
+  write_problems:
+    kind: model
+    model: smart
+    prompt: |
+      Write the problems and your proposed answers. Express each answer in a
+      form a computer algebra system can parse.
+    output_schema:
+      type: object
+      properties:
+        problems:
+          type: array
+          items:
+            type: object
+            properties:
+              statement: { type: string }
+              expression: { type: string }
+              answer: { type: string }
+      required: [problems]
+    routes: [drafted]
+
+  # Symbolic verification, not a second opinion from a model.
+  verify:
+    kind: tool
+    tool: sympy_solve
+    args:
+      expressions: problems
+    retry:
+      per_entry: 2
+      max_entries: 1
+    routes: [checked]
+
+  compare:
+    kind: function
+    fn: compare_answers
+    args:
+      proposed: problems
+      computed: solutions
+    routes: [all_correct, some_wrong]
+
+  count_attempt:
+    kind: function
+    fn: increment_attempts
+    routes: [retry, give_up]
+
+  rewrite_wrong:
+    kind: model
+    model: smart
+    prompt: |
+      These problems had answers the solver disagreed with. Rewrite them.
+    output_schema:
+      type: object
+      properties:
+        problems:
+          type: array
+          items: { type: string }
+      required: [problems]
+    routes: [drafted]
+
+  typeset:
+    kind: tool
+    tool: render_worksheet
+    args:
+      body: problems
+
+  escalate:
+    kind: human
+    prompt: |
+      The solver kept disagreeing with the generated answers. Review the
+      remaining problems by hand.
+    expires: 7d
+
+edges:
+  outline:
+    planned: write_problems
+  write_problems:
+    drafted: verify
+  verify:
+    checked: compare
+    error: escalate
+  compare:
+    all_correct: typeset
+    some_wrong: count_attempt
+  count_attempt:
+    retry: rewrite_wrong
+    give_up: escalate
+  rewrite_wrong:
+    drafted: verify
+
+retention:
+  on_success: report_only
+  on_failure: keep_all

@@ -69,6 +69,9 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 	// rewrites maps a subgraph node's id to the id that replaces it as an
 	// edge target, which is the namespaced entry of the graph pasted in.
 	rewrites := map[string]string{}
+	// collected holds every edge before target rewriting, both the ones
+	// paste produced and the parent's own.
+	var collected []Edge
 	var errs []error
 
 	for _, n := range g.Nodes {
@@ -106,19 +109,26 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 			continue
 		}
 		out.Nodes = append(out.Nodes, nodes...)
-		out.Edges = append(out.Edges, edges...)
+		collected = append(collected, edges...)
 		rewrites[n.ID] = entry
 	}
 
 	for _, e := range g.Edges {
-		from := e.From
 		// The edge block belonging to a subgraph node is dropped here
 		// because that node no longer exists. paste has already re-hung
 		// those routes on the nodes the subgraph ends at.
-		if _, replaced := rewrites[from]; replaced {
+		if _, replaced := rewrites[e.From]; replaced {
 			continue
 		}
-		routes := map[string][]string{}
+		collected = append(collected, e)
+	}
+
+	// Every edge is rewritten in one pass, including the ones paste
+	// produced. Those carry the parent's raw targets, so a subgraph whose
+	// exit leads into another subgraph would otherwise point at a node id
+	// that inlining has already removed.
+	for _, e := range collected {
+		routes := make(map[string][]string, len(e.Routes))
 		for label, targets := range e.Routes {
 			rewritten := make([]string, 0, len(targets))
 			for _, t := range targets {
@@ -130,7 +140,7 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 			}
 			routes[label] = rewritten
 		}
-		out.Edges = append(out.Edges, Edge{From: from, Routes: routes})
+		out.Edges = append(out.Edges, Edge{From: e.From, Routes: routes})
 	}
 
 	if entry, ok := rewrites[out.Entry]; ok {

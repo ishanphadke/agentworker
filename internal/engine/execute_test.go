@@ -495,7 +495,7 @@ edges:
 		t.Fatalf("a parked run should stay parked, got %v, %v", again.Status, err)
 	}
 
-	if _, err := e.Approve(context.Background(), "t1", Writes{"verdict": "approved"}); err != nil {
+	if _, err := e.Approve(context.Background(), "t1", "ok", Writes{"verdict": "approved"}); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 
@@ -520,7 +520,7 @@ func TestApproveRejectsARunThatIsNotWaiting(t *testing.T) {
 	if _, err := e.Run(context.Background(), "t1"); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	_, err := e.Approve(context.Background(), "t1", nil)
+	_, err := e.Approve(context.Background(), "t1", "", nil)
 	if err == nil || !strings.Contains(err.Error(), "not waiting for approval") {
 		t.Errorf("approving a finished run should be refused, got: %v", err)
 	}

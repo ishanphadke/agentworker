@@ -1,0 +1,42 @@
+# INVALID: two agent nodes activated by one route.
+#
+# Expected: one super-step
+#
+# Agent nodes checkpoint every step, which breaks the alignment between
+# checkpoints and super-step boundaries. One agent stays linear and loses
+# nothing. Two writing to the same thread interleave, and no checkpoint
+# represents a consistent state of both, so v1 rejects it at load rather
+# than producing a run that cannot be resumed.
+#
+# Fanning out several model nodes is fine, which is the voting pattern.
+# Only agents are restricted.
+version: v1
+name: parallel-agents
+entry: split
+
+state:
+  findings: { type: array, reducer: append }
+
+nodes:
+  split:
+    kind: function
+    fn: prepare
+    routes: [both]
+
+  research_market:
+    kind: agent
+    model: smart
+    prompt: Research the market.
+    budget:
+      tokens: 50000
+
+  research_tech:
+    kind: agent
+    model: smart
+    prompt: Research the technology.
+    budget:
+      tokens: 50000
+
+edges:
+  split:
+    both: [research_market, research_tech]

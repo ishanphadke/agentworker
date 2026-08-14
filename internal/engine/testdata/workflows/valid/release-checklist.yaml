@@ -1,0 +1,119 @@
+# Runs the pre-release checklist.
+#
+# A graph with no model in it at all. This is a legitimate automation, and
+# more usefully it is how someone tests their wiring without spending a
+# token. It only works because "model" is a node kind rather than an
+# assumption baked into the executor.
+version: v1
+name: release-checklist
+description: Verifies a build is releasable, then tags and announces it.
+
+entry: fetch_build
+
+state:
+  version: string
+  artifacts: { type: array, reducer: append }
+  failures: { type: array, reducer: append }
+  checks_passed: { type: integer, reducer: add }
+  changelog: string
+
+nodes:
+  fetch_build:
+    kind: tool
+    tool: ci_artifact_download
+    args:
+      build: version
+    retry:
+      per_entry: 3
+      max_entries: 2
+    routes: [downloaded]
+
+  verify_signatures:
+    kind: function
+    fn: verify_signatures
+    args:
+      files: artifacts
+    routes: [signed, unsigned]
+
+  check_tests:
+    kind: tool
+    tool: ci_test_report
+    args:
+      build: version
+    routes: [green, red]
+
+  check_changelog:
+    kind: function
+    fn: changelog_has_entry
+    args:
+      release: version
+    routes: [present, missing]
+
+  gate:
+    kind: function
+    fn: all_checks_passed
+    args:
+      passed: checks_passed
+    routes: [ready, blocked]
+
+  approve_release:
+    kind: human
+    prompt: |
+      All checks passed. Tag and announce this release?
+    expires: 5d
+    routes: [go, no_go]
+
+  tag:
+    kind: tool
+    tool: git_tag
+    args:
+      name: version
+    routes: [tagged]
+
+  announce:
+    kind: tool
+    tool: post_release_notes
+    args:
+      body: changelog
+
+  block:
+    kind: function
+    fn: record_blocked_release
+    args:
+      reasons: failures
+
+  no_go:
+    kind: function
+    fn: record_declined_release
+
+  tag_failed:
+    kind: tool
+    tool: notify_owner
+    args:
+      detail: version
+
+edges:
+  fetch_build:
+    downloaded: [verify_signatures, check_tests, check_changelog]
+  verify_signatures:
+    signed: gate
+    unsigned: block
+  check_tests:
+    green: gate
+    red: block
+  check_changelog:
+    present: gate
+    missing: block
+  gate:
+    ready: approve_release
+    blocked: block
+  approve_release:
+    go: tag
+    no_go: no_go
+  tag:
+    tagged: announce
+    error: tag_failed
+
+retention:
+  on_success: report_only
+  on_failure: keep_all

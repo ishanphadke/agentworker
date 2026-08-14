@@ -1,0 +1,143 @@
+# Builds and ships a small marketing site.
+#
+# Nothing reaches production without a person saying so. The deploy tool is
+# the only node with real outside effects, and it sits behind the approval.
+version: v1
+name: website-build
+description: Researches, writes, builds, and deploys a static site.
+
+entry: brief
+
+state:
+  brief: string
+  research_notes: { type: array, reducer: append }
+  copy: string
+  html: string
+  findings: { type: array, reducer: append }
+  severity: string
+  build_log: string
+  deploy_url: string
+
+nodes:
+  brief:
+    kind: function
+    fn: load_brief
+    routes: [ready]
+
+  research:
+    kind: agent
+    model: smart
+    prompt: |
+      Gather what the site needs to say: audience, competitors, and the
+      claims we can actually support.
+    tools: [web_fetch, notes_append]
+    budget:
+      tokens: 100000
+    routes: [gathered]
+
+  write_copy:
+    kind: model
+    model: smart
+    prompt: Write the page copy from the brief and the research notes.
+    output_schema:
+      type: object
+      properties:
+        copy: { type: string }
+      required: [copy]
+    routes: [written]
+
+  style:
+    kind: subgraph
+    source: subgraphs/house-style.yaml
+    inputs:
+      text: copy
+    outputs:
+      findings: findings
+    routes: [ok, rejected]
+
+  revise_copy:
+    kind: model
+    model: smart
+    prompt: Rewrite the copy to clear the style findings.
+    output_schema:
+      type: object
+      properties:
+        copy: { type: string }
+      required: [copy]
+    routes: [written]
+
+  render:
+    kind: tool
+    tool: static_site_build
+    args:
+      copy: copy
+    routes: [built]
+
+  # Pure and free to retry, so it carries no retry policy.
+  validate_html:
+    kind: function
+    fn: validate_html
+    args:
+      document: html
+    routes: [valid, invalid]
+
+  fix_markup:
+    kind: function
+    fn: tidy_html
+    args:
+      document: html
+    routes: [built]
+
+  approve_deploy:
+    kind: human
+    prompt: |
+      Review the built site. Approving deploys it to production.
+    expires: 3d
+    routes: [ship, hold]
+
+  deploy:
+    kind: tool
+    tool: deploy_site
+    args:
+      artifact: html
+    retry:
+      per_entry: 3
+      max_entries: 2
+
+  rollback:
+    kind: tool
+    tool: rollback_deploy
+    args:
+      detail: build_log
+
+  hold:
+    kind: function
+    fn: archive_draft
+    args:
+      document: html
+
+edges:
+  brief:
+    ready: research
+  research:
+    gathered: write_copy
+  write_copy:
+    written: style
+  style:
+    ok: render
+    rejected: revise_copy
+  revise_copy:
+    written: style
+  render:
+    built: validate_html
+    error: fix_markup
+  validate_html:
+    valid: approve_deploy
+    invalid: fix_markup
+  fix_markup:
+    built: validate_html
+  approve_deploy:
+    ship: deploy
+    hold: hold
+  deploy:
+    error: rollback

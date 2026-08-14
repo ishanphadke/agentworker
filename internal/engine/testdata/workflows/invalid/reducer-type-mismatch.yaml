@@ -1,0 +1,33 @@
+# INVALID: reducers that cannot combine the type they are attached to.
+#
+# Expected: append reducer but is a string
+#
+# Both of these parse cleanly and are meaningless. "append" on a string has
+# nothing to concatenate onto, and "add" on a boolean has nothing to sum,
+# so they are caught here rather than surfacing as odd behaviour the first
+# time two nodes write in one super-step.
+version: v1
+name: reducer-type-mismatch
+entry: collect
+
+state:
+  notes:
+    type: string
+    reducer: append
+  approved:
+    type: boolean
+    reducer: add
+
+nodes:
+  collect:
+    kind: function
+    fn: gather_notes
+    routes: [done]
+
+  store:
+    kind: tool
+    tool: notes_write
+
+edges:
+  collect:
+    done: store
