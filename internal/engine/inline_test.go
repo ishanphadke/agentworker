@@ -556,6 +556,95 @@ edges:
 	}
 }
 
+// One node can both carry on inside the subgraph and leave it, under
+// different labels. A retry loop with a way out is the ordinary shape of
+// that, and it must not cost the author a node that exists only to pass
+// the exit along.
+func TestInlineSplitsOneNodeBetweenInsideAndOut(t *testing.T) {
+	const sub = `
+version: v1
+name: gate
+entry: check
+state:
+  attempts: { type: integer, reducer: add }
+nodes:
+  check: { kind: function, fn: check, routes: [retry, done] }
+  wait: { kind: function, fn: backoff, routes: [again] }
+edges:
+  check:
+    retry: wait
+  wait:
+    again: check
+`
+	const parent = `
+version: v1
+name: parent
+entry: gate
+nodes:
+  gate: { kind: subgraph, source: gate.yaml, routes: [done] }
+  ship: { kind: tool, tool: publish }
+edges:
+  gate:
+    done: ship
+`
+	g, err := Load([]byte(parent), mapResolver{"gate.yaml": sub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	e, ok := g.Edge("gate.check")
+	if !ok {
+		t.Fatal("the gate node lost its edges")
+	}
+	// One block, holding both what the subgraph wired and what it inherited.
+	if got := len(e.Routes); got != 2 {
+		t.Fatalf("routes = %v, want both retry and done", e.Routes)
+	}
+	if targets := e.Routes["retry"]; len(targets) != 1 || targets[0] != "gate.wait" {
+		t.Errorf("retry = %v, want it still inside the subgraph", targets)
+	}
+	if targets := e.Routes["done"]; len(targets) != 1 || targets[0] != "ship" {
+		t.Errorf("done = %v, want it to leave for the parent's ship", targets)
+	}
+}
+
+// A label the subgraph wires itself stays wired. The parent's edge fills in
+// what is left over, so an internal route is never overwritten by an
+// inherited one that happens to share its name.
+func TestInlineDoesNotOverwriteAWiredLabel(t *testing.T) {
+	const sub = `
+version: v1
+name: gate
+entry: check
+nodes:
+  check: { kind: function, fn: check, routes: [done] }
+  tidy: { kind: function, fn: cleanup }
+edges:
+  check:
+    done: tidy
+`
+	const parent = `
+version: v1
+name: parent
+entry: gate
+nodes:
+  gate: { kind: subgraph, source: gate.yaml, routes: [done] }
+  ship: { kind: tool, tool: publish }
+edges:
+  gate:
+    done: ship
+`
+	// The subgraph never leaves, so the parent's ship is unreachable and
+	// load says so rather than silently rewiring anything.
+	_, err := Load([]byte(parent), mapResolver{"gate.yaml": sub})
+	if err == nil {
+		t.Fatal("a subgraph that never exits leaves the parent's next node unreachable")
+	}
+	if !strings.Contains(err.Error(), "unreachable") {
+		t.Errorf("want the unreachable explanation, got: %v", err)
+	}
+}
+
 // A subgraph that promises an exit the parent never wired is a mistake
 // worth naming, rather than a branch that quietly stops.
 func TestInlineExitWithoutAParentEdgeIsRejected(t *testing.T) {

@@ -202,9 +202,13 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 		nodes = append(nodes, renameNodeChannels(n, rename))
 	}
 
-	routesOnward := map[string]bool{}
+	// Indexed by the namespaced id so an inherited route can be merged into
+	// the block a node already has rather than producing a second one. Two
+	// blocks for one node is invalid, and validation says so against the
+	// pasted graph, so a duplicate is appended untouched rather than folded
+	// away here.
+	at := map[string]int{}
 	for _, e := range sub.Edges {
-		routesOnward[e.From] = true
 		routes := map[string][]string{}
 		for label, targets := range e.Routes {
 			out := make([]string, 0, len(targets))
@@ -213,23 +217,40 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 			}
 			routes[label] = out
 		}
-		edges = append(edges, Edge{From: ns(e.From), Routes: routes})
+		from := ns(e.From)
+		if _, seen := at[from]; !seen {
+			at[from] = len(edges)
+		}
+		edges = append(edges, Edge{From: from, Routes: routes})
 	}
 
-	// Hand the parent's onward edge to the nodes the subgraph ends at.
-	// Targets are the parent's own ids, so they are not namespaced.
+	// Hand the parent's onward edge to the labels the subgraph leaves
+	// unwired. Targets are the parent's own ids, so they are not
+	// namespaced.
 	//
 	// An exit takes only the labels it declares. Giving it the whole route
 	// map would hand a node an edge for a label it never emits, which
 	// validation rejects, and rightly: an exit that reports "clean" has no
 	// business owning the edge for "rejected".
+	//
+	// This works label by label rather than node by node, so a node that
+	// carries on inside the subgraph under one label can still leave it
+	// under another. A gate that loops back on "retry" and exits on "done"
+	// is the ordinary shape of that, and treating any internal edge as
+	// proof the node never exits would strand everything downstream.
 	if onward != nil {
 		for _, n := range sub.Nodes {
-			if routesOnward[n.ID] {
-				continue
+			from := ns(n.ID)
+			var wired map[string][]string
+			if i, ok := at[from]; ok {
+				wired = edges[i].Routes
 			}
+
 			routes := map[string][]string{}
 			for _, label := range n.Routes {
+				if _, taken := wired[label]; taken {
+					continue
+				}
 				if targets, ok := onward.Routes[label]; ok {
 					routes[label] = append([]string(nil), targets...)
 				}
@@ -237,7 +258,13 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 			if len(routes) == 0 {
 				continue
 			}
-			edges = append(edges, Edge{From: ns(n.ID), Routes: routes})
+			if wired != nil {
+				for label, targets := range routes {
+					wired[label] = targets
+				}
+				continue
+			}
+			edges = append(edges, Edge{From: from, Routes: routes})
 		}
 	}
 
