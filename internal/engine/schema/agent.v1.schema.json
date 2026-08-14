@@ -1,0 +1,259 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentworker.dev/schema/agent.v1.schema.json",
+  "title": "agentworker agent definition",
+  "description": "One agent definition. See internal/engine/DESIGN.md for the reasoning behind this model.",
+  "type": "object",
+  "required": ["version", "name", "entry", "nodes"],
+  "additionalProperties": false,
+
+  "properties": {
+    "version": {
+      "const": "v1",
+      "description": "Schema version. Pinned so a definition written today keeps loading after the format grows."
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+$",
+      "description": "Agent name. Same character set as a permission rule's tool name."
+    },
+    "description": { "type": "string" },
+    "entry": {
+      "type": "string",
+      "description": "Id of the node the run starts at. Validated to exist."
+    },
+
+    "state": {
+      "type": "object",
+      "description": "Named channels holding the run's shared state. Nodes communicate only through these.",
+      "additionalProperties": { "$ref": "#/$defs/channel" }
+    },
+
+    "nodes": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Nodes keyed by id.",
+      "additionalProperties": { "$ref": "#/$defs/node" }
+    },
+
+    "edges": {
+      "type": "object",
+      "description": "Keyed by source node id, then by route label. A label may name one target for a branch or several for a fork.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": { "$ref": "#/$defs/target" }
+      }
+    },
+
+    "retention": { "$ref": "#/$defs/retention" }
+  },
+
+  "$defs": {
+    "channel": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/channelType",
+          "description": "Shorthand. A bare type string means the replace reducer."
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "$ref": "#/$defs/channelType" },
+            "reducer": {
+              "enum": ["replace", "append", "add"],
+              "default": "replace",
+              "description": "How a write combines with the value already there. Closed set in v1."
+            }
+          }
+        }
+      ]
+    },
+
+    "channelType": {
+      "enum": ["string", "integer", "number", "boolean", "array", "object"]
+    },
+
+    "target": {
+      "oneOf": [
+        { "type": "string" },
+        { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+      ],
+      "description": "One target id, or several that activate together in the next super-step."
+    },
+
+    "retry": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Both counters are scoped to the run, not to a node entry, so an error route leading back to this node cannot reset the ceiling.",
+      "properties": {
+        "per_entry": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Attempts inside one entry. The node fails only once these are spent."
+        },
+        "max_entries": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Times this node may be entered in one run."
+        }
+      }
+    },
+
+    "routes": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Labels this node can emit. Every label must have a matching edge, checked at load."
+    },
+
+    "node": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": {
+          "enum": ["function", "tool", "model", "agent", "human", "subgraph"],
+          "description": "subgraph exists only in this format. Inlining removes it before execution."
+        },
+        "routes": { "$ref": "#/$defs/routes" },
+        "retry": { "$ref": "#/$defs/retry" }
+      },
+      "allOf": [
+        { "$ref": "#/$defs/functionNode" },
+        { "$ref": "#/$defs/toolNode" },
+        { "$ref": "#/$defs/modelNode" },
+        { "$ref": "#/$defs/agentNode" },
+        { "$ref": "#/$defs/humanNode" },
+        { "$ref": "#/$defs/subgraphNode" }
+      ]
+    },
+
+    "functionNode": {
+      "if": { "properties": { "kind": { "const": "function" } }, "required": ["kind"] },
+      "then": {
+        "required": ["fn"],
+        "properties": {
+          "kind": true, "routes": true, "retry": true,
+          "fn": {
+            "type": "string",
+            "description": "Name from the built-in function library. Pure, free to retry, never permission checked."
+          },
+          "args": { "type": "object", "additionalProperties": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    },
+
+    "toolNode": {
+      "if": { "properties": { "kind": { "const": "tool" } }, "required": ["kind"] },
+      "then": {
+        "required": ["tool"],
+        "properties": {
+          "kind": true, "routes": true, "retry": true,
+          "tool": {
+            "type": "string",
+            "description": "Registered tool id. Every call passes the permission engine, including user-authored scripts."
+          },
+          "args": { "type": "object", "additionalProperties": { "type": "string" } }
+        },
+        "additionalProperties": false
+      }
+    },
+
+    "modelNode": {
+      "if": { "properties": { "kind": { "const": "model" } }, "required": ["kind"] },
+      "then": {
+        "required": ["model", "prompt"],
+        "properties": {
+          "kind": true, "routes": true, "retry": true,
+          "model": { "type": "string", "description": "Model alias resolved by internal/models." },
+          "prompt": { "type": "string" },
+          "output_schema": {
+            "type": "object",
+            "description": "Required when the node declares routes, because a route label has to come from a declared enum to be checked against the edges at load."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+
+    "agentNode": {
+      "if": { "properties": { "kind": { "const": "agent" } }, "required": ["kind"] },
+      "then": {
+        "required": ["model", "budget"],
+        "properties": {
+          "kind": true, "routes": true, "retry": true,
+          "model": { "type": "string" },
+          "prompt": { "type": "string" },
+          "tools": { "type": "array", "items": { "type": "string" } },
+          "budget": {
+            "type": "object",
+            "required": ["tokens"],
+            "additionalProperties": false,
+            "description": "Required to provide a signal to optimize the prompt or avoid endless loops. Exhausting it is a failure, not a completion.",
+            "properties": {
+              "tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The only budget dimension. Tokens behave the same on fast and slow machines, unlike wall clock. A hanging tool is bounded by per-tool timeouts instead."
+              }
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+
+    "humanNode": {
+      "if": { "properties": { "kind": { "const": "human" } }, "required": ["kind"] },
+      "then": {
+        "required": ["prompt"],
+        "properties": {
+          "kind": true, "routes": true, "retry": true,
+          "prompt": { "type": "string" },
+          "expires": {
+            "oneOf": [
+              { "const": "never" },
+              { "type": "string", "pattern": "^[0-9]+(s|m|h|d)$" }
+            ],
+            "description": "Omit to take the global default of 3 days, which is meant for unattended permission asks. A weekly review step should override it."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+
+    "subgraphNode": {
+      "if": { "properties": { "kind": { "const": "subgraph" } }, "required": ["kind"] },
+      "then": {
+        "required": ["source"],
+        "properties": {
+          "kind": true, "routes": true, "retry": true,
+          "source": { "type": "string", "description": "Path to the definition to inline at load." },
+          "inputs": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Maps the subgraph's declared input channels onto the parent's, so a reusable flow does not read state it should not see."
+          },
+          "outputs": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+
+    "retention": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Omit for report_only on success and keep_all on failure. The two outcomes differ, so there is no single default.",
+      "properties": {
+        "on_success": { "enum": ["report_only", "keep_all"], "default": "report_only" },
+        "on_failure": { "enum": ["report_only", "keep_all"], "default": "keep_all" }
+      }
+    }
+  }
+}

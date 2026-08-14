@@ -1,0 +1,56 @@
+# Reusable: checks a piece of text against a house style guide.
+#
+# Chainable subgraph. Its terminal nodes declare the exit labels the parent
+# routes on, and leave them without edges so inlining can hang the parent's
+# onward edge there.
+version: v1
+name: house-style
+description: Flags style violations and decides whether text is publishable.
+
+entry: scan
+
+state:
+  text: string
+  findings: { type: array, reducer: append }
+  severity: string
+
+nodes:
+  scan:
+    kind: function
+    fn: match_style_rules
+    args:
+      input: text
+    routes: [clean, violations]
+
+  grade:
+    kind: model
+    model: fast
+    prompt: |
+      Rate each style violation as blocking or advisory. Blocking means the
+      text cannot run as written.
+    output_schema:
+      type: object
+      properties:
+        severity:
+          type: string
+          enum: [blocking, advisory]
+      required: [severity]
+    routes: [passed, blocked]
+
+  passed:
+    kind: function
+    fn: mark_style_clean
+    routes: [ok]
+
+  blocked:
+    kind: function
+    fn: mark_style_blocked
+    routes: [rejected]
+
+edges:
+  scan:
+    clean: passed
+    violations: grade
+  grade:
+    passed: passed
+    blocked: blocked

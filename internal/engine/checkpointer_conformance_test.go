@@ -1,0 +1,474 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// Both stores have to behave identically, since the executor is tested
+// against the in-memory one and runs in production against SQLite. Any
+// difference between them is a bug that only shows up in production, so
+// every case here runs against both.
+func eachCheckpointer(t *testing.T, run func(t *testing.T, cp Checkpointer)) {
+	t.Helper()
+
+	t.Run("memory", func(t *testing.T) {
+		run(t, NewMemoryCheckpointer())
+	})
+
+	t.Run("sqlite", func(t *testing.T) {
+		cp, err := OpenSQLite(filepath.Join(t.TempDir(), "checkpoints.db"))
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		t.Cleanup(func() { cp.Close() })
+		run(t, cp)
+	})
+}
+
+func TestCheckpointerSaveAndLoad(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		state := NewState([]Channel{
+			{Name: "query", Type: TypeString},
+			{Name: "count", Type: TypeInteger},
+			{Name: "log", Type: TypeArray, Reducer: ReducerAppend},
+		})
+		if err := state.Merge([]Channel{
+			{Name: "query", Type: TypeString},
+			{Name: "count", Type: TypeInteger},
+			{Name: "log", Type: TypeArray, Reducer: ReducerAppend},
+		}, map[string]Writes{"n": {"query": "hello", "count": 3, "log": "first"}}); err != nil {
+			t.Fatalf("seeding state: %v", err)
+		}
+
+		saved, err := cp.Save(ctx, &Checkpoint{
+			ThreadID: "t1",
+			Node:     "work",
+			Depth:    1,
+			Status:   StatusRunning,
+			State:    state,
+			Next:     []string{"a", "b"},
+			Attempts: map[string]int{"work": 2},
+		})
+		if err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		if saved.Seq != 0 {
+			t.Errorf("first seq = %d, want 0", saved.Seq)
+		}
+
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.Node != "work" || got.Depth != 1 || got.Status != StatusRunning {
+			t.Errorf("metadata lost: %+v", got)
+		}
+		if len(got.Next) != 2 || got.Next[0] != "a" {
+			t.Errorf("Next = %v, want [a b]", got.Next)
+		}
+		if got.Attempts["work"] != 2 {
+			t.Errorf("Attempts = %v, want work:2", got.Attempts)
+		}
+
+		if v, _ := got.State.Get("query"); v != "hello" {
+			t.Errorf("query = %v, want hello", v)
+		}
+		// JSON has one number type, so a round-trip through SQLite widens
+		// an int. Both stores must agree on what comes back.
+		if v, _ := got.State.Get("count"); !numericallyEqual(v, 3) {
+			t.Errorf("count = %v (%T), want 3", v, v)
+		}
+		if v, _ := got.State.Get("log"); len(v.([]any)) != 1 {
+			t.Errorf("log = %v, want one entry", v)
+		}
+	})
+}
+
+func numericallyEqual(v any, want float64) bool {
+	f, ok := toFloat(v)
+	return ok && f == want
+}
+
+func TestCheckpointerAssignsSequenceNumbers(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		for i := 0; i < 5; i++ {
+			saved, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning})
+			if err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+			if saved.Seq != i {
+				t.Fatalf("seq = %d, want %d: the store assigns these, not the caller", saved.Seq, i)
+			}
+		}
+
+		all, err := cp.List(ctx, "t1")
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(all) != 5 {
+			t.Fatalf("listed %d, want 5", len(all))
+		}
+		for i, c := range all {
+			if c.Seq != i {
+				t.Errorf("List is not in order: position %d holds seq %d", i, c.Seq)
+			}
+		}
+	})
+}
+
+// Sequence numbers must keep climbing after a prune, or the next save
+// collides with a step that still exists and Latest starts lying.
+func TestCheckpointerSequenceSurvivesPruning(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		for i := 0; i < 5; i++ {
+			if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning}); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+		}
+		if _, err := cp.Prune(ctx, "t1", []int{4}); err != nil {
+			t.Fatalf("Prune: %v", err)
+		}
+
+		next, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning})
+		if err != nil {
+			t.Fatalf("Save after prune: %v", err)
+		}
+		if next.Seq <= 4 {
+			t.Fatalf("seq = %d after pruning to seq 4, want something higher", next.Seq)
+		}
+
+		latest, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if latest.Seq != next.Seq {
+			t.Errorf("Latest = seq %d, want the newest %d", latest.Seq, next.Seq)
+		}
+	})
+}
+
+func TestCheckpointerGetBySequence(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		for _, node := range []string{"a", "b", "c"} {
+			if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Node: node, Status: StatusRunning}); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+		}
+
+		got, err := cp.Get(ctx, "t1", 1)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if got.Node != "b" {
+			t.Errorf("Get(1).Node = %q, want b", got.Node)
+		}
+
+		if _, err := cp.Get(ctx, "t1", 99); !errors.Is(err, ErrNoCheckpoint) {
+			t.Errorf("Get on a missing step should be ErrNoCheckpoint, got %v", err)
+		}
+	})
+}
+
+func TestCheckpointerUnknownThread(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Latest(ctx, "ghost"); !errors.Is(err, ErrNoCheckpoint) {
+			t.Errorf("Latest on an unknown thread = %v, want ErrNoCheckpoint", err)
+		}
+		all, err := cp.List(ctx, "ghost")
+		if err != nil {
+			t.Errorf("List on an unknown thread should be empty, not an error: %v", err)
+		}
+		if len(all) != 0 {
+			t.Errorf("listed %d for an unknown thread", len(all))
+		}
+	})
+}
+
+func TestCheckpointerPruneKeepsWhatItIsTold(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		for i := 0; i < 6; i++ {
+			if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning}); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+		}
+
+		deleted, err := cp.Prune(ctx, "t1", []int{0, 5})
+		if err != nil {
+			t.Fatalf("Prune: %v", err)
+		}
+		if deleted != 4 {
+			t.Errorf("deleted %d, want 4", deleted)
+		}
+
+		all, _ := cp.List(ctx, "t1")
+		if len(all) != 2 {
+			t.Fatalf("kept %d, want 2", len(all))
+		}
+		// Sequence numbers are preserved rather than renumbered, so a
+		// reference held elsewhere still points at the same step.
+		if all[0].Seq != 0 || all[1].Seq != 5 {
+			t.Errorf("kept seqs %d and %d, want 0 and 5", all[0].Seq, all[1].Seq)
+		}
+	})
+}
+
+func TestCheckpointerThreads(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		for _, id := range []string{"beta", "alpha", "gamma"} {
+			if _, err := cp.Save(ctx, &Checkpoint{ThreadID: id, Status: StatusRunning}); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+		}
+		ids, err := cp.Threads(ctx)
+		if err != nil {
+			t.Fatalf("Threads: %v", err)
+		}
+		if len(ids) != 3 {
+			t.Fatalf("got %v, want 3 threads", ids)
+		}
+		if ids[0] != "alpha" || ids[2] != "gamma" {
+			t.Errorf("threads = %v, want them sorted", ids)
+		}
+	})
+}
+
+func TestCheckpointerRejectsAnEmptyThreadID(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		if _, err := cp.Save(context.Background(), &Checkpoint{Status: StatusRunning}); err == nil {
+			t.Error("a checkpoint with no thread id should be refused")
+		}
+	})
+}
+
+// A stored checkpoint must not alias the caller's, or a live run mutating
+// its state would corrupt what a resume reads back.
+func TestCheckpointerStoresACopy(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		channels := []Channel{{Name: "draft", Type: TypeString}}
+		state := NewState(channels)
+		if err := state.Merge(channels, map[string]Writes{"n": {"draft": "original"}}); err != nil {
+			t.Fatalf("seeding: %v", err)
+		}
+
+		if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning, State: state}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		// The run carries on and overwrites the channel.
+		if err := state.Merge(channels, map[string]Writes{"n": {"draft": "changed"}}); err != nil {
+			t.Fatalf("mutating: %v", err)
+		}
+
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if v, _ := got.State.Get("draft"); v != "original" {
+			t.Errorf("stored state = %v, want the value as it stood when saved", v)
+		}
+	})
+}
+
+// The executor is written against the interface, so it must produce the
+// same run whichever store is behind it.
+func TestExecutorAgainstEitherCheckpointer(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		r := newRunner().
+			on("a", scripted{res: Result{Route: "next", Writes: Writes{"log": "a"}}}).
+			on("b", scripted{res: Result{Route: "next", Writes: Writes{"log": "b"}}}).
+			on("c", scripted{res: Result{Writes: Writes{"log": "c"}}})
+
+		e := &Executor{Graph: mustGraph(t, linearGraph), Runner: r, Checkpointer: cp}
+		final, err := e.Run(context.Background(), "t1")
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if final.Status != StatusSucceeded {
+			t.Errorf("status = %v, want succeeded", final.Status)
+		}
+		log, _ := final.State.Get("log")
+		if items, _ := log.([]any); len(items) != 3 {
+			t.Errorf("log = %v, want three entries", items)
+		}
+	})
+}
+
+// Retention is written against the interface too.
+func TestRetentionAgainstEitherCheckpointer(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		base := time.Now()
+		for i := 0; i < 4; i++ {
+			save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusRunning}, base.Add(time.Duration(i)*time.Second))
+		}
+		save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusSucceeded}, base.Add(4*time.Second))
+
+		deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), StatusSucceeded)
+		if err != nil {
+			t.Fatalf("Retain: %v", err)
+		}
+		if deleted != 4 {
+			t.Errorf("deleted %d, want the 4 intermediate steps", deleted)
+		}
+
+		r, err := BuildReport(ctx, cp, "t1", "x")
+		if err != nil {
+			t.Fatalf("BuildReport: %v", err)
+		}
+		if r.Status != StatusSucceeded {
+			t.Errorf("report status = %v", r.Status)
+		}
+	})
+}
+
+// Content addressing means a channel nobody touched is stored once and
+// referenced by every checkpoint that kept it, rather than copied into
+// each. This is what makes checkpointing every agent step affordable.
+func TestSQLiteStoresUnchangedChannelsOnce(t *testing.T) {
+	ctx := context.Background()
+	cp, err := OpenSQLite(filepath.Join(t.TempDir(), "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer cp.Close()
+
+	channels := []Channel{
+		{Name: "big", Type: TypeString},
+		{Name: "counter", Type: TypeInteger, Reducer: ReducerAdd},
+	}
+	state := NewState(channels)
+	if err := state.Merge(channels, map[string]Writes{"n": {"big": "a value that never changes"}}); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+
+	// Twenty steps, each touching only the counter.
+	for i := 0; i < 20; i++ {
+		if err := state.Merge(channels, map[string]Writes{"n": {"counter": 1}}); err != nil {
+			t.Fatalf("merge: %v", err)
+		}
+		if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning, State: state}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+	}
+
+	// Every checkpoint references the channel, and they all point at one
+	// stored value.
+	var bigRefs, bigStored int
+	if err := cp.db.QueryRowContext(ctx,
+		`SELECT COUNT(*), COUNT(DISTINCT hash) FROM checkpoint_channels WHERE channel = 'big'`).
+		Scan(&bigRefs, &bigStored); err != nil {
+		t.Fatalf("counting: %v", err)
+	}
+	if bigRefs != 20 {
+		t.Errorf("the channel is referenced %d times, want once per checkpoint", bigRefs)
+	}
+	if bigStored != 1 {
+		t.Errorf("the unchanged channel is stored %d times, want 1", bigStored)
+	}
+
+	// The counter genuinely changes every step, so it is stored every
+	// time. Content addressing does not and cannot help there.
+	var counterCopies int
+	if err := cp.db.QueryRowContext(ctx,
+		`SELECT COUNT(DISTINCT hash) FROM checkpoint_channels WHERE channel = 'counter'`).Scan(&counterCopies); err != nil {
+		t.Fatalf("counting: %v", err)
+	}
+	if counterCopies != 20 {
+		t.Errorf("the changing channel has %d distinct values, want 20", counterCopies)
+	}
+}
+
+// Pruning has to release the values nothing points at any more, or the
+// file keeps growing after retention has run.
+func TestSQLitePruneReleasesOrphanedValues(t *testing.T) {
+	ctx := context.Background()
+	cp, err := OpenSQLite(filepath.Join(t.TempDir(), "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer cp.Close()
+
+	channels := []Channel{{Name: "draft", Type: TypeString}}
+	state := NewState(channels)
+	for i := range 5 {
+		if err := state.Merge(channels, map[string]Writes{"n": {"draft": string(rune('a' + i))}}); err != nil {
+			t.Fatalf("merge: %v", err)
+		}
+		if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning, State: state}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+	}
+
+	var before int
+	if err := cp.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM channel_values`).Scan(&before); err != nil {
+		t.Fatalf("counting: %v", err)
+	}
+	if before != 5 {
+		t.Fatalf("stored %d values, want 5 distinct ones", before)
+	}
+
+	if _, err := cp.Prune(ctx, "t1", []int{4}); err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+
+	var after int
+	if err := cp.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM channel_values`).Scan(&after); err != nil {
+		t.Fatalf("counting: %v", err)
+	}
+	if after != 1 {
+		t.Errorf("%d values survived pruning, want 1", after)
+	}
+}
+
+// The point of SQLite over the in-memory store is that a checkpoint
+// outlives the process.
+func TestSQLiteSurvivesReopening(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "checkpoints.db")
+
+	channels := []Channel{{Name: "draft", Type: TypeString}}
+	state := NewState(channels)
+	if err := state.Merge(channels, map[string]Writes{"n": {"draft": "persisted"}}); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+
+	first, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	if _, err := first.Save(ctx, &Checkpoint{
+		ThreadID: "t1", Status: StatusRunning, Node: "work", State: state, Next: []string{"b"},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	first.Close()
+
+	second, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("reopening: %v", err)
+	}
+	defer second.Close()
+
+	got, err := second.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest after reopening: %v", err)
+	}
+	if v, _ := got.State.Get("draft"); v != "persisted" {
+		t.Errorf("draft = %v, want the value written before the process ended", v)
+	}
+	if got.Node != "work" || len(got.Next) != 1 {
+		t.Errorf("metadata lost across reopen: %+v", got)
+	}
+}

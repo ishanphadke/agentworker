@@ -1,0 +1,108 @@
+# Classifies free-text survey responses by consensus.
+#
+# The voting pattern. One prompt is sampled several times in a single
+# super-step and a function decides the winner. Three cheap samples from a
+# small local model can beat one expensive answer, which is why this shape
+# earns its place on a laptop.
+#
+# The append reducer is load bearing: under a replace channel the parallel
+# writes would collide and the run would stop rather than lose two of them.
+version: v1
+name: survey-consensus
+description: Labels survey responses by majority vote across samples.
+
+entry: load
+
+state:
+  responses: { type: array, reducer: append }
+  votes: { type: array, reducer: append }
+  label: string
+  confidence: { type: number, reducer: add }
+  disputed: { type: array, reducer: append }
+
+nodes:
+  load:
+    kind: tool
+    tool: survey_fetch
+    routes: [loaded]
+
+  fan_out:
+    kind: function
+    fn: prepare_ballots
+    args:
+      items: responses
+    routes: [vote]
+
+  sample_a:
+    kind: model
+    model: fast
+    prompt: Label this response with one theme.
+    output_schema:
+      type: object
+      properties:
+        theme: { type: string }
+      required: [theme]
+    routes: [voted]
+
+  sample_b:
+    kind: model
+    model: fast
+    prompt: Label this response with one theme.
+    output_schema:
+      type: object
+      properties:
+        theme: { type: string }
+      required: [theme]
+    routes: [voted]
+
+  sample_c:
+    kind: model
+    model: fast
+    prompt: Label this response with one theme.
+    output_schema:
+      type: object
+      properties:
+        theme: { type: string }
+      required: [theme]
+    routes: [voted]
+
+  tally:
+    kind: function
+    fn: majority_vote
+    args:
+      ballots: votes
+    routes: [agreed, split]
+
+  # A tie goes to a person rather than to whichever sample happened to be
+  # first, since the point of voting is that no single sample is trusted.
+  break_tie:
+    kind: human
+    prompt: |
+      The samples disagreed. Pick the theme that fits.
+    expires: 5d
+    routes: [resolved]
+
+  store:
+    kind: tool
+    tool: survey_write_label
+    args:
+      label: label
+
+edges:
+  load:
+    loaded: fan_out
+  fan_out:
+    vote: [sample_a, sample_b, sample_c]
+  # The ballots converge on one tally, which runs after the last sample
+  # lands rather than once per sample.
+  sample_a:
+    voted: tally
+  sample_b:
+    voted: tally
+  sample_c:
+    voted: tally
+  tally:
+    agreed: store
+    split: break_tie
+  break_tie:
+    resolved: store

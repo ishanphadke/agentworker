@@ -1,0 +1,40 @@
+# INVALID: a declared route has nowhere to go, and an edge names a route
+# the node never emits.
+#
+# Expected: which has no edge
+#
+# Both halves of the route contract are broken here on purpose. The
+# classifier can emit "urgent" with no edge for it, which would strand the
+# run mid-graph. It also has an edge for "urgnet", which is the typo that
+# usually explains why the real label went unwired.
+#
+# The reserved "error" route is exempt from the second check, since any
+# node can exhaust its retries whether or not it declares the label.
+version: v1
+name: route-without-edge
+entry: classify
+
+nodes:
+  classify:
+    kind: model
+    model: fast
+    prompt: Rate the urgency.
+    output_schema:
+      type: object
+      properties:
+        urgency: { type: string }
+      required: [urgency]
+    routes: [urgent, routine]
+
+  handle_routine:
+    kind: function
+    fn: queue_it
+
+  handle_urgent:
+    kind: function
+    fn: page_someone
+
+edges:
+  classify:
+    routine: handle_routine
+    urgnet: handle_urgent

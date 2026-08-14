@@ -1,0 +1,147 @@
+# Summarizes a mailbox over a timeframe.
+#
+# The fan-out is the interesting part: three summarizers run in one
+# super-step over different slices, and an append reducer collects all
+# three. Under a replace channel two of them would be silently lost.
+version: v1
+name: email-digest
+description: Reads a timeframe of mail and produces one digest.
+
+entry: fetch
+
+state:
+  since: string
+  until: string
+  threads: { type: array, reducer: append }
+  summaries: { type: array, reducer: append }
+  action_items: { type: array, reducer: append }
+  digest: string
+  recipient: string
+
+nodes:
+  fetch:
+    kind: tool
+    tool: mail_search
+    args:
+      after: since
+      before: until
+    retry:
+      per_entry: 3
+      max_entries: 2
+    routes: [fetched, empty]
+
+  partition:
+    kind: function
+    fn: split_by_thread
+    args:
+      messages: threads
+    routes: [ready]
+
+  summarize_urgent:
+    kind: model
+    model: fast
+    prompt: Summarize the threads that look time sensitive.
+    output_schema:
+      type: object
+      properties:
+        summary: { type: string }
+      required: [summary]
+    routes: [summarized]
+
+  summarize_projects:
+    kind: model
+    model: fast
+    prompt: Summarize the threads tied to ongoing projects.
+    output_schema:
+      type: object
+      properties:
+        summary: { type: string }
+      required: [summary]
+    routes: [summarized]
+
+  summarize_rest:
+    kind: model
+    model: fast
+    prompt: Summarize everything else briefly.
+    output_schema:
+      type: object
+      properties:
+        summary: { type: string }
+      required: [summary]
+    routes: [summarized]
+
+  collate:
+    kind: function
+    fn: order_summaries
+    args:
+      parts: summaries
+    routes: [collated]
+
+  extract_actions:
+    kind: model
+    model: smart
+    prompt: |
+      Pull out anything that needs a reply or a decision, with who owes it.
+    output_schema:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { type: string }
+      required: [items]
+    routes: [extracted]
+
+  compose:
+    kind: model
+    model: smart
+    prompt: Write the digest, leading with anything that needs a reply.
+    output_schema:
+      type: object
+      properties:
+        digest: { type: string }
+      required: [digest]
+    routes: [composed]
+
+  deliver:
+    kind: tool
+    tool: mail_send
+    args:
+      to: recipient
+      body: digest
+
+  nothing_to_do:
+    kind: function
+    fn: record_empty_window
+
+  fetch_failed:
+    kind: tool
+    tool: notify_owner
+    args:
+      detail: since
+
+edges:
+  fetch:
+    fetched: partition
+    empty: nothing_to_do
+    error: fetch_failed
+  # One label, three targets: they all run in the same super-step.
+  partition:
+    ready: [summarize_urgent, summarize_projects, summarize_rest]
+  # And all three converge on one node, which runs once after the last of
+  # them finishes rather than once per arrival.
+  summarize_urgent:
+    summarized: collate
+  summarize_projects:
+    summarized: collate
+  summarize_rest:
+    summarized: collate
+  collate:
+    collated: extract_actions
+  extract_actions:
+    extracted: compose
+  compose:
+    composed: deliver
+
+retention:
+  on_success: report_only
+  on_failure: keep_all

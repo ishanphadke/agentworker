@@ -1,0 +1,297 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+)
+
+// ErrNoCheckpoint is returned when a thread has nothing saved, which is
+// how a caller tells a fresh run from a resumable one.
+var ErrNoCheckpoint = errors.New("no checkpoint for thread")
+
+// RunStatus is where a run stands. Every terminal status other than
+// Succeeded keeps its checkpoints, because a failure is when someone wants
+// to rewind and look.
+type RunStatus int
+
+const (
+	StatusRunning RunStatus = iota
+	StatusAwaitingApproval
+	StatusSucceeded
+	StatusFailed
+	StatusCancelled
+	StatusBudgetExhausted
+	StatusApprovalAbandoned
+)
+
+func (s RunStatus) String() string {
+	switch s {
+	case StatusRunning:
+		return "running"
+	case StatusAwaitingApproval:
+		return "awaiting_approval"
+	case StatusSucceeded:
+		return "succeeded"
+	case StatusFailed:
+		return "failed"
+	case StatusCancelled:
+		return "cancelled"
+	case StatusBudgetExhausted:
+		return "budget_exhausted"
+	case StatusApprovalAbandoned:
+		return "approval_abandoned"
+	default:
+		return fmt.Sprintf("RunStatus(%d)", int(s))
+	}
+}
+
+// Terminal reports whether the run has stopped for good.
+func (s RunStatus) Terminal() bool {
+	switch s {
+	case StatusSucceeded, StatusFailed, StatusCancelled, StatusBudgetExhausted, StatusApprovalAbandoned:
+		return true
+	}
+	return false
+}
+
+// Failure reports whether retention should treat the run as a failure.
+// Cancelled counts, because cancelling usually means something looked
+// wrong and forking from an earlier step is the point. Budget exhaustion
+// counts, because it often means a loop worth fixing. An abandoned
+// approval counts once its expiry passes.
+func (s RunStatus) Failure() bool {
+	switch s {
+	case StatusFailed, StatusCancelled, StatusBudgetExhausted, StatusApprovalAbandoned:
+		return true
+	}
+	return false
+}
+
+// Checkpoint is the state of one run at one step, plus what it takes to
+// resume from there.
+//
+// Node and Depth exist because agent nodes checkpoint every step. A five
+// node graph containing one long agent produces a hundred checkpoints, and
+// without knowing which node owns each one, the dashboard cannot collapse
+// them and rewind cannot address a graph step by name. Depth is 0 for a
+// step of the graph itself and 1 inside an agent loop.
+type Checkpoint struct {
+	ThreadID string
+	Seq      int
+	Node     string
+	Depth    int
+	Status   RunStatus
+
+	State *State
+
+	// Next names the nodes to activate when the run resumes. Empty on a
+	// terminal checkpoint.
+	Next []string
+
+	// Attempts counts the failed runs of each node in this thread. It
+	// lives here rather than in State because the retry ceiling is scoped
+	// to the run, and an error route leading back to a node must not reset
+	// it. Successful runs cost nothing, so a node an agent loop or a cycle
+	// visits repeatedly does not exhaust a budget meant for failures.
+	Attempts map[string]int
+
+	CreatedAt time.Time
+}
+
+// Clone returns a copy safe to hand out, so a caller holding a checkpoint
+// cannot reach into a store's internals.
+func (c *Checkpoint) Clone() *Checkpoint {
+	out := *c
+	if c.State != nil {
+		out.State = c.State.Clone()
+	}
+	if c.Next != nil {
+		out.Next = append([]string(nil), c.Next...)
+	}
+	if c.Attempts != nil {
+		out.Attempts = make(map[string]int, len(c.Attempts))
+		for k, v := range c.Attempts {
+			out.Attempts[k] = v
+		}
+	}
+	return &out
+}
+
+// Checkpointer stores run state so a crash resumes at the last step rather
+// than the start.
+//
+// Implementations must be safe for concurrent use. The daemon runs
+// scheduled jobs while the server reads sessions for the dashboard.
+type Checkpointer interface {
+	// Save writes a checkpoint. Seq is assigned by the store and returned
+	// on the checkpoint, so callers never invent one and two writers
+	// cannot collide on the same number.
+	Save(ctx context.Context, c *Checkpoint) (*Checkpoint, error)
+
+	// Latest returns the newest checkpoint for a thread, which is where a
+	// resume starts. It returns ErrNoCheckpoint when the thread is unknown.
+	Latest(ctx context.Context, threadID string) (*Checkpoint, error)
+
+	// List returns every checkpoint for a thread, oldest first. Rewind and
+	// fork read this.
+	List(ctx context.Context, threadID string) ([]*Checkpoint, error)
+
+	// Get returns one checkpoint by sequence number, which is what forking
+	// from a specific step needs.
+	Get(ctx context.Context, threadID string, seq int) (*Checkpoint, error)
+
+	// Prune deletes checkpoints for a thread, keeping the ones whose
+	// sequence numbers are listed. Retention calls this on success to drop
+	// intermediate steps while keeping the last, so a finished thread can
+	// still be continued or forked.
+	Prune(ctx context.Context, threadID string, keep []int) (deleted int, err error)
+
+	// Threads returns the ids the store knows about, which retention
+	// sweeps and the dashboard both need.
+	Threads(ctx context.Context) ([]string, error)
+}
+
+// MemoryCheckpointer keeps checkpoints in memory. It exists so the
+// executor can be tested with no database, and it is the reference the
+// SQLite implementation is checked against.
+type MemoryCheckpointer struct {
+	mu      sync.RWMutex
+	threads map[string][]*Checkpoint
+}
+
+// NewMemoryCheckpointer returns an empty in-memory store.
+func NewMemoryCheckpointer() *MemoryCheckpointer {
+	return &MemoryCheckpointer{threads: map[string][]*Checkpoint{}}
+}
+
+var _ Checkpointer = (*MemoryCheckpointer)(nil)
+
+func (m *MemoryCheckpointer) Save(ctx context.Context, c *Checkpoint) (*Checkpoint, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.ThreadID == "" {
+		return nil, errors.New("checkpoint has no thread id")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	stored := c.Clone()
+	// One past the highest sequence in use, rather than the count. After
+	// retention prunes a thread down to its last checkpoint, a count would
+	// hand out a number that step already holds, and Latest would start
+	// returning something other than the newest.
+	stored.Seq = 0
+	for _, existing := range m.threads[c.ThreadID] {
+		if existing.Seq >= stored.Seq {
+			stored.Seq = existing.Seq + 1
+		}
+	}
+	if stored.CreatedAt.IsZero() {
+		stored.CreatedAt = nowFunc()
+	}
+	m.threads[c.ThreadID] = append(m.threads[c.ThreadID], stored)
+
+	return stored.Clone(), nil
+}
+
+func (m *MemoryCheckpointer) Latest(ctx context.Context, threadID string) (*Checkpoint, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	saved := m.threads[threadID]
+	if len(saved) == 0 {
+		return nil, fmt.Errorf("%w: %q", ErrNoCheckpoint, threadID)
+	}
+	return saved[len(saved)-1].Clone(), nil
+}
+
+func (m *MemoryCheckpointer) List(ctx context.Context, threadID string) ([]*Checkpoint, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	saved := m.threads[threadID]
+	out := make([]*Checkpoint, 0, len(saved))
+	for _, c := range saved {
+		out = append(out, c.Clone())
+	}
+	return out, nil
+}
+
+func (m *MemoryCheckpointer) Get(ctx context.Context, threadID string, seq int) (*Checkpoint, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	for _, c := range m.threads[threadID] {
+		if c.Seq == seq {
+			return c.Clone(), nil
+		}
+	}
+	return nil, fmt.Errorf("%w: %q step %d", ErrNoCheckpoint, threadID, seq)
+}
+
+func (m *MemoryCheckpointer) Prune(ctx context.Context, threadID string, keep []int) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	keeping := make(map[int]bool, len(keep))
+	for _, s := range keep {
+		keeping[s] = true
+	}
+
+	saved := m.threads[threadID]
+	kept := make([]*Checkpoint, 0, len(keeping))
+	for _, c := range saved {
+		if keeping[c.Seq] {
+			kept = append(kept, c)
+		}
+	}
+	// Sequence numbers are preserved rather than renumbered, so a
+	// reference held elsewhere still points at the same step.
+	m.threads[threadID] = kept
+	return len(saved) - len(kept), nil
+}
+
+func (m *MemoryCheckpointer) Threads(ctx context.Context) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	out := make([]string, 0, len(m.threads))
+	for id := range m.threads {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// nowFunc is the clock the stores use, replaceable in tests.
+var nowFunc = time.Now
+
+// timeFromUnixNano converts a stored timestamp back to a Time, mapping zero
+// to the zero Time rather than to the epoch.
+func timeFromUnixNano(n int64) time.Time {
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}

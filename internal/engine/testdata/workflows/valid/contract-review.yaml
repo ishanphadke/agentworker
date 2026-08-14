@@ -1,0 +1,133 @@
+# Reviews an inbound contract before signature.
+#
+# Human heavy, and the interesting part is that the three review steps have
+# deliberately different expiries. The global three day default exists for
+# unattended permission asks, and a standing legal review that runs on its
+# own cadence would be killed by it, so it sets its own.
+version: v1
+name: contract-review
+description: Reads a contract, flags risk, and routes it for signature.
+
+entry: ingest
+
+state:
+  contract: string
+  clauses: { type: array, reducer: append }
+  risks: { type: array, reducer: append }
+  risk_level: string
+  redlines: string
+  signed: string
+
+nodes:
+  ingest:
+    kind: tool
+    tool: pdf_extract
+    args:
+      document: contract
+    retry:
+      per_entry: 2
+      max_entries: 2
+    routes: [extracted]
+
+  split_clauses:
+    kind: function
+    fn: split_clauses
+    args:
+      text: contract
+    routes: [split]
+
+  assess:
+    kind: model
+    model: smart
+    prompt: |
+      Flag any clause that shifts liability, auto-renews, or limits our
+      ability to leave. Quote the clause you mean.
+    output_schema:
+      type: object
+      properties:
+        risk_level:
+          type: string
+          enum: [low, medium, high]
+        risks:
+          type: array
+          items: { type: string }
+      required: [risk_level, risks]
+    routes: [low, medium, high]
+
+  # Waits as long as it takes. A contract sitting with counsel is not a
+  # stalled run.
+  legal_review:
+    kind: human
+    prompt: |
+      High risk clauses were flagged. Review before this goes further.
+    expires: never
+    routes: [cleared, redline]
+
+  # A routine check that should time out and escalate rather than sit.
+  manager_review:
+    kind: human
+    prompt: |
+      Medium risk. Approve, or send to legal.
+    expires: 2d
+    routes: [approved, escalate]
+
+  draft_redlines:
+    kind: model
+    model: smart
+    prompt: Draft redlines for the flagged clauses.
+    output_schema:
+      type: object
+      properties:
+        redlines: { type: string }
+      required: [redlines]
+    routes: [drafted]
+
+  send_redlines:
+    kind: tool
+    tool: mail_send
+    args:
+      body: redlines
+
+  # Uses the global default, which is what an unattended step should do.
+  signature:
+    kind: human
+    prompt: |
+      Ready for signature.
+    routes: [sign, decline]
+
+  countersign:
+    kind: tool
+    tool: esign_submit
+    args:
+      document: contract
+
+  decline:
+    kind: function
+    fn: record_declined_contract
+    args:
+      reason: risk_level
+
+edges:
+  ingest:
+    extracted: split_clauses
+  split_clauses:
+    split: assess
+  assess:
+    low: signature
+    medium: manager_review
+    high: legal_review
+  legal_review:
+    cleared: signature
+    redline: draft_redlines
+  manager_review:
+    approved: signature
+    escalate: legal_review
+  draft_redlines:
+    drafted: send_redlines
+  signature:
+    sign: countersign
+    decline: decline
+
+retention:
+  on_success: report_only
+  on_failure: keep_all
