@@ -193,6 +193,73 @@ func TestCheckpointerUnknownThread(t *testing.T) {
 	})
 }
 
+// A cancelled context has to surface as cancellation from every method. The
+// executor reads ErrNoCheckpoint as "this thread is new", so a store that
+// reports cancellation as an unknown thread makes a cancelled resume start
+// the run over and write a fresh checkpoint on top of the real history.
+func TestCheckpointerHonoursContextCancellation(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		if _, err := cp.Save(context.Background(), newCheckpoint("t1", "a", 0)); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := cp.Save(ctx, newCheckpoint("t1", "b", 0)); !errors.Is(err, context.Canceled) {
+			t.Errorf("Save err = %v, want context.Canceled", err)
+		}
+		if _, err := cp.Latest(ctx, "t1"); !errors.Is(err, context.Canceled) {
+			t.Errorf("Latest err = %v, want context.Canceled", err)
+		}
+		if _, err := cp.List(ctx, "t1"); !errors.Is(err, context.Canceled) {
+			t.Errorf("List err = %v, want context.Canceled", err)
+		}
+		if _, err := cp.Get(ctx, "t1", 0); !errors.Is(err, context.Canceled) {
+			t.Errorf("Get err = %v, want context.Canceled", err)
+		}
+		if _, err := cp.Prune(ctx, "t1", nil); !errors.Is(err, context.Canceled) {
+			t.Errorf("Prune err = %v, want context.Canceled", err)
+		}
+		if _, err := cp.Threads(ctx); !errors.Is(err, context.Canceled) {
+			t.Errorf("Threads err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+// The store must not report a cancelled read as an unknown thread, because
+// the executor takes that as licence to start over. This is the run-level
+// consequence, checked end to end.
+func TestCancelledResumeKeepsTheTerminalCheckpoint(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		r := newRunner().
+			on("a", scripted{res: Result{Route: "next"}}).
+			on("b", scripted{res: Result{Route: "next"}}).
+			on("c", scripted{res: Result{}})
+
+		e := &Executor{Graph: mustGraph(t, linearGraph), Runner: r, Checkpointer: cp}
+		done, err := e.Run(context.Background(), "t1")
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+
+		dead, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := e.Run(dead, "t1"); !errors.Is(err, context.Canceled) {
+			t.Errorf("resuming on a dead context = %v, want context.Canceled", err)
+		}
+
+		latest, err := cp.Latest(context.Background(), "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if latest.Seq != done.Seq || latest.Status != done.Status {
+			t.Errorf("latest is seq %d %v, want the finished run at seq %d %v",
+				latest.Seq, latest.Status, done.Seq, done.Status)
+		}
+	})
+}
+
 func TestCheckpointerPruneKeepsWhatItIsTold(t *testing.T) {
 	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
 		ctx := context.Background()

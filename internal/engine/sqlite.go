@@ -176,17 +176,21 @@ func (s *SQLiteCheckpointer) Save(ctx context.Context, c *Checkpoint) (*Checkpoi
 }
 
 func (s *SQLiteCheckpointer) Latest(ctx context.Context, threadID string) (*Checkpoint, error) {
-	var seq int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT MAX(seq) FROM checkpoints WHERE thread_id = ?`, threadID).Scan(&seq)
-	if errors.Is(err, sql.ErrNoRows) {
+	// MAX over no rows yields one row holding NULL, so an unknown thread is
+	// an invalid scan rather than an absent one. Reading it as a nullable
+	// keeps that case apart from a cancelled context or a failing database,
+	// which must not be reported as an unknown thread: the executor treats
+	// ErrNoCheckpoint as permission to start the thread over, and doing that
+	// on a thread with history buries it under a fresh checkpoint.
+	var seq sql.NullInt64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT MAX(seq) FROM checkpoints WHERE thread_id = ?`, threadID).Scan(&seq); err != nil {
+		return nil, err
+	}
+	if !seq.Valid {
 		return nil, fmt.Errorf("%w: %q", ErrNoCheckpoint, threadID)
 	}
-	if err != nil {
-		// MAX over no rows yields NULL, which will not scan into an int.
-		return nil, fmt.Errorf("%w: %q", ErrNoCheckpoint, threadID)
-	}
-	return s.Get(ctx, threadID, seq)
+	return s.Get(ctx, threadID, int(seq.Int64))
 }
 
 func (s *SQLiteCheckpointer) Get(ctx context.Context, threadID string, seq int) (*Checkpoint, error) {
