@@ -189,6 +189,11 @@ func ExpireApprovals(ctx context.Context, cp Checkpointer, g *Graph, now time.Ti
 		abandoned := latest.Clone()
 		abandoned.Status = StatusApprovalAbandoned
 		abandoned.Next = nil
+		// Stamped with the sweep, not the moment the run parked. A store
+		// only fills this in when it is unset, so the clone would otherwise
+		// carry the parked checkpoint's time and the report would say the
+		// run ended the instant it stopped to ask.
+		abandoned.CreatedAt = now
 		if _, err := cp.Save(ctx, abandoned); err != nil {
 			return nil, err
 		}

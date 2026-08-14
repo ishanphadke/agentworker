@@ -295,6 +295,45 @@ func TestExpireApprovalsAbandonsAStaleAsk(t *testing.T) {
 	}
 }
 
+// The wait is the only interesting thing about an abandoned approval, so
+// the checkpoint that records it has to be stamped when the sweep ran
+// rather than when the run parked.
+func TestAbandonedApprovalReportsTheWholeWait(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	g := mustGraph(t, reviewGraph)
+
+	started := time.Now().Add(-100 * 24 * time.Hour)
+	parked := started.Add(30 * time.Second)
+	swept := time.Now()
+
+	save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusRunning, Node: "draft"}, started)
+	save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusAwaitingApproval, Node: "quick"}, parked)
+
+	if _, err := ExpireApprovals(ctx, cp, g, swept); err != nil {
+		t.Fatalf("ExpireApprovals: %v", err)
+	}
+
+	latest, _ := cp.Latest(ctx, "t1")
+	if !latest.CreatedAt.Equal(swept) {
+		t.Errorf("abandoned at %v, want the sweep time %v", latest.CreatedAt, swept)
+	}
+
+	r, err := BuildReport(ctx, cp, "t1", "x")
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	if r.WaitingForHuman < 99*24*time.Hour {
+		t.Errorf("waiting = %v, want roughly the 100 days it sat unanswered", r.WaitingForHuman)
+	}
+	if r.Duration < 99*24*time.Hour {
+		t.Errorf("duration = %v, want it to cover the wait", r.Duration)
+	}
+	if !r.Ended.Equal(swept) {
+		t.Errorf("ended = %v, want the sweep time %v", r.Ended, swept)
+	}
+}
+
 func TestExpireApprovalsLeavesFreshAsksAlone(t *testing.T) {
 	ctx := context.Background()
 	cp := NewMemoryCheckpointer()
