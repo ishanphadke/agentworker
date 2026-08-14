@@ -227,18 +227,22 @@ func TestBuildReportOnAnUnknownThread(t *testing.T) {
 	}
 }
 
+// Three review steps with deliberately different expiries, each on its own
+// branch so every one of them is reachable.
 const reviewGraph = `
 version: v1
 name: review
 entry: draft
 nodes:
-  draft: { kind: function, fn: write, routes: [done] }
+  draft: { kind: function, fn: write, routes: [routine, standing, patient] }
   quick: { kind: human, prompt: Approve? }
   weekly: { kind: human, prompt: Weekly review?, expires: never }
   slow: { kind: human, prompt: Take your time, expires: 30d }
 edges:
   draft:
-    done: quick
+    routine: quick
+    standing: weekly
+    patient: slow
 `
 
 // A parked run that nobody answers becomes abandoned, which is what gets it

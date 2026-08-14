@@ -277,6 +277,7 @@ var invalidSampleErrors = map[string]string{
 	"route-without-edge.yaml":    "which has no edge",
 	"reducer-type-mismatch.yaml": "append reducer but is a string",
 	"field-on-wrong-kind.yaml":   "is not valid on a function node",
+	"unreachable-node.yaml":      "is unreachable",
 }
 
 func TestInvalidSamplesAreRejected(t *testing.T) {
@@ -323,6 +324,7 @@ func TestInvalidSamplesNameWhatIsWrong(t *testing.T) {
 		"route-without-edge.yaml":    {"urgent", "urgnet"},
 		"reducer-type-mismatch.yaml": {"notes", "approved"},
 		"field-on-wrong-kind.yaml":   {"budget", "summarize"},
+		"unreachable-node.yaml":      {"reviewer", "page"},
 	}
 
 	for name, wants := range offenders {

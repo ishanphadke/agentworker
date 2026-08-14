@@ -281,3 +281,126 @@ nodes:
 		}
 	}
 }
+
+// A node nothing routes to can never run. Treating that as legal is what
+// let a dropped edge go unnoticed: the nodes past it went quiet instead of
+// failing, and every other check still passed.
+func TestValidateRejectsUnreachableNodes(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: start
+nodes:
+  start: { kind: function, fn: begin, routes: [done] }
+  middle: { kind: function, fn: work }
+  orphan: { kind: function, fn: never_runs }
+edges:
+  start:
+    done: middle
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("a node nothing routes to should be rejected")
+	}
+	if !strings.Contains(err.Error(), `node "orphan" is unreachable`) {
+		t.Errorf("error should name the orphan, got: %v", err)
+	}
+	if strings.Contains(err.Error(), `node "middle"`) {
+		t.Errorf("middle is reachable and should not be reported: %v", err)
+	}
+}
+
+// A node reached only when something fails is still reached.
+func TestValidateCountsTheErrorRouteAsReaching(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: work
+nodes:
+  work: { kind: tool, tool: web_fetch }
+  cleanup: { kind: function, fn: notify }
+edges:
+  work:
+    error: cleanup
+`
+	if err := Validate(mustParse(t, def)); err != nil {
+		t.Fatalf("a node on the error route is reachable: %v", err)
+	}
+}
+
+// Reachability follows cycles, so a loop's body is not reported as orphaned
+// just because the only way in is from further along.
+func TestValidateFollowsCyclesWhenCheckingReachability(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: check
+state:
+  tries: { type: integer, reducer: add }
+nodes:
+  check: { kind: function, fn: check, routes: [ok, again] }
+  retry: { kind: function, fn: bump, routes: [back] }
+  done: { kind: function, fn: finish }
+edges:
+  check:
+    ok: done
+    again: retry
+  retry:
+    back: check
+`
+	if err := Validate(mustParse(t, def)); err != nil {
+		t.Fatalf("a cycle should not make its own nodes unreachable: %v", err)
+	}
+}
+
+// Every node behind a fan-out is reachable, including through a join.
+func TestValidateReachabilityThroughForksAndJoins(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: split
+state:
+  results: { type: array, reducer: append }
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  a: { kind: function, fn: score, routes: [done] }
+  b: { kind: function, fn: score, routes: [done] }
+  join: { kind: function, fn: combine }
+edges:
+  split:
+    go: [a, b]
+  a:
+    done: join
+  b:
+    done: join
+`
+	if err := Validate(mustParse(t, def)); err != nil {
+		t.Fatalf("fork and join should both be reachable: %v", err)
+	}
+}
+
+// A bogus entry is reported on its own. Continuing from one would call
+// every node in the graph unreachable and bury the real problem.
+func TestValidateDoesNotPileUnreachabilityOnABadEntry(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: nowhere
+nodes:
+  a: { kind: function, fn: f, routes: [done] }
+  b: { kind: function, fn: g }
+edges:
+  a:
+    done: b
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("expected the bad entry to be reported")
+	}
+	if !strings.Contains(err.Error(), "entry node") {
+		t.Errorf("want the entry error, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "unreachable") {
+		t.Errorf("a bad entry should not also report every node unreachable: %v", err)
+	}
+}

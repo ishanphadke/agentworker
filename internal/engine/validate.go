@@ -94,6 +94,7 @@ func Validate(g *Graph) error {
 	}
 
 	validateRoutes(g, &errs)
+	validateReachable(g, ids, &errs)
 	validateParallelAgents(g, &errs)
 
 	if len(errs) > 0 {
@@ -217,6 +218,53 @@ func validateRoutes(g *Graph, errs *[]error) {
 			if !declared[label] {
 				add("node %q has an edge for route %q, which it never emits", n.ID, label)
 			}
+		}
+	}
+}
+
+// validateReachable rejects a node no route can arrive at.
+//
+// A node nothing points at can never run, so it is either a leftover from
+// an edit or a wiring mistake, and both are worth saying out loud. Treating
+// it as legal also hides worse problems: when a graph loses an edge, the
+// nodes past it go quiet rather than failing, and the run simply stops
+// early while every other check still passes.
+//
+// Reachability is computed after inlining, so a node reached only through
+// a subgraph counts as reached. The error route counts as an edge like any
+// other, since a node only ever entered on failure is still entered.
+func validateReachable(g *Graph, ids map[string]bool, errs *[]error) {
+	// A missing entry is already reported, and continuing from one would
+	// call every node unreachable on top of it.
+	if g.Entry == "" || !ids[g.Entry] {
+		return
+	}
+
+	reached := map[string]bool{g.Entry: true}
+	queue := []string{g.Entry}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+
+		e, ok := g.Edge(id)
+		if !ok {
+			continue
+		}
+		for _, label := range sortedKeys(e.Routes) {
+			for _, target := range e.Routes[label] {
+				if reached[target] {
+					continue
+				}
+				reached[target] = true
+				queue = append(queue, target)
+			}
+		}
+	}
+
+	// Reported in document order so the message matches the file.
+	for _, n := range g.Nodes {
+		if !reached[n.ID] {
+			*errs = append(*errs, fmt.Errorf("node %q is unreachable: no route leads to it", n.ID))
 		}
 	}
 }

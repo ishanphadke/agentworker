@@ -42,6 +42,7 @@ nodes:
       properties:
         theme: { type: string }
       required: [theme]
+    routes: [voted]
 
   sample_b:
     kind: model
@@ -52,6 +53,7 @@ nodes:
       properties:
         theme: { type: string }
       required: [theme]
+    routes: [voted]
 
   sample_c:
     kind: model
@@ -62,6 +64,7 @@ nodes:
       properties:
         theme: { type: string }
       required: [theme]
+    routes: [voted]
 
   tally:
     kind: function
@@ -90,6 +93,14 @@ edges:
     loaded: fan_out
   fan_out:
     vote: [sample_a, sample_b, sample_c]
+  # The ballots converge on one tally, which runs after the last sample
+  # lands rather than once per sample.
+  sample_a:
+    voted: tally
+  sample_b:
+    voted: tally
+  sample_c:
+    voted: tally
   tally:
     agreed: store
     split: break_tie

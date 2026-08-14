@@ -46,6 +46,7 @@ nodes:
       properties:
         summary: { type: string }
       required: [summary]
+    routes: [summarized]
 
   summarize_projects:
     kind: model
@@ -56,6 +57,7 @@ nodes:
       properties:
         summary: { type: string }
       required: [summary]
+    routes: [summarized]
 
   summarize_rest:
     kind: model
@@ -66,6 +68,7 @@ nodes:
       properties:
         summary: { type: string }
       required: [summary]
+    routes: [summarized]
 
   collate:
     kind: function
@@ -124,6 +127,14 @@ edges:
   # One label, three targets: they all run in the same super-step.
   partition:
     ready: [summarize_urgent, summarize_projects, summarize_rest]
+  # And all three converge on one node, which runs once after the last of
+  # them finishes rather than once per arrival.
+  summarize_urgent:
+    summarized: collate
+  summarize_projects:
+    summarized: collate
+  summarize_rest:
+    summarized: collate
   collate:
     collated: extract_actions
   extract_actions:
