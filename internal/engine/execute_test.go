@@ -643,3 +643,103 @@ edges:
 		t.Errorf("the sole route should have been taken, seen = %v", v)
 	}
 }
+
+// The shape a rollback is wired in: a node with no declared routes and an
+// error edge for when it runs out of attempts. Succeeding must not count as
+// having one way out, or the cleanup runs after every call that worked.
+func TestExecuteDoesNotTakeTheErrorRouteOnSuccess(t *testing.T) {
+	const def = `
+version: v1
+name: deploy
+entry: deploy
+state:
+  seen: string
+nodes:
+  deploy: { kind: tool, tool: deploy_site }
+  rollback: { kind: tool, tool: rollback_deploy }
+edges:
+  deploy:
+    error: rollback
+`
+	r := newRunner().
+		on("deploy", scripted{res: Result{}}).
+		on("rollback", scripted{res: Result{Writes: Writes{"seen": "rolled back"}}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("status = %v, want succeeded", final.Status)
+	}
+	if r.count("rollback") != 0 {
+		t.Errorf("rollback ran %d times after a deploy that worked", r.count("rollback"))
+	}
+	if v, _ := final.State.Get("seen"); v != "" {
+		t.Errorf("seen = %v, want the rollback never to have written", v)
+	}
+}
+
+// The same node still reaches its error route when it actually fails, which
+// is the whole reason the edge is there.
+func TestExecuteStillTakesTheErrorRouteOnFailure(t *testing.T) {
+	const def = `
+version: v1
+name: deploy
+entry: deploy
+state:
+  seen: string
+nodes:
+  deploy: { kind: tool, tool: deploy_site }
+  rollback: { kind: tool, tool: rollback_deploy }
+edges:
+  deploy:
+    error: rollback
+`
+	r := newRunner().
+		on("deploy", scripted{err: errors.New("the host refused")}).
+		on("rollback", scripted{res: Result{Writes: Writes{"seen": "rolled back"}}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, _ := final.State.Get("seen"); v != "rolled back" {
+		t.Errorf("seen = %v, want the rollback to have run", v)
+	}
+}
+
+// An error edge sitting beside one real route does not make the choice
+// ambiguous, since only one of the two is a way out of a node that worked.
+func TestExecuteTakesTheSoleRouteBesideAnErrorEdge(t *testing.T) {
+	const def = `
+version: v1
+name: implicit
+entry: build
+state:
+  seen: string
+nodes:
+  build: { kind: tool, tool: compile, routes: [built] }
+  publish: { kind: tool, tool: upload }
+  fix: { kind: tool, tool: repair }
+edges:
+  build:
+    built: publish
+    error: fix
+`
+	r := newRunner().
+		on("build", scripted{res: Result{}}).
+		on("publish", scripted{res: Result{Writes: Writes{"seen": "published"}}}).
+		on("fix", scripted{res: Result{Writes: Writes{"seen": "fixed"}}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if v, _ := final.State.Get("seen"); v != "published" {
+		t.Errorf("seen = %v, want the one non-error route to have been taken", v)
+	}
+}

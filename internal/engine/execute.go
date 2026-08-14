@@ -284,13 +284,22 @@ func (e *Executor) advance(ran []string, routes map[string]string, continuing ma
 
 		// A node with one way out may leave the label empty rather than
 		// naming its only route.
+		//
+		// The error route is never that way out. It belongs to a node that
+		// ran out of attempts, and step names it explicitly when that
+		// happens, so a node that succeeded has not taken it. A node whose
+		// only edge is the error route ends its branch on success, the same
+		// as a node with no edge at all: without this, a rollback wired
+		// behind a deploy runs after every deploy that worked.
 		if label == "" {
-			if len(edge.Routes) != 1 {
-				return nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(edge.Routes))
+			ways := waysOut(edge)
+			if len(ways) == 0 {
+				continue
 			}
-			for only := range edge.Routes {
-				label = only
+			if len(ways) > 1 {
+				return nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(ways))
 			}
+			label = ways[0]
 		}
 
 		targets, ok := edge.Targets(label)
@@ -304,6 +313,19 @@ func (e *Executor) advance(ran []string, routes map[string]string, continuing ma
 
 	sort.Strings(next)
 	return next, nil
+}
+
+// waysOut returns the labels a node can leave by having succeeded, sorted
+// so the error a caller sees does not depend on map iteration order.
+func waysOut(e *Edge) []string {
+	var out []string
+	for label := range e.Routes {
+		if label != ErrorRoute {
+			out = append(out, label)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // parkedOn returns the first human node among the active set, which is
