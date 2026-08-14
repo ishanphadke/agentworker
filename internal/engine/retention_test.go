@@ -201,6 +201,29 @@ func TestBuildReportNamesTheFailingNode(t *testing.T) {
 	}
 }
 
+// The test above hand-writes its checkpoints, so it only shows BuildReport
+// reads the field. This drives a real run into a real failure, which is
+// what the field is read after.
+func TestBuildReportNamesTheFailingNodeOfARealRun(t *testing.T) {
+	ctx := context.Background()
+	r := newRunner().
+		on("a", scripted{res: Result{Route: "next"}}).
+		on("b", scripted{err: errors.New("boom")})
+
+	e, cp := newExec(t, linearGraph, r)
+	if _, err := e.Run(ctx, "t1"); err == nil {
+		t.Fatal("want the run to fail")
+	}
+
+	report, err := BuildReport(ctx, cp, "t1", "x")
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	if report.FailedNode != "b" {
+		t.Errorf("failed node = %q, want b, which is the node that failed", report.FailedNode)
+	}
+}
+
 // Tool calls and tokens live in spans, not checkpoints, so the engine
 // leaves them for the observability layer rather than inventing them.
 func TestBuildReportLeavesSpanSourcedFieldsEmpty(t *testing.T) {

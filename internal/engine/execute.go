@@ -163,7 +163,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 	for _, id := range cur.Next {
 		n, ok := e.Graph.Node(id)
 		if !ok {
-			return nil, fmt.Errorf("node %q does not exist", id)
+			return nil, &nodeError{node: id, err: fmt.Errorf("node %q does not exist", id)}
 		}
 
 		res, err := e.runNode(ctx, n, cur.State, attempts)
@@ -171,7 +171,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			// The node is out of attempts. Its error route decides what
 			// happens next, and a node without one fails the run.
 			if !e.hasErrorRoute(id) {
-				return nil, fmt.Errorf("node %q failed with no error route: %w", id, err)
+				return nil, &nodeError{node: id, err: fmt.Errorf("node %q failed with no error route: %w", id, err)}
 			}
 			routes[id] = ErrorRoute
 			continue
@@ -348,11 +348,25 @@ func (e *Executor) hasErrorRoute(id string) bool {
 	return ok && len(targets) > 0
 }
 
+// nodeError names the node a step failed in. The failed checkpoint records
+// where a run stopped, and without this it would inherit the node from the
+// checkpoint before it, which names the last node that worked.
+type nodeError struct {
+	node string
+	err  error
+}
+
+func (e *nodeError) Error() string { return e.err.Error() }
+func (e *nodeError) Unwrap() error { return e.err }
+
 // finish writes the terminal checkpoint for a run.
 func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus) (*Checkpoint, error) {
 	out := cur.Clone()
 	out.Status = status
 	out.Next = nil
+	// A terminal checkpoint marks the end of the run, not another turn of an
+	// agent loop, so it must not be counted as one.
+	out.Depth = 0
 	return e.Checkpointer.Save(ctx, out)
 }
 
@@ -362,6 +376,19 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 	out := cur.Clone()
 	out.Status = StatusFailed
 	out.Next = nil
+	out.Depth = 0
+
+	// A failure inside a node names it. One that belongs to the step as a
+	// whole, such as a write conflict or a run that never converged, names
+	// nothing, and saying it stopped at the last node that succeeded would
+	// point at the wrong place.
+	var failed *nodeError
+	if errors.As(cause, &failed) {
+		out.Node = failed.node
+	} else {
+		out.Node = ""
+	}
+
 	saved, err := e.Checkpointer.Save(ctx, out)
 	if err != nil {
 		return nil, errors.Join(cause, err)

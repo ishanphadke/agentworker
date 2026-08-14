@@ -404,6 +404,58 @@ func TestExecuteFailsWithoutAnErrorRoute(t *testing.T) {
 	if len(saved) == 0 {
 		t.Error("a failed run should keep its checkpoints")
 	}
+
+	// Rewinding to a failure is only useful if the checkpoint says where it
+	// happened. "b" failed, not the "a" that ran before it.
+	if final.Node != "b" {
+		t.Errorf("failed checkpoint names %q, want the node that failed", final.Node)
+	}
+}
+
+// The first node failing is the case where naming the previous one has no
+// answer at all, since there was none.
+func TestExecuteNamesTheEntryNodeWhenItFails(t *testing.T) {
+	r := newRunner().on("a", scripted{err: errors.New("boom")})
+
+	e, _ := newExec(t, linearGraph, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("want the run to fail")
+	}
+	if final.Node != "a" {
+		t.Errorf("failed checkpoint names %q, want the entry node", final.Node)
+	}
+}
+
+// A failure belonging to the step rather than to one node names nothing,
+// which is better than naming the last node that worked.
+func TestExecuteNamesNoNodeForAStepFailure(t *testing.T) {
+	r := newRunner().
+		on("a", scripted{res: Result{Route: "next"}}).
+		on("b", scripted{res: Result{Route: "loop"}})
+
+	const def = `
+version: v1
+name: spin
+entry: a
+nodes:
+  a: { kind: function, fn: f, routes: [next] }
+  b: { kind: function, fn: g, routes: [loop] }
+edges:
+  a:
+    next: b
+  b:
+    loop: b
+`
+	e, _ := newExec(t, def, r)
+	e.MaxSteps = 5
+	final, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("want the step ceiling to stop the run")
+	}
+	if final.Node != "" {
+		t.Errorf("failed checkpoint names %q, but no single node failed", final.Node)
+	}
 }
 
 // An agent loop checkpoints every step, so a crash forty tool calls in
