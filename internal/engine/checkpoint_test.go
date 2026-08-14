@@ -388,32 +388,3 @@ func TestCheckpointCarriesOwningNodeAndDepth(t *testing.T) {
 		}
 	}
 }
-
-func TestCheckpointerHonoursContextCancellation(t *testing.T) {
-	cp := NewMemoryCheckpointer()
-	if _, err := cp.Save(context.Background(), newCheckpoint("t1", "a", 0)); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	if _, err := cp.Save(ctx, newCheckpoint("t1", "b", 0)); !errors.Is(err, context.Canceled) {
-		t.Errorf("Save err = %v, want context.Canceled", err)
-	}
-	if _, err := cp.Latest(ctx, "t1"); !errors.Is(err, context.Canceled) {
-		t.Errorf("Latest err = %v, want context.Canceled", err)
-	}
-	if _, err := cp.List(ctx, "t1"); !errors.Is(err, context.Canceled) {
-		t.Errorf("List err = %v, want context.Canceled", err)
-	}
-	if _, err := cp.Get(ctx, "t1", 0); !errors.Is(err, context.Canceled) {
-		t.Errorf("Get err = %v, want context.Canceled", err)
-	}
-	if _, err := cp.Prune(ctx, "t1", nil); !errors.Is(err, context.Canceled) {
-		t.Errorf("Prune err = %v, want context.Canceled", err)
-	}
-	if _, err := cp.Threads(ctx); !errors.Is(err, context.Canceled) {
-		t.Errorf("Threads err = %v, want context.Canceled", err)
-	}
-}

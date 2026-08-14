@@ -163,7 +163,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 	for _, id := range cur.Next {
 		n, ok := e.Graph.Node(id)
 		if !ok {
-			return nil, fmt.Errorf("node %q does not exist", id)
+			return nil, &nodeError{node: id, err: fmt.Errorf("node %q does not exist", id)}
 		}
 
 		res, err := e.runNode(ctx, n, cur.State, attempts)
@@ -171,7 +171,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			// The node is out of attempts. Its error route decides what
 			// happens next, and a node without one fails the run.
 			if !e.hasErrorRoute(id) {
-				return nil, fmt.Errorf("node %q failed with no error route: %w", id, err)
+				return nil, &nodeError{node: id, err: fmt.Errorf("node %q failed with no error route: %w", id, err)}
 			}
 			routes[id] = ErrorRoute
 			continue
@@ -284,13 +284,22 @@ func (e *Executor) advance(ran []string, routes map[string]string, continuing ma
 
 		// A node with one way out may leave the label empty rather than
 		// naming its only route.
+		//
+		// The error route is never that way out. It belongs to a node that
+		// ran out of attempts, and step names it explicitly when that
+		// happens, so a node that succeeded has not taken it. A node whose
+		// only edge is the error route ends its branch on success, the same
+		// as a node with no edge at all: without this, a rollback wired
+		// behind a deploy runs after every deploy that worked.
 		if label == "" {
-			if len(edge.Routes) != 1 {
-				return nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(edge.Routes))
+			ways := waysOut(edge)
+			if len(ways) == 0 {
+				continue
 			}
-			for only := range edge.Routes {
-				label = only
+			if len(ways) > 1 {
+				return nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(ways))
 			}
+			label = ways[0]
 		}
 
 		targets, ok := edge.Targets(label)
@@ -304,6 +313,19 @@ func (e *Executor) advance(ran []string, routes map[string]string, continuing ma
 
 	sort.Strings(next)
 	return next, nil
+}
+
+// waysOut returns the labels a node can leave by having succeeded, sorted
+// so the error a caller sees does not depend on map iteration order.
+func waysOut(e *Edge) []string {
+	var out []string
+	for label := range e.Routes {
+		if label != ErrorRoute {
+			out = append(out, label)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // parkedOn returns the first human node among the active set, which is
@@ -326,11 +348,25 @@ func (e *Executor) hasErrorRoute(id string) bool {
 	return ok && len(targets) > 0
 }
 
+// nodeError names the node a step failed in. The failed checkpoint records
+// where a run stopped, and without this it would inherit the node from the
+// checkpoint before it, which names the last node that worked.
+type nodeError struct {
+	node string
+	err  error
+}
+
+func (e *nodeError) Error() string { return e.err.Error() }
+func (e *nodeError) Unwrap() error { return e.err }
+
 // finish writes the terminal checkpoint for a run.
 func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus) (*Checkpoint, error) {
 	out := cur.Clone()
 	out.Status = status
 	out.Next = nil
+	// A terminal checkpoint marks the end of the run, not another turn of an
+	// agent loop, so it must not be counted as one.
+	out.Depth = 0
 	return e.Checkpointer.Save(ctx, out)
 }
 
@@ -340,6 +376,19 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 	out := cur.Clone()
 	out.Status = StatusFailed
 	out.Next = nil
+	out.Depth = 0
+
+	// A failure inside a node names it. One that belongs to the step as a
+	// whole, such as a write conflict or a run that never converged, names
+	// nothing, and saying it stopped at the last node that succeeded would
+	// point at the wrong place.
+	var failed *nodeError
+	if errors.As(cause, &failed) {
+		out.Node = failed.node
+	} else {
+		out.Node = ""
+	}
+
 	saved, err := e.Checkpointer.Save(ctx, out)
 	if err != nil {
 		return nil, errors.Join(cause, err)

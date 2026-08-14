@@ -104,10 +104,17 @@ type Checkpoint struct {
 
 // Clone returns a copy safe to hand out, so a caller holding a checkpoint
 // cannot reach into a store's internals.
+//
+// The copy always carries state, empty if there was none. A graph need not
+// declare any channels, and the executor dereferences State on every step,
+// so a checkpoint that came back without one would take the run down on
+// resume rather than at the step that produced it.
 func (c *Checkpoint) Clone() *Checkpoint {
 	out := *c
 	if c.State != nil {
 		out.State = c.State.Clone()
+	} else {
+		out.State = NewState(nil)
 	}
 	if c.Next != nil {
 		out.Next = append([]string(nil), c.Next...)

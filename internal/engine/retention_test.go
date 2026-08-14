@@ -201,6 +201,29 @@ func TestBuildReportNamesTheFailingNode(t *testing.T) {
 	}
 }
 
+// The test above hand-writes its checkpoints, so it only shows BuildReport
+// reads the field. This drives a real run into a real failure, which is
+// what the field is read after.
+func TestBuildReportNamesTheFailingNodeOfARealRun(t *testing.T) {
+	ctx := context.Background()
+	r := newRunner().
+		on("a", scripted{res: Result{Route: "next"}}).
+		on("b", scripted{err: errors.New("boom")})
+
+	e, cp := newExec(t, linearGraph, r)
+	if _, err := e.Run(ctx, "t1"); err == nil {
+		t.Fatal("want the run to fail")
+	}
+
+	report, err := BuildReport(ctx, cp, "t1", "x")
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	if report.FailedNode != "b" {
+		t.Errorf("failed node = %q, want b, which is the node that failed", report.FailedNode)
+	}
+}
+
 // Tool calls and tokens live in spans, not checkpoints, so the engine
 // leaves them for the observability layer rather than inventing them.
 func TestBuildReportLeavesSpanSourcedFieldsEmpty(t *testing.T) {
@@ -269,6 +292,45 @@ func TestExpireApprovalsAbandonsAStaleAsk(t *testing.T) {
 	}
 	if !latest.Status.Failure() {
 		t.Error("an abandoned approval should count as a failure for retention")
+	}
+}
+
+// The wait is the only interesting thing about an abandoned approval, so
+// the checkpoint that records it has to be stamped when the sweep ran
+// rather than when the run parked.
+func TestAbandonedApprovalReportsTheWholeWait(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	g := mustGraph(t, reviewGraph)
+
+	started := time.Now().Add(-100 * 24 * time.Hour)
+	parked := started.Add(30 * time.Second)
+	swept := time.Now()
+
+	save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusRunning, Node: "draft"}, started)
+	save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusAwaitingApproval, Node: "quick"}, parked)
+
+	if _, err := ExpireApprovals(ctx, cp, g, swept); err != nil {
+		t.Fatalf("ExpireApprovals: %v", err)
+	}
+
+	latest, _ := cp.Latest(ctx, "t1")
+	if !latest.CreatedAt.Equal(swept) {
+		t.Errorf("abandoned at %v, want the sweep time %v", latest.CreatedAt, swept)
+	}
+
+	r, err := BuildReport(ctx, cp, "t1", "x")
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	if r.WaitingForHuman < 99*24*time.Hour {
+		t.Errorf("waiting = %v, want roughly the 100 days it sat unanswered", r.WaitingForHuman)
+	}
+	if r.Duration < 99*24*time.Hour {
+		t.Errorf("duration = %v, want it to cover the wait", r.Duration)
+	}
+	if !r.Ended.Equal(swept) {
+		t.Errorf("ended = %v, want the sweep time %v", r.Ended, swept)
 	}
 }
 

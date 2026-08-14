@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -224,7 +225,9 @@ func TestValidSamplesReachATerminalState(t *testing.T) {
 
 			// Take the first declared route at every node and approve
 			// anything that asks, which walks one path to the end.
+			ran := map[string]bool{}
 			runner := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+				ran[n.ID] = true
 				if len(n.Routes) > 0 {
 					return Result{Route: n.Routes[0]}, nil
 				}
@@ -265,8 +268,44 @@ func TestValidSamplesReachATerminalState(t *testing.T) {
 			if final.Status != StatusSucceeded {
 				t.Errorf("status = %v, want succeeded on the happy path", final.Status)
 			}
+
+			// Nothing failed, so no rollback, alert, or other cleanup step
+			// should have run. Reaching a terminal state on its own does not
+			// catch this, because a cleanup step is usually the last node on
+			// its branch and the run still ends as succeeded.
+			for _, id := range cleanupOnly(g) {
+				if ran[id] {
+					t.Errorf("%q is only reachable by an error route but ran on the happy path", id)
+				}
+			}
 		})
 	}
+}
+
+// cleanupOnly returns the nodes every inbound route to which is an error
+// route, which are the ones a run that went well must never enter.
+func cleanupOnly(g *Graph) []string {
+	inbound := map[string]int{}
+	viaError := map[string]int{}
+	for _, e := range g.Edges {
+		for label, targets := range e.Routes {
+			for _, t := range targets {
+				inbound[t]++
+				if label == ErrorRoute {
+					viaError[t]++
+				}
+			}
+		}
+	}
+
+	var out []string
+	for _, n := range g.Nodes {
+		if inbound[n.ID] > 0 && inbound[n.ID] == viaError[n.ID] {
+			out = append(out, n.ID)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Each invalid sample names the message it should produce in a comment, so
@@ -278,6 +317,7 @@ var invalidSampleErrors = map[string]string{
 	"reducer-type-mismatch.yaml": "append reducer but is a string",
 	"field-on-wrong-kind.yaml":   "is not valid on a function node",
 	"unreachable-node.yaml":      "is unreachable",
+	"human-fork.yaml":            "parks before those can run",
 }
 
 func TestInvalidSamplesAreRejected(t *testing.T) {
