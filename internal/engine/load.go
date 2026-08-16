@@ -227,6 +227,7 @@ type wireNode struct {
 	Kind   string     `yaml:"kind"`
 	Routes []string   `yaml:"routes"`
 	Retry  *wireRetry `yaml:"retry"`
+	Join   *wireJoin  `yaml:"join"`
 
 	Fn   string            `yaml:"fn"`
 	Args map[string]string `yaml:"args"`
@@ -250,6 +251,33 @@ type wireNode struct {
 type wireRetry struct {
 	PerEntry   int `yaml:"per_entry"`
 	MaxEntries int `yaml:"max_entries"`
+}
+
+// wireJoin accepts the two forms a join declaration takes: a list of node
+// ids to wait for, or the word "any".
+type wireJoin struct {
+	any  bool
+	wait []string
+}
+
+func (j *wireJoin) UnmarshalYAML(b []byte) error {
+	var s string
+	if err := yaml.Unmarshal(b, &s); err == nil {
+		if s != "any" {
+			return fmt.Errorf("join %q must be a list of node ids or the word any", s)
+		}
+		j.any = true
+		return nil
+	}
+	var ids []string
+	if err := yaml.Unmarshal(b, &ids); err != nil {
+		return fmt.Errorf("join must be a list of node ids or the word any: %w", err)
+	}
+	if len(ids) == 0 {
+		return errors.New("join names no node ids")
+	}
+	j.wait = ids
+	return nil
 }
 
 type wireBudget struct {
@@ -305,7 +333,18 @@ func (w wireNode) toNode(id string) (Node, error) {
 		}
 	}
 
+	// A subgraph node vanishes at inlining, replaced by the graph it
+	// names. Whatever join means for it would have to survive that
+	// rewrite, which the design leaves open, so v1 rejects it up front
+	// rather than guessing.
+	if w.Join != nil && kind == KindSubgraph {
+		return Node{}, fmt.Errorf("node %q: join is not supported on a subgraph node yet", id)
+	}
+
 	n := Node{ID: id, Kind: kind, Routes: w.Routes, Retry: RetryPolicy{PerEntry: 1, MaxEntries: 1}}
+	if w.Join != nil {
+		n.Join = &Join{Any: w.Join.any, Wait: append([]string(nil), w.Join.wait...)}
+	}
 	if w.Retry != nil {
 		if w.Retry.PerEntry > 0 {
 			n.Retry.PerEntry = w.Retry.PerEntry

@@ -97,6 +97,7 @@ func Validate(g *Graph) error {
 	validateReachable(g, ids, &errs)
 	validateParallelAgents(g, &errs)
 	validateHumanForks(g, &errs)
+	validateJoins(g, ids, &errs)
 
 	if len(errs) > 0 {
 		return errors.Join(errs...)
@@ -354,6 +355,253 @@ func validateHumanForks(g *Graph, errs *[]error) {
 				label, e.From, humans[0], stranded))
 		}
 	}
+}
+
+// validateJoins checks that every node more than one fork branch can reach
+// says whether it waits, and that what it says matches the graph.
+//
+// A fork has no way to tell a shared node "not yet" on its own, so a
+// branch one step longer than its siblings reaches that node early and
+// runs it before the others have written anything. join is how a node
+// says which shape it wants: wait for named predecessors before running,
+// or run once on the first arrival and absorb the rest. Leaving this to
+// inference is what let two of the sample workflows ship with the bug
+// this closes: the graph loaded, the run finished, and only a node that
+// ran twice gave it away.
+func validateJoins(g *Graph, ids map[string]bool, errs *[]error) {
+	add := func(format string, args ...any) {
+		*errs = append(*errs, fmt.Errorf(format, args...))
+	}
+
+	required := requiredJoinNodes(g)
+
+	for _, n := range g.Nodes {
+		if n.Join == nil {
+			if required[n.ID] {
+				add("node %q is where more than one fork branch can converge and must declare join", n.ID)
+			}
+			continue
+		}
+
+		if isErrorTarget(g, n.ID) {
+			add("node %q declares join but is also reached by an error route, which v1 does not support", n.ID)
+		}
+
+		if n.Join.Any {
+			continue
+		}
+
+		if len(n.Join.Wait) == 0 {
+			add("node %q declares join but names no predecessors", n.ID)
+			continue
+		}
+		for _, w := range n.Join.Wait {
+			if !ids[w] {
+				add("node %q joins on %q, which is not a node", n.ID, w)
+			}
+		}
+
+		want := directPredecessors(g, n.ID)
+		if !sameStringSet(want, n.Join.Wait) {
+			add("node %q joins on %v, want exactly its direct predecessors %v", n.ID, sortedUnique(n.Join.Wait), want)
+		}
+
+		if nodeParticipatesInCycle(g, n.ID) {
+			add("node %q declares join but sits in a cycle, which v1 does not support", n.ID)
+			continue
+		}
+		for _, w := range n.Join.Wait {
+			if nodeParticipatesInCycle(g, w) {
+				add("node %q joins on %q, which sits in a cycle, which v1 does not support", n.ID, w)
+			}
+		}
+	}
+}
+
+// requiredJoinNodes returns the nodes a fork can reach by more than one of
+// its branches, which is exactly where an unequal branch length would run
+// a node early: the shorter branch gets there first, and nothing marks the
+// node as still waiting on the other.
+//
+// A node reached this way only through another such node does not count
+// on its own. Once a fork's branches converge once, everything past that
+// point is a single thread again, and forcing every node downstream to
+// repeat the same declaration would make the file say the same thing over
+// and over for no reason.
+func requiredJoinNodes(g *Graph) map[string]bool {
+	reachedByTwoOrMore := map[string]bool{}
+	for _, e := range g.Edges {
+		for _, label := range sortedKeys(e.Routes) {
+			if label == ErrorRoute {
+				continue
+			}
+			targets := e.Routes[label]
+			if len(targets) < 2 {
+				continue
+			}
+			count := map[string]int{}
+			for _, t := range targets {
+				for n := range reachableIgnoringError(g, t) {
+					count[n]++
+				}
+			}
+			for n, c := range count {
+				if c >= 2 {
+					reachedByTwoOrMore[n] = true
+				}
+			}
+		}
+	}
+
+	required := map[string]bool{}
+	for n := range reachedByTwoOrMore {
+		for _, p := range directPredecessors(g, n) {
+			if !reachedByTwoOrMore[p] {
+				required[n] = true
+				break
+			}
+		}
+	}
+	return required
+}
+
+// reachableIgnoringError returns every node reachable from start, itself
+// included, following every route but the error one. A node only ever
+// entered on failure is not a fork sibling, so it must not count as one
+// when deciding where branches converge.
+func reachableIgnoringError(g *Graph, start string) map[string]bool {
+	reached := map[string]bool{start: true}
+	queue := []string{start}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+
+		e, ok := g.Edge(id)
+		if !ok {
+			continue
+		}
+		for _, label := range sortedKeys(e.Routes) {
+			if label == ErrorRoute {
+				continue
+			}
+			for _, t := range e.Routes[label] {
+				if reached[t] {
+					continue
+				}
+				reached[t] = true
+				queue = append(queue, t)
+			}
+		}
+	}
+	return reached
+}
+
+// directPredecessors returns the nodes with a non-error route leading
+// straight to id, sorted so a declared join can be compared against it
+// without depending on edge order.
+func directPredecessors(g *Graph, id string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range g.Edges {
+		for label, targets := range e.Routes {
+			if label == ErrorRoute {
+				continue
+			}
+			for _, t := range targets {
+				if t == id && !seen[e.From] {
+					seen[e.From] = true
+					out = append(out, e.From)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// nodeParticipatesInCycle reports whether id can reach itself by any
+// non-error route.
+//
+// join does not support sitting inside a cycle in v1. Resetting a join's
+// arrivals for a second pass through the loop, and proving a predecessor
+// will never come back around a second time, are both open questions the
+// design defers.
+func nodeParticipatesInCycle(g *Graph, id string) bool {
+	e, ok := g.Edge(id)
+	if !ok {
+		return false
+	}
+
+	var queue []string
+	for _, label := range sortedKeys(e.Routes) {
+		if label == ErrorRoute {
+			continue
+		}
+		queue = append(queue, e.Routes[label]...)
+	}
+
+	visited := map[string]bool{}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == id {
+			return true
+		}
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+
+		ce, ok := g.Edge(cur)
+		if !ok {
+			continue
+		}
+		for _, label := range sortedKeys(ce.Routes) {
+			if label == ErrorRoute {
+				continue
+			}
+			queue = append(queue, ce.Routes[label]...)
+		}
+	}
+	return false
+}
+
+// isErrorTarget reports whether any edge reaches id by its error route.
+func isErrorTarget(g *Graph, id string) bool {
+	for _, e := range g.Edges {
+		for _, t := range e.Routes[ErrorRoute] {
+			if t == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sameStringSet(a, b []string) bool {
+	x, y := sortedUnique(a), sortedUnique(b)
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		if x[i] != y[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedUnique(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func sortedKeys(m map[string][]string) []string {

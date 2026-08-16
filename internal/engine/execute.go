@@ -191,17 +191,20 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 		return nil, err
 	}
 
-	next, err := e.advance(cur.Next, routes, continuing)
+	next, settled, fired, abandoned, err := e.advance(cur, routes, continuing)
 	if err != nil {
 		return nil, err
 	}
 
 	out := &Checkpoint{
-		ThreadID: cur.ThreadID,
-		Status:   StatusRunning,
-		State:    state,
-		Next:     next,
-		Attempts: attempts,
+		ThreadID:  cur.ThreadID,
+		Status:    StatusRunning,
+		State:     state,
+		Next:      next,
+		Attempts:  attempts,
+		Settled:   settled,
+		Fired:     fired,
+		Abandoned: abandoned,
 	}
 	// Depth marks a checkpoint written inside a node rather than between
 	// them, which is what lets the dashboard collapse a long agent loop
@@ -254,9 +257,22 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 }
 
 // advance computes the nodes active in the next super-step.
-func (e *Executor) advance(ran []string, routes map[string]string, continuing map[string]bool) ([]string, error) {
+//
+// A target that declares join does not activate the moment some route
+// names it. A wait-mode join needs every predecessor it names to arrive,
+// meaning the predecessor's own route names the join as a target, not
+// merely that the predecessor has run. The moment a named predecessor
+// routes anywhere else, the join can never fire in this run: waiting for
+// the rest to weigh in would run it on a partial answer, which is exactly
+// what an unequal branch length already breaks. An any-mode join activates
+// on the first arrival and absorbs the rest, which would otherwise be
+// indistinguishable from a second, unwanted run of the same node.
+func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing map[string]bool) (next []string, settled map[string][]string, fired map[string]bool, abandoned map[string]bool, err error) {
+	settled = cloneSettled(cur.Settled)
+	fired = cloneFired(cur.Fired)
+	abandoned = cloneFired(cur.Abandoned)
+
 	seen := map[string]bool{}
-	var next []string
 	add := func(id string) {
 		if seen[id] {
 			return
@@ -265,7 +281,16 @@ func (e *Executor) advance(ran []string, routes map[string]string, continuing ma
 		next = append(next, id)
 	}
 
-	for _, id := range ran {
+	// abandon records that a named predecessor has resolved without
+	// arriving at joinID, which kills it for the rest of this run: a wait
+	// list is an AND, and one dissent is final. Idempotent, so calling it
+	// more than once for the same join costs nothing.
+	abandon := func(joinID string) {
+		abandoned[joinID] = true
+		delete(settled, joinID)
+	}
+
+	for _, id := range cur.Next {
 		if continuing[id] {
 			add(id)
 			continue
@@ -278,7 +303,11 @@ func (e *Executor) advance(ran []string, routes map[string]string, continuing ma
 
 		edge, hasEdge := e.Graph.Edge(id)
 		if !hasEdge {
-			// No outgoing edge means this branch of the graph is done.
+			// No outgoing edge means this branch of the graph is done, and
+			// any join waiting on id has just learned it will never arrive.
+			for _, joinID := range joinsAwaiting(e.Graph, id) {
+				abandon(joinID)
+			}
 			continue
 		}
 
@@ -294,25 +323,169 @@ func (e *Executor) advance(ran []string, routes map[string]string, continuing ma
 		if label == "" {
 			ways := waysOut(edge)
 			if len(ways) == 0 {
+				for _, joinID := range joinsAwaiting(e.Graph, id) {
+					abandon(joinID)
+				}
 				continue
 			}
 			if len(ways) > 1 {
-				return nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(ways))
+				return nil, nil, nil, nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(ways))
 			}
 			label = ways[0]
 		}
 
 		targets, ok := edge.Targets(label)
 		if !ok {
-			return nil, fmt.Errorf("node %q emitted route %q, which has no edge", id, label)
+			return nil, nil, nil, nil, fmt.Errorf("node %q emitted route %q, which has no edge", id, label)
 		}
+
+		targeted := make(map[string]bool, len(targets))
 		for _, t := range targets {
-			add(t)
+			targeted[t] = true
+		}
+		for _, joinID := range joinsAwaiting(e.Graph, id) {
+			// A join already abandoned by an earlier arrival this same
+			// step is done for good. Recording a later arrival here would
+			// resurrect it with a partial list that can never complete,
+			// since the predecessor that killed it will not run again.
+			if abandoned[joinID] {
+				continue
+			}
+			if targeted[joinID] {
+				settled[joinID] = addSorted(settled[joinID], id)
+			} else {
+				abandon(joinID)
+			}
+		}
+
+		for _, t := range targets {
+			n, hasNode := e.Graph.Node(t)
+			if !hasNode || n.Join == nil {
+				add(t)
+				continue
+			}
+			if n.Join.Any {
+				if fired[t] {
+					continue // absorbed: a slower sibling arrived after the first
+				}
+				fired[t] = true
+				add(t)
+				continue
+			}
+			// Wait mode: whether this arrival completes the join is
+			// decided below, alongside every other wait-mode join, once
+			// every arrival this step is recorded.
 		}
 	}
 
+	// A wait-mode join fires once its list is complete, whether or not the
+	// arrival that completed it is one whose route named it as a target.
+	for _, n := range e.Graph.Nodes {
+		if n.Join == nil || n.Join.Any || abandoned[n.ID] {
+			continue
+		}
+		if !joinComplete(n.Join, settled[n.ID]) {
+			continue
+		}
+		delete(settled, n.ID)
+		add(n.ID)
+	}
+
 	sort.Strings(next)
-	return next, nil
+
+	// Reaching the end of a run with a wait-mode join still incomplete
+	// means a predecessor it names never ran at all: not by arriving, and
+	// not by visibly resolving elsewhere either. A join that lost a named
+	// predecessor to another route is abandoned, not stuck, and does not
+	// belong here. This is what is left once that case is excluded: a
+	// predecessor the graph promised an arrival from that the run never
+	// produced, and reporting success would hide it.
+	if len(next) == 0 && len(settled) > 0 {
+		return nil, nil, nil, nil, deadlockError(settled)
+	}
+
+	return next, settled, fired, abandoned, nil
+}
+
+// joinsAwaiting returns the ids of every wait-mode join that names id as
+// one of its predecessors.
+func joinsAwaiting(g *Graph, id string) []string {
+	var out []string
+	for _, n := range g.Nodes {
+		if n.Join == nil || n.Join.Any {
+			continue
+		}
+		for _, w := range n.Join.Wait {
+			if w == id {
+				out = append(out, n.ID)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// joinComplete reports whether every predecessor a wait-mode join names
+// has arrived.
+func joinComplete(j *Join, have []string) bool {
+	if len(have) < len(j.Wait) {
+		return false
+	}
+	set := make(map[string]bool, len(have))
+	for _, id := range have {
+		set[id] = true
+	}
+	for _, w := range j.Wait {
+		if !set[w] {
+			return false
+		}
+	}
+	return true
+}
+
+// deadlockError names the joins a run stalled on.
+func deadlockError(settled map[string][]string) error {
+	var stuck []string
+	for id := range settled {
+		stuck = append(stuck, id)
+	}
+	sort.Strings(stuck)
+
+	var errs []error
+	for _, id := range stuck {
+		errs = append(errs, fmt.Errorf("join %q is still waiting on %v", id, settled[id]))
+	}
+	return &nodeError{node: stuck[0], err: errors.Join(errs...)}
+}
+
+func cloneSettled(in map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(in))
+	for k, v := range in {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
+}
+
+func cloneFired(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// addSorted returns list with id inserted if it was not already present,
+// kept sorted so the same set of arrivals produces the same slice
+// regardless of the order they resolved in.
+func addSorted(list []string, id string) []string {
+	for _, existing := range list {
+		if existing == id {
+			return list
+		}
+	}
+	out := append(append([]string(nil), list...), id)
+	sort.Strings(out)
+	return out
 }
 
 // waysOut returns the labels a node can leave by having succeeded, sorted
@@ -423,18 +596,21 @@ func (e *Executor) Approve(ctx context.Context, threadID, route string, writes W
 		}
 	}
 
-	next, err := e.advance(cur.Next, map[string]string{cur.Node: route}, nil)
+	next, settled, fired, abandoned, err := e.advance(cur, map[string]string{cur.Node: route}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("approving %q on thread %q: %w", cur.Node, threadID, err)
 	}
 
 	return e.Checkpointer.Save(ctx, &Checkpoint{
-		ThreadID: threadID,
-		Status:   StatusRunning,
-		Node:     cur.Node,
-		State:    state,
-		Next:     next,
-		Attempts: cloneAttempts(cur.Attempts),
+		ThreadID:  threadID,
+		Status:    StatusRunning,
+		Node:      cur.Node,
+		State:     state,
+		Next:      next,
+		Attempts:  cloneAttempts(cur.Attempts),
+		Settled:   settled,
+		Fired:     fired,
+		Abandoned: abandoned,
 	})
 }
 

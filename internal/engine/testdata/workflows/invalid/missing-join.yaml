@@ -1,0 +1,73 @@
+# INVALID: a node three fork branches converge on, with no join.
+#
+# Expected: must declare join
+#
+# summarize_a, summarize_b, and summarize_c do not always take the same
+# number of steps, so without a join, compose can run as soon as the
+# fastest of the three lands rather than after all three. The graph loads
+# and the run finishes either way, which is exactly why this is a
+# validation error rather than something left to be noticed at runtime.
+version: v1
+name: missing-join
+entry: split
+
+state:
+  parts: { type: array, reducer: append }
+  brief: string
+
+nodes:
+  split:
+    kind: function
+    fn: prepare_sections
+    routes: [ready]
+
+  summarize_a:
+    kind: model
+    model: fast
+    prompt: Summarize the first section.
+    output_schema:
+      type: object
+      properties:
+        summary: { type: string }
+      required: [summary]
+    routes: [done]
+
+  summarize_b:
+    kind: model
+    model: fast
+    prompt: Summarize the second section.
+    output_schema:
+      type: object
+      properties:
+        summary: { type: string }
+      required: [summary]
+    routes: [done]
+
+  summarize_c:
+    kind: model
+    model: fast
+    prompt: Summarize the third section.
+    output_schema:
+      type: object
+      properties:
+        summary: { type: string }
+      required: [summary]
+    routes: [done]
+
+  # Nothing here says whether compose waits for all three summaries or
+  # runs on whichever lands first.
+  compose:
+    kind: function
+    fn: assemble_brief
+    args:
+      parts: parts
+
+edges:
+  split:
+    ready: [summarize_a, summarize_b, summarize_c]
+  summarize_a:
+    done: compose
+  summarize_b:
+    done: compose
+  summarize_c:
+    done: compose

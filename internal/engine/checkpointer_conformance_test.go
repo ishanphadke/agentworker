@@ -2,10 +2,13 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 // Both stores have to behave identically, since the executor is tested
@@ -601,5 +604,115 @@ func TestSQLiteSurvivesReopening(t *testing.T) {
 	}
 	if got.Node != "work" || len(got.Next) != 1 {
 		t.Errorf("metadata lost across reopen: %+v", got)
+	}
+}
+
+// A join partway through an unbalanced fork has to survive a checkpoint
+// round trip the same way any other field does, since the whole point of
+// tracking it on the checkpoint is that a crash between two branches
+// arriving does not lose which of them already had.
+func TestCheckpointerRoundTripsJoinState(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		saved, err := cp.Save(ctx, &Checkpoint{
+			ThreadID:  "t1",
+			Status:    StatusRunning,
+			State:     NewState(nil),
+			Next:      []string{"slow"},
+			Settled:   map[string][]string{"gate": {"fast"}},
+			Fired:     map[string]bool{"block": true},
+			Abandoned: map[string]bool{"other_gate": true},
+		})
+		if err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		_ = saved
+
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if len(got.Settled["gate"]) != 1 || got.Settled["gate"][0] != "fast" {
+			t.Errorf("Settled = %v, want gate: [fast]", got.Settled)
+		}
+		if !got.Fired["block"] {
+			t.Errorf("Fired = %v, want block: true", got.Fired)
+		}
+		if !got.Abandoned["other_gate"] {
+			t.Errorf("Abandoned = %v, want other_gate: true", got.Abandoned)
+		}
+	})
+}
+
+// A store written before join support has none of these columns. Opening
+// it has to add them rather than fail, or every existing checkpoint file
+// stops working the moment a graph author writes a join.
+func TestSQLiteMigratesAPreJoinDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+
+	// The schema as it stood before settled, fired, and abandoned existed.
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("opening raw db: %v", err)
+	}
+	if _, err := raw.Exec(`
+		CREATE TABLE checkpoints (
+			thread_id  TEXT    NOT NULL,
+			seq        INTEGER NOT NULL,
+			node       TEXT    NOT NULL DEFAULT '',
+			depth      INTEGER NOT NULL DEFAULT 0,
+			status     INTEGER NOT NULL,
+			next       TEXT    NOT NULL DEFAULT '[]',
+			attempts   TEXT    NOT NULL DEFAULT '{}',
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY (thread_id, seq)
+		);
+		CREATE TABLE channel_values (hash TEXT PRIMARY KEY, value BLOB NOT NULL);
+		CREATE TABLE checkpoint_channels (
+			thread_id TEXT NOT NULL, seq INTEGER NOT NULL, channel TEXT NOT NULL,
+			hash TEXT NOT NULL REFERENCES channel_values(hash),
+			PRIMARY KEY (thread_id, seq, channel)
+		);
+	`); err != nil {
+		t.Fatalf("creating the old schema: %v", err)
+	}
+	if _, err := raw.Exec(
+		`INSERT INTO checkpoints (thread_id, seq, status, created_at) VALUES ('t1', 0, ?, 1)`,
+		int(StatusSucceeded)); err != nil {
+		t.Fatalf("seeding a pre-migration row: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("closing raw db: %v", err)
+	}
+
+	cp, err := OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("OpenSQLite on a pre-join database: %v", err)
+	}
+	defer cp.Close()
+
+	// The row written before the migration reads back with the new
+	// columns at their default, not an error.
+	old, err := cp.Get(context.Background(), "t1", 0)
+	if err != nil {
+		t.Fatalf("reading a pre-migration checkpoint: %v", err)
+	}
+	if old.Status != StatusSucceeded {
+		t.Errorf("status = %v, want the value written before migration", old.Status)
+	}
+
+	// The store is usable for join data going forward.
+	if _, err := cp.Save(context.Background(), &Checkpoint{
+		ThreadID: "t2", Status: StatusRunning, State: NewState(nil),
+		Settled: map[string][]string{"gate": {"a"}},
+	}); err != nil {
+		t.Fatalf("Save after migration: %v", err)
+	}
+	got, err := cp.Latest(context.Background(), "t2")
+	if err != nil {
+		t.Fatalf("Latest after migration: %v", err)
+	}
+	if len(got.Settled["gate"]) != 1 {
+		t.Errorf("Settled = %v, want gate: [a]", got.Settled)
 	}
 }

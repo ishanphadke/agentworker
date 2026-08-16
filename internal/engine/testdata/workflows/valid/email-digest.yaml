@@ -76,6 +76,10 @@ nodes:
     args:
       parts: summaries
     routes: [collated]
+    # The three summarizers do not always take the same number of steps
+    # (a model call can retry), so without this, collate would run as
+    # soon as the fastest of the three lands rather than after all three.
+    join: [summarize_urgent, summarize_projects, summarize_rest]
 
   extract_actions:
     kind: model

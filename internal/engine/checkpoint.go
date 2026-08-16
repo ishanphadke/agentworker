@@ -99,6 +99,24 @@ type Checkpoint struct {
 	// visits repeatedly does not exhaust a budget meant for failures.
 	Attempts map[string]int
 
+	// Settled tracks arrivals at a wait-mode join still in progress. For
+	// each such node it names the predecessors that have arrived, meaning
+	// their own route named the join as a target. The node joins Next
+	// once every predecessor its join names is here.
+	Settled map[string][]string
+
+	// Fired names the any-mode join nodes that have already run once in
+	// this run, so a later arrival from a slower sibling branch is
+	// absorbed instead of running the node again.
+	Fired map[string]bool
+
+	// Abandoned names the wait-mode join nodes that can no longer fire in
+	// this run, because a predecessor they name resolved to a route that
+	// goes elsewhere. A wait list is an AND, so one predecessor declining
+	// is final, and Run must not mistake an abandoned join for a stuck
+	// one once every other node has finished.
+	Abandoned map[string]bool
+
 	CreatedAt time.Time
 }
 
@@ -123,6 +141,24 @@ func (c *Checkpoint) Clone() *Checkpoint {
 		out.Attempts = make(map[string]int, len(c.Attempts))
 		for k, v := range c.Attempts {
 			out.Attempts[k] = v
+		}
+	}
+	if c.Settled != nil {
+		out.Settled = make(map[string][]string, len(c.Settled))
+		for k, v := range c.Settled {
+			out.Settled[k] = append([]string(nil), v...)
+		}
+	}
+	if c.Fired != nil {
+		out.Fired = make(map[string]bool, len(c.Fired))
+		for k, v := range c.Fired {
+			out.Fired[k] = v
+		}
+	}
+	if c.Abandoned != nil {
+		out.Abandoned = make(map[string]bool, len(c.Abandoned))
+		for k, v := range c.Abandoned {
+			out.Abandoned[k] = v
 		}
 	}
 	return &out

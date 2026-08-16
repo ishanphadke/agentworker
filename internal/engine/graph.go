@@ -221,6 +221,7 @@ type Node struct {
 	Kind   NodeKind
 	Routes []string
 	Retry  RetryPolicy
+	Join   *Join
 
 	Function *FunctionNode
 	Tool     *ToolNode
@@ -228,6 +229,25 @@ type Node struct {
 	Agent    *AgentNode
 	Human    *HumanNode
 	Subgraph *SubgraphNode
+}
+
+// Join declares how a node that more than one fork branch can reach
+// resolves their arrival. A super-step has no way to say "not yet" on its
+// own, so a branch that takes one step longer than its siblings would
+// otherwise reach a shared node early and run it before its neighbours
+// have written anything.
+//
+// Wait names every direct predecessor the node holds for. It runs once
+// each of them has settled, whether that means arriving here or resolving
+// to a route that goes elsewhere. A predecessor that never runs at all is
+// what a run stalls on, and Run reports that rather than succeeding
+// silently.
+//
+// Any runs the node on the first predecessor to arrive, and absorbs every
+// later arrival in the same run rather than running the node again.
+type Join struct {
+	Any  bool
+	Wait []string
 }
 
 // Edge maps the route labels one node emits onto the nodes they lead to.

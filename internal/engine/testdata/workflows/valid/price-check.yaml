@@ -1,0 +1,85 @@
+# Gets a quote from three vendors and orders from the cheapest.
+#
+# Two vendors return a price directly. The third quotes in its own
+# currency, so its branch runs one extra step to convert it before compare
+# can use it. The three branches are not the same length, which is
+# unremarkable on its own but is exactly the shape a join exists for:
+# without one, compare would run as soon as the two direct quotes land,
+# comparing a price it never got against two it did.
+version: v1
+name: price-check
+description: Gets a quote from three vendors and orders from the cheapest.
+
+entry: request
+
+state:
+  item: string
+  quotes: { type: array, reducer: append }
+  vendor: string
+  price: { type: number }
+
+nodes:
+  request:
+    kind: function
+    fn: build_request
+    routes: [sent]
+
+  vendor_a:
+    kind: tool
+    tool: vendor_a_quote
+    args:
+      item: item
+    routes: [quoted]
+
+  vendor_b:
+    kind: tool
+    tool: vendor_b_quote
+    args:
+      item: item
+    routes: [quoted]
+
+  vendor_c:
+    kind: tool
+    tool: vendor_c_quote
+    args:
+      item: item
+    routes: [needs_conversion]
+
+  convert_currency:
+    kind: function
+    fn: convert_to_usd
+    args:
+      raw: quotes
+    routes: [quoted]
+
+  compare:
+    kind: function
+    fn: pick_cheapest
+    args:
+      quotes: quotes
+    routes: [chosen]
+    # vendor_a and vendor_b reach compare directly. vendor_c does not: its
+    # quote arrives by way of convert_currency, so that is the predecessor
+    # named here, not vendor_c itself.
+    join: [vendor_a, vendor_b, convert_currency]
+
+  order:
+    kind: tool
+    tool: place_order
+    args:
+      vendor: vendor
+      price: price
+
+edges:
+  request:
+    sent: [vendor_a, vendor_b, vendor_c]
+  vendor_a:
+    quoted: compare
+  vendor_b:
+    quoted: compare
+  vendor_c:
+    needs_conversion: convert_currency
+  convert_currency:
+    quoted: compare
+  compare:
+    chosen: order
