@@ -22,19 +22,58 @@ import (
 // r resolves the sources subgraph nodes name. It may be nil for a
 // definition that has none, and a definition that has some gets a clear
 // error rather than a panic.
+// LoadStage names one of the three stages Load runs.
+type LoadStage string
+
+const (
+	StageParse    LoadStage = "parse"
+	StageInline   LoadStage = "inline"
+	StageValidate LoadStage = "validate"
+)
+
+// LoadError reports which stage rejected a definition, so a caller can
+// tell the three apart without running the stages itself. A tool that
+// reports a bad definition wants to say whether the file is misspelled,
+// names a subgraph it cannot find, or is wired wrongly, and those send a
+// user to three different places. Reaching for the stages directly to
+// learn that is what this exists to avoid: Load owns the sequence, and a
+// caller that ran its own would keep accepting definitions the executor
+// rejects the day the two drift apart.
+//
+// Error is the underlying stage's message unchanged, so a caller that does
+// not care which stage failed reads exactly what it always did.
+type LoadError struct {
+	Stage LoadStage
+	Err   error
+}
+
+func (e *LoadError) Error() string { return e.Err.Error() }
+
+func (e *LoadError) Unwrap() error { return e.Err }
+
 func Load(data []byte, r Resolver) (*Graph, error) {
 	g, err := parse(data)
 	if err != nil {
-		return nil, err
+		return nil, &LoadError{Stage: StageParse, Err: err}
 	}
 	g, err = Inline(g, r)
 	if err != nil {
-		return nil, err
+		return nil, &LoadError{Stage: StageInline, Err: err}
 	}
 	if err := Validate(g); err != nil {
-		return nil, err
+		return nil, &LoadError{Stage: StageValidate, Err: err}
 	}
 	return g, nil
+}
+
+// Parse reads a definition into a Graph without inlining its subgraphs or
+// validating that it hangs together. It is what a Resolver needs: a
+// subgraph is validated as part of whatever graph it gets pasted into, not
+// on its own, so resolving one must stop short of Load's later stages.
+//
+// Reach for Load instead when the graph is meant to run or stand alone.
+func Parse(data []byte) (*Graph, error) {
+	return parse(data)
 }
 
 // parse reads a definition into a Graph without checking that it hangs
