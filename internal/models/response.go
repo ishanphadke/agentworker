@@ -1,0 +1,180 @@
+package models
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+)
+
+// chatResponse is the subset of the OpenAI chat completions response body
+// this package reads.
+type chatResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+			Refusal string `json:"refusal"`
+		} `json:"message"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	} `json:"error"`
+}
+
+// content pulls the assistant's raw text out of an envelope, or explains
+// why there isn't any. These are protocol-level problems distinct from the
+// content failing to match the schema, so callers treat them as immediate
+// failures rather than something a repair re-prompt could fix.
+func (r chatResponse) content() (string, error) {
+	if r.Error != nil {
+		return "", fmt.Errorf("server returned an error (%s): %s", r.Error.Type, r.Error.Message)
+	}
+	if len(r.Choices) == 0 {
+		return "", fmt.Errorf("response has no choices")
+	}
+	msg := r.Choices[0].Message
+	if msg.Refusal != "" {
+		return "", fmt.Errorf("model refused: %s", msg.Refusal)
+	}
+	if msg.Content == "" {
+		return "", fmt.Errorf("response has empty content")
+	}
+	return msg.Content, nil
+}
+
+// decodeOutput parses one attempt's content as a JSON object. A malformed
+// response is exactly the case the repair loop exists for, so the error
+// this returns is meant to be read back to the model as-is.
+func decodeOutput(content string) (map[string]any, error) {
+	var values map[string]any
+	if err := json.Unmarshal([]byte(content), &values); err != nil {
+		return nil, fmt.Errorf("response is not a valid JSON object: %w", err)
+	}
+	return values, nil
+}
+
+// routeProperty finds which property in schema carries the route label, by
+// matching its declared enum against routes. graph.go's ModelNode doc
+// comment and validate.go's model-node validation establish the contract
+// that a route label must come from a declared enum; this is what finds
+// which property that is, since the schema is free-form JSON Schema and the
+// property is not required to be named any particular thing (the samples in
+// testdata/workflows/valid use "risk_level", not "route").
+//
+// ok is false when routes has zero or one label, since neither needs a
+// schema property to pick from: a node with one way out may leave its
+// route unstated (see Result.Route's doc comment), and a node with none
+// emits no label at all.
+func routeProperty(schema map[string]any, routes []string) (name string, ok bool, err error) {
+	if len(routes) <= 1 {
+		return "", false, nil
+	}
+
+	props, _ := schema["properties"].(map[string]any)
+	want := sortedCopy(routes)
+
+	var matches []string
+	for prop, raw := range props {
+		def, isObj := raw.(map[string]any)
+		if !isObj {
+			continue
+		}
+		enumRaw, hasEnum := def["enum"].([]any)
+		if !hasEnum {
+			continue
+		}
+		got := make([]string, 0, len(enumRaw))
+		for _, e := range enumRaw {
+			s, isString := e.(string)
+			if !isString {
+				got = nil
+				break
+			}
+			got = append(got, s)
+		}
+		if got == nil || !equalSorted(sortedCopy(got), want) {
+			continue
+		}
+		matches = append(matches, prop)
+	}
+
+	switch len(matches) {
+	case 0:
+		return "", false, fmt.Errorf("output_schema has no property whose enum matches the declared routes %v", routes)
+	case 1:
+		return matches[0], true, nil
+	default:
+		sort.Strings(matches)
+		return "", false, fmt.Errorf("output_schema properties %v all declare an enum matching the declared routes %v, and it is ambiguous which one is the route label", matches, routes)
+	}
+}
+
+// extractRoute reads the route label out of a parsed response, given which
+// property (if any) carries it. A value present but outside the declared
+// enum is treated the same as a missing one: both are the model failing to
+// honor the schema, which is what the repair loop re-prompts for.
+func extractRoute(values map[string]any, routeProp string, routes []string) (string, error) {
+	if routeProp == "" {
+		if len(routes) == 1 {
+			return routes[0], nil
+		}
+		return "", nil
+	}
+
+	raw, present := values[routeProp]
+	if !present {
+		return "", fmt.Errorf("response is missing required field %q", routeProp)
+	}
+	s, isString := raw.(string)
+	if !isString {
+		return "", fmt.Errorf("field %q must be a string, got %T", routeProp, raw)
+	}
+	for _, r := range routes {
+		if s == r {
+			return s, nil
+		}
+	}
+	return "", fmt.Errorf("field %q was %q, which is not one of the declared routes %v", routeProp, s, routes)
+}
+
+// buildWrites turns a parsed response into channel writes: every property
+// output_schema declares that the response actually set, keyed by its own
+// name. This includes whichever property carries the route label, matching
+// testdata/workflows/valid/contract-review.yaml's assess node, whose
+// risk_level both selects the route and is written to the risk_level
+// channel for a later node to read.
+func buildWrites(schema map[string]any, values map[string]any) map[string]any {
+	props, _ := schema["properties"].(map[string]any)
+	if len(props) == 0 {
+		return nil
+	}
+
+	writes := make(map[string]any, len(props))
+	for name := range props {
+		if v, ok := values[name]; ok {
+			writes[name] = v
+		}
+	}
+	if len(writes) == 0 {
+		return nil
+	}
+	return writes
+}
+
+func sortedCopy(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.Strings(out)
+	return out
+}
+
+func equalSorted(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

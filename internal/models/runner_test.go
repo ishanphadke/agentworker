@@ -1,0 +1,315 @@
+package models
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
+)
+
+// fakeServer is the honest substitute for a real Ollama install: this
+// package could not reach one in this sandbox (curl to localhost:11434
+// refused the connection), so every test here runs against a
+// httptest.NewServer standing in for an OpenAI-compatible endpoint, per
+// the honesty constraint on this issue. Nothing in this file has been
+// verified against a real model server.
+type fakeServer struct {
+	mu        sync.Mutex
+	responses []string // raw assistant "content" strings, one per call
+	status    []int    // http status per call; 0 means 200
+	calls     int
+	lastBody  chatRequest
+}
+
+func newFakeServer(t *testing.T, responses ...string) (*httptest.Server, *fakeServer) {
+	t.Helper()
+	fs := &fakeServer{responses: responses}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+
+		if r.URL.Path != "/chat/completions" {
+			t.Errorf("request path = %q, want /chat/completions", r.URL.Path)
+		}
+
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("server could not decode request: %v", err)
+		}
+		fs.lastBody = req
+
+		i := fs.calls
+		fs.calls++
+
+		if i < len(fs.status) && fs.status[i] != 0 {
+			w.WriteHeader(fs.status[i])
+			fmt.Fprintln(w, `{"error":{"message":"boom","type":"server_error"}}`)
+			return
+		}
+
+		content := fs.responses[len(fs.responses)-1]
+		if i < len(fs.responses) {
+			content = fs.responses[i]
+		}
+		body, err := json.Marshal(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": content}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshalling fake response: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, fs
+}
+
+func assessNode() *engine.Node {
+	return &engine.Node{
+		ID:     "assess",
+		Kind:   engine.KindModel,
+		Routes: []string{"low", "medium", "high"},
+		Model: &engine.ModelNode{
+			Model:        "smart",
+			Prompt:       "Flag any risky clause.",
+			OutputSchema: contractReviewSchema(),
+		},
+	}
+}
+
+// 1. A clean, valid-enum response resolves in one call.
+func TestRunnerRunWithACleanValidResponse(t *testing.T) {
+	srv, fs := newFakeServer(t, `{"risk_level":"medium","risks":["auto-renews"]}`)
+	r := &Runner{BaseURL: srv.URL}
+
+	res, err := r.Run(context.Background(), assessNode(), nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Route != "medium" {
+		t.Errorf("Route = %q, want medium", res.Route)
+	}
+	if res.Writes["risk_level"] != "medium" {
+		t.Errorf("Writes[risk_level] = %v, want medium", res.Writes["risk_level"])
+	}
+	if fs.calls != 1 {
+		t.Errorf("server saw %d calls, want 1", fs.calls)
+	}
+	if fs.lastBody.Model != "smart" {
+		t.Errorf("request model = %q, want smart", fs.lastBody.Model)
+	}
+}
+
+// 2. An out-of-enum response fires the repair path and then succeeds.
+func TestRunnerRunRepairsAnOutOfEnumResponse(t *testing.T) {
+	srv, fs := newFakeServer(t,
+		`{"risk_level":"extreme","risks":[]}`,
+		`{"risk_level":"high","risks":["liability shift"]}`,
+	)
+	r := &Runner{BaseURL: srv.URL}
+
+	res, err := r.Run(context.Background(), assessNode(), nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Route != "high" {
+		t.Errorf("Route = %q, want high", res.Route)
+	}
+	if fs.calls != 2 {
+		t.Errorf("server saw %d calls, want 2 (initial + one repair)", fs.calls)
+	}
+}
+
+// 3. A malformed-JSON response also fires the repair path.
+func TestRunnerRunRepairsMalformedJSON(t *testing.T) {
+	srv, fs := newFakeServer(t,
+		`{"risk_level": "high"`, // truncated
+		`{"risk_level":"high","risks":["liability shift"]}`,
+	)
+	r := &Runner{BaseURL: srv.URL}
+
+	res, err := r.Run(context.Background(), assessNode(), nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Route != "high" {
+		t.Errorf("Route = %q, want high", res.Route)
+	}
+	if fs.calls != 2 {
+		t.Errorf("server saw %d calls, want 2 (initial + one repair)", fs.calls)
+	}
+}
+
+// 4. A response that never resolves, even after repair attempts are
+// exhausted, falls through to an error rather than looping forever. This
+// is the boundary the engine's own error-route/retry-ceiling machinery
+// takes over from (execute.go's hasErrorRoute and runNode); Run itself
+// never retries across separate calls, only within this one.
+func TestRunnerRunFallsThroughToErrorWhenRepairIsExhausted(t *testing.T) {
+	srv, fs := newFakeServer(t, `garbage, not json`)
+	r := &Runner{BaseURL: srv.URL, RepairAttempts: 2}
+
+	_, err := r.Run(context.Background(), assessNode(), nil)
+	if err == nil {
+		t.Fatal("Run should have failed")
+	}
+	if !strings.Contains(err.Error(), "assess") {
+		t.Errorf("err = %v, want it to name the node", err)
+	}
+	if fs.calls != 3 {
+		t.Errorf("server saw %d calls, want 3 (initial + 2 repairs, exactly RepairAttempts)", fs.calls)
+	}
+}
+
+// A transport-level failure (here, a 500) should not be treated as
+// repairable: repair.go's loop exists for content that fails to parse or
+// falls outside the enum, not for the server itself failing.
+func TestRunnerRunDoesNotRepairAServerError(t *testing.T) {
+	srv, fs := newFakeServer(t, "")
+	fs.status = []int{http.StatusInternalServerError}
+	r := &Runner{BaseURL: srv.URL}
+
+	_, err := r.Run(context.Background(), assessNode(), nil)
+	if err == nil {
+		t.Fatal("Run should have failed")
+	}
+	if fs.calls != 1 {
+		t.Errorf("server saw %d calls, want exactly 1: a 500 should not spend repair attempts", fs.calls)
+	}
+}
+
+// A single-route node (like draft_redlines in the contract-review sample)
+// has no enum to check, and its route comes back regardless of what the
+// schema declares.
+func TestRunnerRunWithASingleRouteNode(t *testing.T) {
+	srv, _ := newFakeServer(t, `{"redlines":"strike clause 4"}`)
+	r := &Runner{BaseURL: srv.URL}
+
+	n := &engine.Node{
+		ID:     "draft_redlines",
+		Kind:   engine.KindModel,
+		Routes: []string{"drafted"},
+		Model: &engine.ModelNode{
+			Model:  "smart",
+			Prompt: "Draft redlines.",
+			OutputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"redlines": map[string]any{"type": "string"}},
+			},
+		},
+	}
+
+	res, err := r.Run(context.Background(), n, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Route != "drafted" {
+		t.Errorf("Route = %q, want drafted", res.Route)
+	}
+	if res.Writes["redlines"] != "strike clause 4" {
+		t.Errorf("Writes[redlines] = %v, want the drafted text", res.Writes["redlines"])
+	}
+}
+
+// A model node with no output_schema at all (legal per validate.go when
+// the node also declares no routes) should still get a plain completion
+// and just carry no writes.
+func TestRunnerRunWithNoOutputSchema(t *testing.T) {
+	srv, fs := newFakeServer(t, "just some prose, no schema to satisfy")
+	r := &Runner{BaseURL: srv.URL}
+
+	n := &engine.Node{
+		ID:   "summarize",
+		Kind: engine.KindModel,
+		Model: &engine.ModelNode{
+			Model:  "smart",
+			Prompt: "Summarize the thread.",
+		},
+	}
+
+	res, err := r.Run(context.Background(), n, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Route != "" {
+		t.Errorf("Route = %q, want empty for a node with no routes", res.Route)
+	}
+	if res.Writes != nil {
+		t.Errorf("Writes = %v, want nil with no schema to declare fields", res.Writes)
+	}
+	if fs.lastBody.ResponseFormat != nil {
+		t.Error("request set response_format even though the node declares no output_schema")
+	}
+}
+
+// The Runner exists to drop into Executor{Runner: registry.Register(engine.KindModel, runner)}
+// the same way registry_test.go's stub backends do; this exercises that
+// wiring end to end against the fake server rather than a hand-rolled stub.
+func TestRunnerDropsIntoAnExecutorThroughTheRegistry(t *testing.T) {
+	srv, _ := newFakeServer(t, `{"risk_level":"low","risks":[]}`)
+
+	const def = `
+version: v1
+name: mini-contract-review
+entry: assess
+state:
+  risk_level: string
+  risks: { type: array, reducer: append }
+nodes:
+  assess:
+    kind: model
+    model: smart
+    prompt: Flag any risky clause.
+    output_schema:
+      type: object
+      properties:
+        risk_level: { type: string, enum: [low, medium, high] }
+        risks: { type: array, items: { type: string } }
+      required: [risk_level, risks]
+    routes: [low, medium, high]
+  cleared:
+    kind: function
+    fn: noop
+  escalate:
+    kind: function
+    fn: noop
+edges:
+  assess:
+    low: cleared
+    medium: escalate
+    high: escalate
+`
+	g, err := engine.Load([]byte(def), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	reg := engine.NewRegistry().
+		Register(engine.KindModel, &Runner{BaseURL: srv.URL}).
+		Register(engine.KindFunction, engine.RunnerFunc(func(ctx context.Context, n *engine.Node, s *engine.State) (engine.Result, error) {
+			return engine.Result{}, nil
+		}))
+
+	ex := &engine.Executor{Graph: g, Runner: reg, Checkpointer: engine.NewMemoryCheckpointer()}
+	final, err := ex.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if final.Status != engine.StatusSucceeded {
+		t.Fatalf("status = %v, want succeeded", final.Status)
+	}
+	if v, _ := final.State.Get("risk_level"); v != "low" {
+		t.Errorf("risk_level = %v, want low", v)
+	}
+	if v, _ := final.State.Get("cleared"); v != nil {
+		t.Errorf("unexpected state for cleared: %v", v)
+	}
+}
