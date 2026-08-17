@@ -1,0 +1,57 @@
+# INVALID: nodes that nothing routes to.
+#
+# Expected: is unreachable
+#
+# The reviewer step exists and is never entered, because the classifier
+# routes both of its labels straight past it. Everything downstream of it
+# goes with it.
+#
+# This one is worth catching precisely because it fails quietly otherwise.
+# The graph loads, the run reaches a terminal state, every other check
+# passes, and the only symptom is that a step the author expected simply
+# never happened. A dropped edge looks exactly like this.
+version: v1
+name: unreachable-node
+entry: classify
+
+state:
+  ticket: string
+  resolution: string
+
+nodes:
+  classify:
+    kind: model
+    model: fast
+    prompt: Decide whether this ticket can be closed automatically.
+    output_schema:
+      type: object
+      properties:
+        outcome: { type: string }
+      required: [outcome]
+    routes: [auto_close, escalate]
+
+  auto_close:
+    kind: tool
+    tool: ticket_close
+
+  escalate:
+    kind: tool
+    tool: ticket_assign
+
+  # Nothing routes here. The author meant to send escalations through a
+  # review step and wired the edge past it.
+  reviewer:
+    kind: human
+    prompt: Confirm this escalation before it pages anyone.
+    routes: [confirmed]
+
+  page:
+    kind: tool
+    tool: pager_notify
+
+edges:
+  classify:
+    auto_close: auto_close
+    escalate: escalate
+  reviewer:
+    confirmed: page

@@ -1,0 +1,324 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// NamespaceSeparator joins a subgraph node's id to the ids of the nodes it
+// brings in. Two uses of one subgraph produce distinct ids, and the
+// original id stays readable in traces and error messages.
+const NamespaceSeparator = "."
+
+// Resolver loads a subgraph by the source its parent names. Callers decide
+// what a source means, so the engine stays free of file system access and
+// tests can resolve from a map.
+type Resolver interface {
+	Resolve(source string) (*Graph, error)
+}
+
+// ResolverFunc adapts a function to Resolver.
+type ResolverFunc func(source string) (*Graph, error)
+
+func (f ResolverFunc) Resolve(source string) (*Graph, error) { return f(source) }
+
+// MaxInlineDepth bounds how deep subgraphs may nest. A subgraph that
+// includes itself is caught by cycle detection, so this only guards
+// against a chain long enough to suggest a mistake.
+const MaxInlineDepth = 10
+
+// Inline replaces every subgraph node with the nodes it names, returning a
+// graph the executor can run. After Inline no node has KindSubgraph.
+//
+// The paste happens at load time, which is what keeps subgraphs out of the
+// runtime entirely. Node kinds, checkpointing, threading, and budgets are
+// untouched by composition because none of them ever sees a subgraph.
+//
+// Inline is a no-op on a graph with no subgraph nodes, and it does not
+// modify its argument. r may be nil for such a graph, since nothing needs
+// resolving. A graph that does name subgraphs gets an error rather than a
+// panic.
+//
+// Load calls this in the right place. Reach for it directly only when
+// inspecting the stages separately.
+func Inline(g *Graph, r Resolver) (*Graph, error) {
+	if r == nil && hasSubgraph(g) {
+		return nil, errors.New("graph has subgraph nodes but no resolver was given")
+	}
+	return inline(g, r, nil)
+}
+
+func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
+	if len(stack) > MaxInlineDepth {
+		return nil, fmt.Errorf("subgraphs nest deeper than %d levels: %s", MaxInlineDepth, strings.Join(stack, " -> "))
+	}
+	if !hasSubgraph(g) {
+		return g, nil
+	}
+
+	out := &Graph{
+		Version:     g.Version,
+		Name:        g.Name,
+		Description: g.Description,
+		Entry:       g.Entry,
+		Channels:    append([]Channel(nil), g.Channels...),
+		Retention:   g.Retention,
+	}
+
+	// rewrites maps a subgraph node's id to the id that replaces it as an
+	// edge target, which is the namespaced entry of the graph pasted in.
+	rewrites := map[string]string{}
+	// collected holds every edge before target rewriting, both the ones
+	// paste produced and the parent's own.
+	var collected []Edge
+	var errs []error
+
+	for _, n := range g.Nodes {
+		if n.Kind != KindSubgraph {
+			out.Nodes = append(out.Nodes, n)
+			continue
+		}
+
+		source := n.Subgraph.Source
+		if err := checkCycle(stack, source); err != nil {
+			errs = append(errs, fmt.Errorf("node %q: %w", n.ID, err))
+			continue
+		}
+
+		sub, err := r.Resolve(source)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("node %q: resolving %q: %w", n.ID, source, err))
+			continue
+		}
+
+		sub, err = inline(sub, r, append(stack, source))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("node %q: %w", n.ID, err))
+			continue
+		}
+
+		// Whatever left the subgraph node has to be re-attached to the
+		// nodes the subgraph ends on, or the parent's edge would vanish
+		// with the node it belonged to.
+		onward, _ := g.Edge(n.ID)
+
+		nodes, edges, entry, err := paste(n, sub, onward)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		out.Nodes = append(out.Nodes, nodes...)
+		collected = append(collected, edges...)
+		rewrites[n.ID] = entry
+	}
+
+	for _, e := range g.Edges {
+		// The edge block belonging to a subgraph node is dropped here
+		// because that node no longer exists. paste has already re-hung
+		// those routes on the nodes the subgraph ends at.
+		if _, replaced := rewrites[e.From]; replaced {
+			continue
+		}
+		collected = append(collected, e)
+	}
+
+	// Every edge is rewritten in one pass, including the ones paste
+	// produced. Those carry the parent's raw targets, so a subgraph whose
+	// exit leads into another subgraph would otherwise point at a node id
+	// that inlining has already removed.
+	for _, e := range collected {
+		routes := make(map[string][]string, len(e.Routes))
+		for label, targets := range e.Routes {
+			rewritten := make([]string, 0, len(targets))
+			for _, t := range targets {
+				if entry, ok := rewrites[t]; ok {
+					rewritten = append(rewritten, entry)
+					continue
+				}
+				rewritten = append(rewritten, t)
+			}
+			routes[label] = rewritten
+		}
+		out.Edges = append(out.Edges, Edge{From: e.From, Routes: routes})
+	}
+
+	if entry, ok := rewrites[out.Entry]; ok {
+		out.Entry = entry
+	}
+
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return out, nil
+}
+
+// paste namespaces a subgraph's nodes and edges under the id of the node
+// it replaces, applies the parent's channel mapping, and returns the id
+// that now stands in for the subgraph node.
+//
+// onward is the edge block that left the subgraph node, or nil when the
+// subgraph ends the branch. It is re-hung on the subgraph's exit nodes,
+// meaning the ones it never routes onward from. Dropping it instead would
+// leave everything downstream unreachable without saying so, since a node
+// nothing points at is not an error.
+//
+// The contract that makes this predictable: a subgraph meant to be chained
+// declares its exit labels on its terminal nodes and leaves them without
+// edges, and the parent names the same labels on its subgraph node.
+func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, entry string, err error) {
+	ns := func(id string) string { return host.ID + NamespaceSeparator + id }
+
+	inputs := host.Subgraph.Inputs
+	outputs := host.Subgraph.Outputs
+
+	declared := map[string]bool{}
+	for _, c := range sub.Channels {
+		declared[c.Name] = true
+	}
+	for inner := range inputs {
+		if !declared[inner] {
+			return nil, nil, "", fmt.Errorf("node %q maps input %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
+		}
+	}
+	for inner := range outputs {
+		if !declared[inner] {
+			return nil, nil, "", fmt.Errorf("node %q maps output %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
+		}
+	}
+
+	// A channel the parent maps is read and written under the parent's
+	// name, so the subgraph reaches only the state it was handed.
+	rename := map[string]string{}
+	for inner, outer := range inputs {
+		rename[inner] = outer
+	}
+	for inner, outer := range outputs {
+		rename[inner] = outer
+	}
+
+	for _, n := range sub.Nodes {
+		n.ID = ns(n.ID)
+		nodes = append(nodes, renameNodeChannels(n, rename))
+	}
+
+	// Indexed by the namespaced id so an inherited route can be merged into
+	// the block a node already has rather than producing a second one. Two
+	// blocks for one node is invalid, and validation says so against the
+	// pasted graph, so a duplicate is appended untouched rather than folded
+	// away here.
+	at := map[string]int{}
+	for _, e := range sub.Edges {
+		routes := map[string][]string{}
+		for label, targets := range e.Routes {
+			out := make([]string, 0, len(targets))
+			for _, t := range targets {
+				out = append(out, ns(t))
+			}
+			routes[label] = out
+		}
+		from := ns(e.From)
+		if _, seen := at[from]; !seen {
+			at[from] = len(edges)
+		}
+		edges = append(edges, Edge{From: from, Routes: routes})
+	}
+
+	// Hand the parent's onward edge to the labels the subgraph leaves
+	// unwired. Targets are the parent's own ids, so they are not
+	// namespaced.
+	//
+	// An exit takes only the labels it declares. Giving it the whole route
+	// map would hand a node an edge for a label it never emits, which
+	// validation rejects, and rightly: an exit that reports "clean" has no
+	// business owning the edge for "rejected".
+	//
+	// This works label by label rather than node by node, so a node that
+	// carries on inside the subgraph under one label can still leave it
+	// under another. A gate that loops back on "retry" and exits on "done"
+	// is the ordinary shape of that, and treating any internal edge as
+	// proof the node never exits would strand everything downstream.
+	if onward != nil {
+		for _, n := range sub.Nodes {
+			from := ns(n.ID)
+			var wired map[string][]string
+			if i, ok := at[from]; ok {
+				wired = edges[i].Routes
+			}
+
+			routes := map[string][]string{}
+			for _, label := range n.Routes {
+				if _, taken := wired[label]; taken {
+					continue
+				}
+				if targets, ok := onward.Routes[label]; ok {
+					routes[label] = append([]string(nil), targets...)
+				}
+			}
+			if len(routes) == 0 {
+				continue
+			}
+			if wired != nil {
+				for label, targets := range routes {
+					wired[label] = targets
+				}
+				continue
+			}
+			edges = append(edges, Edge{From: from, Routes: routes})
+		}
+	}
+
+	return nodes, edges, ns(sub.Entry), nil
+}
+
+// renameNodeChannels rewrites channel references a node carries so they
+// point at the parent's channels. Only function and tool args name
+// channels today, so those are what get rewritten.
+func renameNodeChannels(n Node, rename map[string]string) Node {
+	if len(rename) == 0 {
+		return n
+	}
+	switch n.Kind {
+	case KindFunction:
+		if n.Function != nil && n.Function.Args != nil {
+			n.Function = &FunctionNode{Fn: n.Function.Fn, Args: renameArgs(n.Function.Args, rename)}
+		}
+	case KindTool:
+		if n.Tool != nil && n.Tool.Args != nil {
+			n.Tool = &ToolNode{Tool: n.Tool.Tool, Args: renameArgs(n.Tool.Args, rename)}
+		}
+	}
+	return n
+}
+
+func renameArgs(args, rename map[string]string) map[string]string {
+	out := make(map[string]string, len(args))
+	for k, v := range args {
+		if outer, ok := rename[v]; ok {
+			out[k] = outer
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func hasSubgraph(g *Graph) bool {
+	for _, n := range g.Nodes {
+		if n.Kind == KindSubgraph {
+			return true
+		}
+	}
+	return false
+}
+
+// checkCycle reports a subgraph that is already being inlined further up
+// the chain, which would otherwise paste forever.
+func checkCycle(stack []string, source string) error {
+	for i, s := range stack {
+		if s == source {
+			return fmt.Errorf("subgraph %q includes itself: %s", source, strings.Join(append(stack[i:], source), " -> "))
+		}
+	}
+	return nil
+}

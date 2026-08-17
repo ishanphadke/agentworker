@@ -1,0 +1,129 @@
+# Audits an expense report.
+#
+# Arithmetic goes to a solver, not to a model. The same reasoning as the
+# maths worksheet: a model will produce a confident total that does not
+# add up, and there is no way to tell from the output that it is wrong.
+#
+# Also the clearest example of the error route as a slow outer backoff.
+# The ledger tool retries twice inside an entry, and on failing the whole
+# entry the error route waits and comes back, up to three entries. Both
+# counters are scoped to the run, so this terminates at six attempts.
+version: v1
+name: expense-audit
+description: Checks an expense report against policy and the ledger.
+
+entry: parse_report
+
+state:
+  report: string
+  line_items: { type: array, reducer: append }
+  computed_total: { type: number, reducer: add }
+  claimed_total: { type: number, reducer: add }
+  violations: { type: array, reducer: append }
+  outcome: string
+
+nodes:
+  parse_report:
+    kind: tool
+    tool: expense_parse
+    args:
+      document: report
+    routes: [parsed]
+
+  # Exact arithmetic, so a tool rather than a model.
+  sum_lines:
+    kind: tool
+    tool: sympy_evaluate
+    args:
+      expressions: line_items
+    retry:
+      per_entry: 2
+      max_entries: 3
+    routes: [summed]
+
+  compare_totals:
+    kind: function
+    fn: compare_totals
+    args:
+      computed: computed_total
+      claimed: claimed_total
+    routes: [matches, mismatch]
+
+  policy_check:
+    kind: function
+    fn: check_expense_policy
+    args:
+      items: line_items
+    routes: [compliant, violations_found]
+
+  explain_mismatch:
+    kind: model
+    model: fast
+    prompt: |
+      Explain, in one paragraph a claimant will understand, where the
+      totals diverge.
+    output_schema:
+      type: object
+      properties:
+        outcome: { type: string }
+      required: [outcome]
+    routes: [explained]
+
+  approver:
+    kind: human
+    prompt: |
+      Approve reimbursement, or reject with the reason shown.
+    expires: 5d
+    routes: [approve, reject]
+
+  reimburse:
+    kind: tool
+    tool: payments_issue
+    args:
+      amount: computed_total
+    retry:
+      per_entry: 3
+      max_entries: 2
+
+  reject:
+    kind: tool
+    tool: mail_send
+    args:
+      body: outcome
+
+  # Where the ledger tool lands once it has spent every attempt.
+  ledger_unavailable:
+    kind: human
+    prompt: |
+      The ledger did not respond. Check the totals by hand.
+    expires: 2d
+
+  payment_failed:
+    kind: tool
+    tool: notify_finance
+    args:
+      detail: outcome
+
+edges:
+  parse_report:
+    parsed: sum_lines
+  sum_lines:
+    summed: compare_totals
+    error: ledger_unavailable
+  compare_totals:
+    matches: policy_check
+    mismatch: explain_mismatch
+  policy_check:
+    compliant: approver
+    violations_found: explain_mismatch
+  explain_mismatch:
+    explained: approver
+  approver:
+    approve: reimburse
+    reject: reject
+  reimburse:
+    error: payment_failed
+
+retention:
+  on_success: report_only
+  on_failure: keep_all

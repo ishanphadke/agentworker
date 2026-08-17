@@ -1,0 +1,23 @@
+# INVALID: entry names a node that does not exist.
+#
+# Expected: entry node "kickoff" does not exist
+#
+# Easy to produce by renaming a node and forgetting the entry line. The run
+# would have nowhere to start, so this is caught at load rather than at the
+# first step.
+version: v1
+name: entry-not-a-node
+entry: kickoff
+
+nodes:
+  start:
+    kind: function
+    fn: begin
+    routes: [done]
+  finish:
+    kind: function
+    fn: end
+
+edges:
+  start:
+    done: finish

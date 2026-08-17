@@ -1,0 +1,128 @@
+# Drafts a grant proposal and refines it against a rubric.
+#
+# Evaluator-optimizer. The critic is a separate node from the writer,
+# because a model asked to judge what it just produced tends to approve it.
+# The critic scores against an explicit rubric rather than being asked
+# whether the draft is good.
+#
+# The loop is a cycle plus a counter, which is all a loop ever is here.
+version: v1
+name: grant-proposal
+description: Writes a proposal and revises it until it clears the rubric.
+
+entry: read_call
+
+state:
+  call_for_proposals: string
+  draft: string
+  rubric_scores: { type: array, reducer: append }
+  critique: string
+  rounds: { type: integer, reducer: add }
+  submitted: string
+
+nodes:
+  read_call:
+    kind: tool
+    tool: fetch_document
+    args:
+      source: call_for_proposals
+    routes: [read]
+
+  write:
+    kind: model
+    model: smart
+    prompt: |
+      Write the proposal against the call. Address every stated criterion.
+    output_schema:
+      type: object
+      properties:
+        draft: { type: string }
+      required: [draft]
+    routes: [drafted]
+
+  # Separate node, explicit rubric, no access to the writer's reasoning.
+  critique:
+    kind: model
+    model: smart
+    prompt: |
+      Score the draft against each rubric criterion from 1 to 5 and say
+      what a 5 would have required. Do not rewrite anything.
+    output_schema:
+      type: object
+      properties:
+        scores:
+          type: array
+          items: { type: number }
+        critique: { type: string }
+      required: [scores, critique]
+    routes: [scored]
+
+  decide:
+    kind: function
+    fn: rubric_threshold
+    args:
+      scores: rubric_scores
+      round: rounds
+    routes: [good_enough, revise, out_of_rounds]
+
+  revise:
+    kind: model
+    model: smart
+    prompt: Revise the draft to address the critique.
+    output_schema:
+      type: object
+      properties:
+        draft: { type: string }
+      required: [draft]
+    routes: [drafted]
+
+  final_read:
+    kind: human
+    prompt: |
+      Final read before submission. This goes out under your name.
+    expires: never
+    routes: [send, hold]
+
+  submit:
+    kind: tool
+    tool: portal_submit
+    args:
+      body: draft
+    retry:
+      per_entry: 3
+      max_entries: 2
+
+  hold:
+    kind: function
+    fn: archive_draft
+    args:
+      document: draft
+
+  submit_failed:
+    kind: human
+    prompt: |
+      The submission portal rejected the upload. Submit by hand.
+    expires: 1d
+
+edges:
+  read_call:
+    read: write
+  write:
+    drafted: critique
+  critique:
+    scored: decide
+  decide:
+    good_enough: final_read
+    revise: revise
+    out_of_rounds: final_read
+  revise:
+    drafted: critique
+  final_read:
+    send: submit
+    hold: hold
+  submit:
+    error: submit_failed
+
+retention:
+  on_success: report_only
+  on_failure: keep_all

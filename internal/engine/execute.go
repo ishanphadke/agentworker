@@ -1,0 +1,623 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+)
+
+// DefaultMaxSteps bounds how many super-steps one run may take. A cycle
+// with a counter is how the format expresses a loop, so a graph whose
+// counter never advances would otherwise spin forever without spending
+// tokens, which no budget catches.
+const DefaultMaxSteps = 1000
+
+// Runner executes one node. Implementations live outside the engine, which
+// is what lets the executor be tested with stubs and no model calls.
+//
+// A Runner receives the state as it stood at the start of the super-step
+// and returns what the node wrote. It must not mutate the state it is
+// given, because every node in a step sees the same input.
+type Runner interface {
+	Run(ctx context.Context, n *Node, s *State) (Result, error)
+}
+
+// RunnerFunc adapts a function to Runner.
+type RunnerFunc func(ctx context.Context, n *Node, s *State) (Result, error)
+
+func (f RunnerFunc) Run(ctx context.Context, n *Node, s *State) (Result, error) {
+	return f(ctx, n, s)
+}
+
+// Result is what one node produced.
+type Result struct {
+	// Writes are the channel updates, merged through each channel's
+	// reducer once every node in the step has run.
+	Writes Writes
+
+	// Route is the label the node emitted. A node with one way out may
+	// leave it empty, and the executor takes the sole route.
+	Route string
+
+	// More reports that the node has not finished. An agent loop returns
+	// it between iterations so the executor checkpoints every step rather
+	// than only when the whole loop ends. The node stays active and runs
+	// again in the next super-step.
+	More bool
+}
+
+// Executor runs a graph to a terminal state.
+type Executor struct {
+	Graph        *Graph
+	Runner       Runner
+	Checkpointer Checkpointer
+
+	// MaxSteps overrides DefaultMaxSteps when set.
+	MaxSteps int
+}
+
+// Run executes a thread until it reaches a terminal state or parks waiting
+// for a person, and returns the last checkpoint written.
+//
+// A thread with no checkpoints starts at the graph's entry node. One with
+// checkpoints resumes from the newest, which is what makes a crash cost
+// only the step that was in flight. Calling Run on a thread that has
+// already finished returns its final checkpoint without doing anything.
+//
+// Nodes in a super-step all observe the state as it stood at the start of
+// that step, and their writes merge together at the end. They run
+// sequentially here, since the observable semantics come from that merge
+// barrier rather than from real concurrency, and running them in parallel
+// later changes nothing a graph can detect.
+func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error) {
+	if e.Graph == nil || e.Runner == nil || e.Checkpointer == nil {
+		return nil, errors.New("executor needs a graph, a runner, and a checkpointer")
+	}
+	if threadID == "" {
+		return nil, errors.New("run needs a thread id")
+	}
+
+	cur, err := e.start(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	if cur.Status.Terminal() || cur.Status == StatusAwaitingApproval {
+		return cur, nil
+	}
+
+	maxSteps := e.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = DefaultMaxSteps
+	}
+
+	for steps := 0; ; steps++ {
+		if err := ctx.Err(); err != nil {
+			// A cancelled run keeps its checkpoints, because cancelling
+			// usually means something looked wrong and forking from an
+			// earlier step is the point.
+			return e.finish(context.WithoutCancel(ctx), cur, StatusCancelled)
+		}
+		if len(cur.Next) == 0 {
+			return e.finish(ctx, cur, StatusSucceeded)
+		}
+		if steps >= maxSteps {
+			return e.fail(ctx, cur, fmt.Errorf("run exceeded %d super-steps, which usually means a cycle whose counter never advances", maxSteps))
+		}
+
+		// A human node parks the run rather than being executed. Both a
+		// planned pause and a permission ask land in the same inbox, so
+		// this is the only place the executor stops for a person.
+		if parked := e.parkedOn(cur.Next); parked != "" {
+			cur.Status = StatusAwaitingApproval
+			cur.Node = parked
+			return e.Checkpointer.Save(ctx, cur)
+		}
+
+		next, err := e.step(ctx, cur)
+		if err != nil {
+			// Cancellation surfaces as a step error, since the store
+			// refuses writes on a dead context. It is not a failure of
+			// the graph, so it keeps its own status.
+			if ctx.Err() != nil {
+				return e.finish(context.WithoutCancel(ctx), cur, StatusCancelled)
+			}
+			return e.fail(ctx, cur, err)
+		}
+		cur = next
+	}
+}
+
+// start returns the checkpoint a run continues from, creating the first one
+// when the thread is new.
+func (e *Executor) start(ctx context.Context, threadID string) (*Checkpoint, error) {
+	latest, err := e.Checkpointer.Latest(ctx, threadID)
+	if err == nil {
+		return latest, nil
+	}
+	if !errors.Is(err, ErrNoCheckpoint) {
+		return nil, err
+	}
+
+	if _, ok := e.Graph.Node(e.Graph.Entry); !ok {
+		return nil, fmt.Errorf("entry node %q does not exist", e.Graph.Entry)
+	}
+	return &Checkpoint{
+		ThreadID: threadID,
+		Status:   StatusRunning,
+		State:    NewState(e.Graph.Channels),
+		Next:     []string{e.Graph.Entry},
+		Attempts: map[string]int{},
+	}, nil
+}
+
+// step runs one super-step and saves the checkpoint that results.
+func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, error) {
+	state := cur.State.Clone()
+	attempts := cloneAttempts(cur.Attempts)
+
+	writes := map[string]Writes{}
+	routes := map[string]string{}
+	continuing := map[string]bool{}
+
+	for _, id := range cur.Next {
+		n, ok := e.Graph.Node(id)
+		if !ok {
+			return nil, &nodeError{node: id, err: fmt.Errorf("node %q does not exist", id)}
+		}
+
+		res, err := e.runNode(ctx, n, cur.State, attempts)
+		if err != nil {
+			// The node is out of attempts. Its error route decides what
+			// happens next, and a node without one fails the run.
+			if !e.hasErrorRoute(id) {
+				return nil, &nodeError{node: id, err: fmt.Errorf("node %q failed with no error route: %w", id, err)}
+			}
+			routes[id] = ErrorRoute
+			continue
+		}
+
+		if len(res.Writes) > 0 {
+			writes[id] = res.Writes
+		}
+		if res.More {
+			continuing[id] = true
+			continue
+		}
+		routes[id] = res.Route
+	}
+
+	if err := state.Merge(e.Graph.Channels, writes); err != nil {
+		return nil, err
+	}
+
+	next, settled, fired, abandoned, err := e.advance(cur, routes, continuing)
+	if err != nil {
+		return nil, err
+	}
+
+	out := &Checkpoint{
+		ThreadID:  cur.ThreadID,
+		Status:    StatusRunning,
+		State:     state,
+		Next:      next,
+		Attempts:  attempts,
+		Settled:   settled,
+		Fired:     fired,
+		Abandoned: abandoned,
+	}
+	// Depth marks a checkpoint written inside a node rather than between
+	// them, which is what lets the dashboard collapse a long agent loop
+	// under its node and lets rewind address graph steps by name.
+	if len(cur.Next) == 1 && continuing[cur.Next[0]] {
+		out.Node = cur.Next[0]
+		out.Depth = 1
+	} else if len(cur.Next) == 1 {
+		out.Node = cur.Next[0]
+	}
+
+	return e.Checkpointer.Save(ctx, out)
+}
+
+// runNode runs one node, retrying inside the entry until it succeeds or the
+// node's run-scoped ceiling is spent.
+//
+// Only failures draw down the budget. A node that succeeds costs nothing,
+// which is what lets an agent iterate and a cycle revisit a node without
+// tripping a retry ceiling that exists for failures. The budget is scoped
+// to the run rather than the entry, so an error route leading back to the
+// node cannot reset it.
+func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[string]int) (Result, error) {
+	ceiling := n.Retry.Attempts()
+	if ceiling < 1 {
+		ceiling = 1
+	}
+	perEntry := n.Retry.PerEntry
+	if perEntry < 1 {
+		perEntry = 1
+	}
+
+	var lastErr error
+	for try := 0; try < perEntry; try++ {
+		if attempts[n.ID] >= ceiling {
+			if lastErr == nil {
+				lastErr = fmt.Errorf("node %q has used all %d failed attempts allowed in this run", n.ID, ceiling)
+			}
+			return Result{}, lastErr
+		}
+
+		res, err := e.Runner.Run(ctx, n, s)
+		if err == nil {
+			return res, nil
+		}
+		attempts[n.ID]++
+		lastErr = err
+	}
+	return Result{}, fmt.Errorf("node %q failed %d times in one entry: %w", n.ID, perEntry, lastErr)
+}
+
+// advance computes the nodes active in the next super-step.
+//
+// A target that declares join does not activate the moment some route
+// names it. A wait-mode join needs every predecessor it names to arrive,
+// meaning the predecessor's own route names the join as a target, not
+// merely that the predecessor has run. The moment a named predecessor
+// routes anywhere else, the join can never fire in this run: waiting for
+// the rest to weigh in would run it on a partial answer, which is exactly
+// what an unequal branch length already breaks. An any-mode join activates
+// on the first arrival and absorbs the rest, which would otherwise be
+// indistinguishable from a second, unwanted run of the same node.
+func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing map[string]bool) (next []string, settled map[string][]string, fired map[string]bool, abandoned map[string]bool, err error) {
+	settled = cloneSettled(cur.Settled)
+	fired = cloneFired(cur.Fired)
+	abandoned = cloneFired(cur.Abandoned)
+
+	seen := map[string]bool{}
+	add := func(id string) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		next = append(next, id)
+	}
+
+	// abandon records that a named predecessor has resolved without
+	// arriving at joinID, which kills it for the rest of this run: a wait
+	// list is an AND, and one dissent is final. Idempotent, so calling it
+	// more than once for the same join costs nothing.
+	abandon := func(joinID string) {
+		abandoned[joinID] = true
+		delete(settled, joinID)
+	}
+
+	for _, id := range cur.Next {
+		if continuing[id] {
+			add(id)
+			continue
+		}
+
+		label, ok := routes[id]
+		if !ok {
+			continue
+		}
+
+		edge, hasEdge := e.Graph.Edge(id)
+		if !hasEdge {
+			// No outgoing edge means this branch of the graph is done, and
+			// any join waiting on id has just learned it will never arrive.
+			for _, joinID := range joinsAwaiting(e.Graph, id) {
+				abandon(joinID)
+			}
+			continue
+		}
+
+		// A node with one way out may leave the label empty rather than
+		// naming its only route.
+		//
+		// The error route is never that way out. It belongs to a node that
+		// ran out of attempts, and step names it explicitly when that
+		// happens, so a node that succeeded has not taken it. A node whose
+		// only edge is the error route ends its branch on success, the same
+		// as a node with no edge at all: without this, a rollback wired
+		// behind a deploy runs after every deploy that worked.
+		if label == "" {
+			ways := waysOut(edge)
+			if len(ways) == 0 {
+				for _, joinID := range joinsAwaiting(e.Graph, id) {
+					abandon(joinID)
+				}
+				continue
+			}
+			if len(ways) > 1 {
+				return nil, nil, nil, nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(ways))
+			}
+			label = ways[0]
+		}
+
+		targets, ok := edge.Targets(label)
+		if !ok {
+			return nil, nil, nil, nil, fmt.Errorf("node %q emitted route %q, which has no edge", id, label)
+		}
+
+		targeted := make(map[string]bool, len(targets))
+		for _, t := range targets {
+			targeted[t] = true
+		}
+		for _, joinID := range joinsAwaiting(e.Graph, id) {
+			// A join already abandoned by an earlier arrival this same
+			// step is done for good. Recording a later arrival here would
+			// resurrect it with a partial list that can never complete,
+			// since the predecessor that killed it will not run again.
+			if abandoned[joinID] {
+				continue
+			}
+			if targeted[joinID] {
+				settled[joinID] = addSorted(settled[joinID], id)
+			} else {
+				abandon(joinID)
+			}
+		}
+
+		for _, t := range targets {
+			n, hasNode := e.Graph.Node(t)
+			if !hasNode || n.Join == nil {
+				add(t)
+				continue
+			}
+			if n.Join.Any {
+				if fired[t] {
+					continue // absorbed: a slower sibling arrived after the first
+				}
+				fired[t] = true
+				add(t)
+				continue
+			}
+			// Wait mode: whether this arrival completes the join is
+			// decided below, alongside every other wait-mode join, once
+			// every arrival this step is recorded.
+		}
+	}
+
+	// A wait-mode join fires once its list is complete, whether or not the
+	// arrival that completed it is one whose route named it as a target.
+	for _, n := range e.Graph.Nodes {
+		if n.Join == nil || n.Join.Any || abandoned[n.ID] {
+			continue
+		}
+		if !joinComplete(n.Join, settled[n.ID]) {
+			continue
+		}
+		delete(settled, n.ID)
+		add(n.ID)
+	}
+
+	sort.Strings(next)
+
+	// Reaching the end of a run with a wait-mode join still incomplete
+	// means a predecessor it names never ran at all: not by arriving, and
+	// not by visibly resolving elsewhere either. A join that lost a named
+	// predecessor to another route is abandoned, not stuck, and does not
+	// belong here. This is what is left once that case is excluded: a
+	// predecessor the graph promised an arrival from that the run never
+	// produced, and reporting success would hide it.
+	if len(next) == 0 && len(settled) > 0 {
+		return nil, nil, nil, nil, deadlockError(settled)
+	}
+
+	return next, settled, fired, abandoned, nil
+}
+
+// joinsAwaiting returns the ids of every wait-mode join that names id as
+// one of its predecessors.
+func joinsAwaiting(g *Graph, id string) []string {
+	var out []string
+	for _, n := range g.Nodes {
+		if n.Join == nil || n.Join.Any {
+			continue
+		}
+		for _, w := range n.Join.Wait {
+			if w == id {
+				out = append(out, n.ID)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// joinComplete reports whether every predecessor a wait-mode join names
+// has arrived.
+func joinComplete(j *Join, have []string) bool {
+	if len(have) < len(j.Wait) {
+		return false
+	}
+	set := make(map[string]bool, len(have))
+	for _, id := range have {
+		set[id] = true
+	}
+	for _, w := range j.Wait {
+		if !set[w] {
+			return false
+		}
+	}
+	return true
+}
+
+// deadlockError names the joins a run stalled on.
+func deadlockError(settled map[string][]string) error {
+	var stuck []string
+	for id := range settled {
+		stuck = append(stuck, id)
+	}
+	sort.Strings(stuck)
+
+	var errs []error
+	for _, id := range stuck {
+		errs = append(errs, fmt.Errorf("join %q is still waiting on %v", id, settled[id]))
+	}
+	return &nodeError{node: stuck[0], err: errors.Join(errs...)}
+}
+
+func cloneSettled(in map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(in))
+	for k, v := range in {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
+}
+
+func cloneFired(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// addSorted returns list with id inserted if it was not already present,
+// kept sorted so the same set of arrivals produces the same slice
+// regardless of the order they resolved in.
+func addSorted(list []string, id string) []string {
+	for _, existing := range list {
+		if existing == id {
+			return list
+		}
+	}
+	out := append(append([]string(nil), list...), id)
+	sort.Strings(out)
+	return out
+}
+
+// waysOut returns the labels a node can leave by having succeeded, sorted
+// so the error a caller sees does not depend on map iteration order.
+func waysOut(e *Edge) []string {
+	var out []string
+	for label := range e.Routes {
+		if label != ErrorRoute {
+			out = append(out, label)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// parkedOn returns the first human node among the active set, which is
+// where the run stops and waits for a person.
+func (e *Executor) parkedOn(active []string) string {
+	for _, id := range active {
+		if n, ok := e.Graph.Node(id); ok && n.Kind == KindHuman {
+			return id
+		}
+	}
+	return ""
+}
+
+func (e *Executor) hasErrorRoute(id string) bool {
+	edge, ok := e.Graph.Edge(id)
+	if !ok {
+		return false
+	}
+	targets, ok := edge.Targets(ErrorRoute)
+	return ok && len(targets) > 0
+}
+
+// nodeError names the node a step failed in. The failed checkpoint records
+// where a run stopped, and without this it would inherit the node from the
+// checkpoint before it, which names the last node that worked.
+type nodeError struct {
+	node string
+	err  error
+}
+
+func (e *nodeError) Error() string { return e.err.Error() }
+func (e *nodeError) Unwrap() error { return e.err }
+
+// finish writes the terminal checkpoint for a run.
+func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus) (*Checkpoint, error) {
+	out := cur.Clone()
+	out.Status = status
+	out.Next = nil
+	// A terminal checkpoint marks the end of the run, not another turn of an
+	// agent loop, so it must not be counted as one.
+	out.Depth = 0
+	return e.Checkpointer.Save(ctx, out)
+}
+
+// fail records a failed run and returns the error alongside the checkpoint,
+// so a caller can both see what went wrong and rewind to it.
+func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Checkpoint, error) {
+	out := cur.Clone()
+	out.Status = StatusFailed
+	out.Next = nil
+	out.Depth = 0
+
+	// A failure inside a node names it. One that belongs to the step as a
+	// whole, such as a write conflict or a run that never converged, names
+	// nothing, and saying it stopped at the last node that succeeded would
+	// point at the wrong place.
+	var failed *nodeError
+	if errors.As(cause, &failed) {
+		out.Node = failed.node
+	} else {
+		out.Node = ""
+	}
+
+	saved, err := e.Checkpointer.Save(ctx, out)
+	if err != nil {
+		return nil, errors.Join(cause, err)
+	}
+	return saved, cause
+}
+
+// Approve records a person's decision on a parked run and clears the way
+// for the next call to Run.
+//
+// route is the label the person chose. A review step that can send work
+// back offers more than one, and there is no sensible default between
+// "approved" and "rework", so the caller has to say. It may be empty when
+// the node has a single way out, which covers a plain acknowledgement.
+//
+// writes are any values the person supplied, and may be empty.
+//
+// A run that is not waiting for anyone is left alone.
+func (e *Executor) Approve(ctx context.Context, threadID, route string, writes Writes) (*Checkpoint, error) {
+	cur, err := e.Checkpointer.Latest(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	if cur.Status != StatusAwaitingApproval {
+		return nil, fmt.Errorf("thread %q is %s, not waiting for approval", threadID, cur.Status)
+	}
+
+	state := cur.State.Clone()
+	if len(writes) > 0 {
+		if err := state.Merge(e.Graph.Channels, map[string]Writes{cur.Node: writes}); err != nil {
+			return nil, err
+		}
+	}
+
+	next, settled, fired, abandoned, err := e.advance(cur, map[string]string{cur.Node: route}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("approving %q on thread %q: %w", cur.Node, threadID, err)
+	}
+
+	return e.Checkpointer.Save(ctx, &Checkpoint{
+		ThreadID:  threadID,
+		Status:    StatusRunning,
+		Node:      cur.Node,
+		State:     state,
+		Next:      next,
+		Attempts:  cloneAttempts(cur.Attempts),
+		Settled:   settled,
+		Fired:     fired,
+		Abandoned: abandoned,
+	})
+}
+
+func cloneAttempts(in map[string]int) map[string]int {
+	out := make(map[string]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
