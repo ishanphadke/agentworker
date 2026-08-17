@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -257,6 +258,132 @@ func TestSQLiteRecorderPersistsAbandonedApprovalNodeWithNoTool(t *testing.T) {
 	if !waitedNS.Valid || time.Duration(waitedNS.Int64) != 72*time.Hour {
 		t.Errorf("waited_ns = %v, want 72h", waitedNS)
 	}
+}
+
+// preAbandonedSchema is the table as it shipped before Abandoned and
+// Waited existed, kept verbatim so the migration is tested against the
+// thing that is actually on disk rather than against a re-creation of the
+// current schema.
+const preAbandonedSchema = `
+CREATE TABLE IF NOT EXISTS tool_spans (
+	session_id     TEXT    NOT NULL,
+	seq            INTEGER NOT NULL,
+	time           INTEGER NOT NULL,
+	tool           TEXT    NOT NULL,
+	surface        TEXT    NOT NULL DEFAULT '',
+	verdict        INTEGER NOT NULL,
+	rule           TEXT,
+	ask_approved   INTEGER,
+	ask_latency_ns INTEGER,
+	PRIMARY KEY (session_id, seq)
+);
+`
+
+func openPreAbandonedDB(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "spans.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("opening a pre-abandoned database: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(preAbandonedSchema); err != nil {
+		t.Fatalf("creating the pre-abandoned schema: %v", err)
+	}
+	return path
+}
+
+// A database written before Abandoned and Waited existed has to keep
+// working. CREATE TABLE IF NOT EXISTS does nothing to a table that is
+// already there, so without a migration the new columns are simply absent
+// and every later Record fails on a store that opened without complaint.
+func TestSQLiteRecorderMigratesADatabaseWrittenBeforeAbandonedExisted(t *testing.T) {
+	path := openPreAbandonedDB(t)
+	ctx := context.Background()
+
+	old, err := OpenSQLiteRecorder(path)
+	if err != nil {
+		t.Fatalf("OpenSQLiteRecorder on an older database: %v", err)
+	}
+	defer old.Close()
+
+	if _, err := old.Record(ctx, Span{
+		SessionID: "s1",
+		Tool:      "shell",
+		Surface:   "rm -rf /tmp",
+		Verdict:   permissions.VerdictAsk,
+		Abandoned: true,
+		Waited:    90 * time.Minute,
+	}); err != nil {
+		t.Fatalf("Record into a migrated database: %v", err)
+	}
+
+	var abandoned int
+	var waitedNS sql.NullInt64
+	if err := old.db.QueryRowContext(ctx,
+		`SELECT abandoned, waited_ns FROM tool_spans WHERE session_id = 's1' AND seq = 0`,
+	).Scan(&abandoned, &waitedNS); err != nil {
+		t.Fatalf("reading back the migrated columns: %v", err)
+	}
+	if abandoned != 1 {
+		t.Errorf("abandoned = %d, want 1", abandoned)
+	}
+	if !waitedNS.Valid || time.Duration(waitedNS.Int64) != 90*time.Minute {
+		t.Errorf("waited_ns = %v, want 90m", waitedNS)
+	}
+}
+
+// Migrating an older database and creating a fresh one have to arrive at
+// the same table, or the two agree until the first query that depends on a
+// column's type or default.
+func TestSQLiteRecorderMigratedSchemaMatchesAFreshOne(t *testing.T) {
+	migrated, err := OpenSQLiteRecorder(openPreAbandonedDB(t))
+	if err != nil {
+		t.Fatalf("OpenSQLiteRecorder on an older database: %v", err)
+	}
+	defer migrated.Close()
+
+	fresh := openTestRecorder(t)
+
+	want := describeToolSpans(t, fresh)
+	got := describeToolSpans(t, migrated)
+	if len(got) != len(want) {
+		t.Fatalf("migrated table has %d columns, fresh has %d:\n%v\n%v", len(got), len(want), got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("column %d: migrated %q, fresh %q", i, got[i], want[i])
+		}
+	}
+}
+
+// describeToolSpans renders each column of tool_spans as name/type/not
+// null/default/primary key, which is everything a later query can depend
+// on.
+func describeToolSpans(t *testing.T, r *SQLiteRecorder) []string {
+	t.Helper()
+	rows, err := r.db.Query(`PRAGMA table_info(tool_spans)`)
+	if err != nil {
+		t.Fatalf("table_info: %v", err)
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, ctype      string
+			dflt             any
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			t.Fatalf("scanning table_info: %v", err)
+		}
+		out = append(out, fmt.Sprintf("%s %s notnull=%d default=%v pk=%d", name, ctype, notNull, dflt, pk))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("table_info: %v", err)
+	}
+	return out
 }
 
 func TestSQLiteRecorderRejectsAbandonedAskCarryingAnAnsweredOutcome(t *testing.T) {
