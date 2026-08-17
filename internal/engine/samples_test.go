@@ -318,6 +318,7 @@ var invalidSampleErrors = map[string]string{
 	"field-on-wrong-kind.yaml":   "is not valid on a function node",
 	"unreachable-node.yaml":      "is unreachable",
 	"human-fork.yaml":            "parks before those can run",
+	"missing-join.yaml":          "must declare join",
 }
 
 func TestInvalidSamplesAreRejected(t *testing.T) {
@@ -365,6 +366,7 @@ func TestInvalidSamplesNameWhatIsWrong(t *testing.T) {
 		"reducer-type-mismatch.yaml": {"notes", "approved"},
 		"field-on-wrong-kind.yaml":   {"budget", "summarize"},
 		"unreachable-node.yaml":      {"reviewer", "page"},
+		"missing-join.yaml":          {"compose"},
 	}
 
 	for name, wants := range offenders {

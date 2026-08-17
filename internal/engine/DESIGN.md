@@ -86,6 +86,38 @@ edges:
 
 A node's emittable labels are declared as an enum in its output schema. Load-time validation checks that every label a node can emit has a matching edge, so a typo fails at `agentworker agent validate` instead of mid-run. This is one reason structured output is required on any `model` node that routes.
 
+### Fan-out and joins
+
+A label may name more than one target. All of them activate in the next super-step, which is how the format expresses parallelism without a separate node kind for it:
+
+```yaml
+edges:
+  split:
+    go: [research_market, research_tech, research_pricing]
+```
+
+A super-step has a merge barrier, since every node in it observes the same input state and their writes fold together at the end through each channel's reducer. It has no arrival barrier of its own. A node several branches converge on has no way to say "not yet" unless the branches happen to take the same number of steps, and nothing about a fork guarantees that: a model call retries, a tool call takes an extra normalization step, and the branches drift apart. Left alone, the shared node runs as soon as the fastest branch lands, once per arrival, on whatever state existed at each moment. Two shipped samples ran into exactly this before `join` existed to say otherwise.
+
+`join` is how a node states what it does about that, and it is required on any node more than one fork branch can reach:
+
+```yaml
+compare:
+  kind: function
+  fn: pick_cheapest
+  join: [vendor_a, vendor_b, convert_currency]   # wait for every predecessor named
+```
+
+```yaml
+block:
+  kind: function
+  fn: record_blocked_release
+  join: any                                       # run on the first arrival, absorb the rest
+```
+
+A named predecessor settles by resolving at all, not only by routing to the join: a check that fails and routes to a rejection path has decided just as definitely as one that passes and routes onward. A wait list is an AND, so the moment one named predecessor settles somewhere else, the join can never fire in this run, and everything downstream that was waiting on it is simply never entered, the same as any other branch not taken. If a predecessor never runs at all, neither arriving nor visibly resolving elsewhere, the run fails rather than reporting success with the join silently skipped.
+
+`join` does not support sitting inside a cycle in v1. Resetting a join's arrivals for a second pass through the loop, and proving a predecessor will never come back around, are both open questions.
+
 ### Failure and retries
 
 Two levels, both bounded, so a graph cannot spin forever.
@@ -206,6 +238,7 @@ With no fixed path, spend is the only control surface, which is what makes the t
 - **Delta storage for append channels.** Per-channel versioning already avoids rewriting unchanged channels, and it does nothing for a channel that grows every step. Delta storage would fix that, at the cost of reconstruction on resume. Retention already prunes the common case, so this waits until storage becomes a real complaint.
 - **User-defined reducers.** The three built-ins cover every pattern here. Custom reducers need either Go plugins or an expression language.
 - **Parallel `agent` nodes.** Rejected at load in v1, revisited when the super-step restart semantics are worth building.
+- **`join` inside a cycle.** Rejected at load in v1. Resetting a join's arrivals for a second pass through the loop, and proving a named predecessor will never come back around a second time, are open questions the design defers.
 
 ## Next
 

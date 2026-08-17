@@ -446,14 +446,14 @@ nodes:
   split: { kind: function, fn: split, routes: [go] }
   a: { kind: function, fn: score, routes: [done] }
   b: { kind: function, fn: score, routes: [done] }
-  join: { kind: function, fn: combine }
+  combine: { kind: function, fn: combine, join: [a, b] }
 edges:
   split:
     go: [a, b]
   a:
-    done: join
+    done: combine
   b:
-    done: join
+    done: combine
 `
 	if err := Validate(mustParse(t, def)); err != nil {
 		t.Fatalf("fork and join should both be reachable: %v", err)
@@ -483,5 +483,263 @@ edges:
 	}
 	if strings.Contains(err.Error(), "unreachable") {
 		t.Errorf("a bad entry should not also report every node unreachable: %v", err)
+	}
+}
+
+// A node three fork branches converge on has to say whether it waits.
+// Leaving it unsaid is exactly what let a fork run its join early: the
+// graph loads, the run finishes, and only a node that ran twice gives it
+// away.
+func TestValidateRequiresJoinOnAConvergencePoint(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: split
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  a: { kind: function, fn: f, routes: [done] }
+  b: { kind: function, fn: f, routes: [done] }
+  c: { kind: function, fn: f, routes: [done] }
+  collate: { kind: function, fn: collate }
+edges:
+  split:
+    go: [a, b, c]
+  a:
+    done: collate
+  b:
+    done: collate
+  c:
+    done: collate
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("a node three fork branches converge on must declare join")
+	}
+	if !strings.Contains(err.Error(), `"collate"`) || !strings.Contains(err.Error(), "must declare join") {
+		t.Errorf("error should name collate and explain why, got: %v", err)
+	}
+}
+
+// A wait-mode join has to name every direct predecessor, not a subset.
+// Naming fewer is exactly the shape of the original bug: the node fires
+// once the ones it named have arrived, whether or not the rest have.
+func TestValidateRejectsAWaitJoinMissingAPredecessor(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: split
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  a: { kind: function, fn: f, routes: [done] }
+  b: { kind: function, fn: f, routes: [done] }
+  c: { kind: function, fn: f, routes: [done] }
+  collate: { kind: function, fn: collate, join: [a, b] }
+edges:
+  split:
+    go: [a, b, c]
+  a:
+    done: collate
+  b:
+    done: collate
+  c:
+    done: collate
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("a join naming only 2 of 3 real predecessors should be rejected")
+	}
+	if !strings.Contains(err.Error(), "want exactly its direct predecessors") {
+		t.Errorf("error should explain the mismatch, got: %v", err)
+	}
+}
+
+// A wait-mode join naming a predecessor that has no route here at all is
+// as much a mistake as leaving one out.
+func TestValidateRejectsAWaitJoinNamingAPhantomPredecessor(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: split
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  a: { kind: function, fn: f, routes: [done] }
+  b: { kind: function, fn: f, routes: [done] }
+  stray: { kind: function, fn: f }
+  collate: { kind: function, fn: collate, join: [a, b, stray] }
+edges:
+  split:
+    go: [a, b]
+  a:
+    done: collate
+  b:
+    done: collate
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("a join naming a node with no route here should be rejected")
+	}
+	if !strings.Contains(err.Error(), "want exactly its direct predecessors") {
+		t.Errorf("error should explain the mismatch, got: %v", err)
+	}
+}
+
+// An exact match against every real predecessor is accepted, and the join
+// clears the fork from validation's list of things left unresolved.
+func TestValidateAllowsAWaitJoinNamingExactlyItsPredecessors(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: split
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  a: { kind: function, fn: f, routes: [done] }
+  b: { kind: function, fn: f, routes: [done] }
+  c: { kind: function, fn: f, routes: [done] }
+  collate: { kind: function, fn: collate, join: [a, b, c] }
+edges:
+  split:
+    go: [a, b, c]
+  a:
+    done: collate
+  b:
+    done: collate
+  c:
+    done: collate
+`
+	if err := Validate(mustParse(t, def)); err != nil {
+		t.Fatalf("an exact-match wait join should be accepted: %v", err)
+	}
+}
+
+// A node downstream of an already-declared join does not need its own
+// declaration. Once a fork's branches converge, everything past that
+// point is a single thread again.
+func TestValidateDoesNotRequireJoinDownstreamOfOne(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: split
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  a: { kind: function, fn: f, routes: [done] }
+  b: { kind: function, fn: f, routes: [done] }
+  collate: { kind: function, fn: collate, join: [a, b], routes: [collated] }
+  next: { kind: function, fn: next }
+edges:
+  split:
+    go: [a, b]
+  a:
+    done: collate
+  b:
+    done: collate
+  collate:
+    collated: next
+`
+	if err := Validate(mustParse(t, def)); err != nil {
+		t.Fatalf("a node with one predecessor, itself a join, should not need its own: %v", err)
+	}
+}
+
+// An any-mode join needs no predecessor list, and is accepted wherever a
+// wait-mode join would be required.
+func TestValidateAllowsAnAnyJoin(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: split
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  a: { kind: function, fn: f, routes: [done] }
+  b: { kind: function, fn: f, routes: [done] }
+  collate: { kind: function, fn: collate, join: any }
+edges:
+  split:
+    go: [a, b]
+  a:
+    done: collate
+  b:
+    done: collate
+`
+	if err := Validate(mustParse(t, def)); err != nil {
+		t.Fatalf("an any join should be accepted: %v", err)
+	}
+}
+
+// join does not support sitting inside a cycle in v1. Resetting its
+// arrivals for a second pass through the loop is left open.
+func TestValidateRejectsAJoinInACycle(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: split
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  a: { kind: function, fn: f, routes: [done] }
+  b: { kind: function, fn: f, routes: [done] }
+  collate: { kind: function, fn: collate, join: [a, b], routes: [retry, done] }
+edges:
+  split:
+    go: [a, b]
+  a:
+    done: collate
+  b:
+    done: collate
+  collate:
+    retry: split
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("a join that sits in a cycle should be rejected")
+	}
+	if !strings.Contains(err.Error(), "sits in a cycle") {
+		t.Errorf("error should explain the cycle, got: %v", err)
+	}
+}
+
+// A join that is also an error target is out of scope for v1.
+func TestValidateRejectsAJoinThatIsAnErrorTarget(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: split
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  a: { kind: function, fn: f, routes: [done] }
+  b: { kind: function, fn: f, routes: [done] }
+  collate: { kind: function, fn: collate, join: [a, b] }
+edges:
+  split:
+    go: [a, b]
+    error: collate
+  a:
+    done: collate
+  b:
+    done: collate
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("a join that is also an error target should be rejected")
+	}
+	if !strings.Contains(err.Error(), "error route") {
+		t.Errorf("error should mention the error route, got: %v", err)
+	}
+}
+
+// join is not supported on a subgraph node, since the node vanishes at
+// inlining and there is nowhere for the declaration to land.
+func TestLoadRejectsJoinOnASubgraphNode(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: check
+nodes:
+  check: { kind: subgraph, source: sub.yaml, join: any }
+`
+	_, err := parse([]byte(def))
+	if err == nil {
+		t.Fatal("join on a subgraph node should be rejected")
+	}
+	if !strings.Contains(err.Error(), "subgraph node") {
+		t.Errorf("error should explain why, got: %v", err)
 	}
 }

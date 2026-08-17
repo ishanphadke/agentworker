@@ -4,6 +4,12 @@
 # more usefully it is how someone tests their wiring without spending a
 # token. It only works because "model" is a node kind rather than an
 # assumption baked into the executor.
+#
+# It also carries the two join shapes side by side. gate names its three
+# predecessors and waits for all of them, since a release ships only once
+# every check has weighed in. block declares any instead, since the first
+# failure should stop the release rather than wait for the others to
+# finish confirming what is already known.
 version: v1
 name: release-checklist
 description: Verifies a build is releasable, then tags and announces it.
@@ -55,6 +61,10 @@ nodes:
     args:
       passed: checks_passed
     routes: [ready, blocked]
+    # All three checks have to weigh in before a release ships, and they
+    # do not all take the same number of retries, so gate waits for the
+    # slowest of the three rather than firing on the first to land.
+    join: [verify_signatures, check_tests, check_changelog]
 
   approve_release:
     kind: human
@@ -81,6 +91,11 @@ nodes:
     fn: record_blocked_release
     args:
       reasons: failures
+    # Blocking is fail-fast: the first bad signal, from any of the checks
+    # or from gate deciding the set as a whole is not releasable, should
+    # record the block immediately rather than waiting on checks that no
+    # longer matter.
+    join: any
 
   no_go:
     kind: function

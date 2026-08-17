@@ -72,6 +72,10 @@ nodes:
     args:
       ballots: votes
     routes: [agreed, split]
+    # A retried sample can leave one ballot a step behind the other two,
+    # so tally waits for all three rather than voting on whichever two
+    # happened to land first.
+    join: [sample_a, sample_b, sample_c]
 
   # A tie goes to a person rather than to whichever sample happened to be
   # first, since the point of voting is that no single sample is trusted.

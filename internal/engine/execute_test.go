@@ -795,3 +795,231 @@ edges:
 		t.Errorf("seen = %v, want the one non-error route to have been taken", v)
 	}
 }
+
+// The bug a wait-mode join exists to close: one branch of a fork takes an
+// extra step, and without a join the shared node downstream fires as soon
+// as the fast branch arrives, before the slow one has written anything.
+func TestExecuteWaitJoinFiresOnceOnAnUnbalancedFork(t *testing.T) {
+	const def = `
+version: v1
+name: vote
+entry: split
+state:
+  votes: { type: array, reducer: append }
+nodes:
+  split: { kind: function, fn: prep, routes: [go] }
+  fast: { kind: function, fn: f, routes: [done] }
+  slow: { kind: function, fn: f, routes: [refine] }
+  refine: { kind: function, fn: f, routes: [done] }
+  tally: { kind: function, fn: count, join: [fast, refine] }
+edges:
+  split:
+    go: [fast, slow]
+  fast:
+    done: tally
+  slow:
+    refine: refine
+  refine:
+    done: tally
+`
+	r := newRunner().
+		on("fast", scripted{res: Result{Route: "done", Writes: Writes{"votes": "fast"}}}).
+		on("slow", scripted{res: Result{Route: "refine"}}).
+		on("refine", scripted{res: Result{Route: "done", Writes: Writes{"votes": "slow"}}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := r.count("tally"); got != 1 {
+		t.Fatalf("tally ran %d times, want exactly 1", got)
+	}
+	votes, _ := final.State.Get("votes")
+	if items, _ := votes.([]any); len(items) != 2 {
+		t.Errorf("tally ran before both votes were in: saw %v", items)
+	}
+}
+
+// A predecessor a join waits on settles by resolving at all, not only by
+// routing to the join. Without this, a join naming a branch that can go
+// two ways would wait forever whenever that branch went the other way.
+func TestExecuteWaitJoinSettlesOnABranchThatWentElsewhere(t *testing.T) {
+	const def = `
+version: v1
+name: checks
+entry: split
+state:
+  passed: { type: integer, reducer: add }
+nodes:
+  split: { kind: function, fn: prep, routes: [go] }
+  sign: { kind: function, fn: f, routes: [signed, unsigned] }
+  test: { kind: function, fn: f, routes: [green, red] }
+  gate: { kind: function, fn: gate, join: [sign, test], routes: [ready] }
+  block: { kind: function, fn: block, join: any }
+edges:
+  split:
+    go: [sign, test]
+  sign:
+    signed: gate
+    unsigned: block
+  test:
+    green: gate
+    red: block
+  gate:
+    ready: block
+`
+	r := newRunner().
+		on("sign", scripted{res: Result{Route: "unsigned"}}).
+		on("test", scripted{res: Result{Route: "green"}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := r.count("gate"); got != 0 {
+		t.Errorf("gate ran %d times, want 0: neither check routed to it", got)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("status = %v, want succeeded rather than a deadlock", final.Status)
+	}
+}
+
+// An any-mode join runs on the first arrival and absorbs the rest, rather
+// than running a second time when a slower sibling shows up later.
+func TestExecuteAnyJoinAbsorbsLaterArrivals(t *testing.T) {
+	const def = `
+version: v1
+name: fail-fast
+entry: split
+state:
+  blocked_by: string
+nodes:
+  split: { kind: function, fn: prep, routes: [go] }
+  a: { kind: function, fn: f, routes: [bad] }
+  b: { kind: function, fn: f, routes: [refine] }
+  refine: { kind: function, fn: f, routes: [bad] }
+  block: { kind: function, fn: block, join: any }
+edges:
+  split:
+    go: [a, b]
+  a:
+    bad: block
+  b:
+    refine: refine
+  refine:
+    bad: block
+`
+	r := newRunner().
+		on("a", scripted{res: Result{Route: "bad"}}).
+		on("b", scripted{res: Result{Route: "refine"}}).
+		on("refine", scripted{res: Result{Route: "bad"}}).
+		on("block", scripted{res: Result{Writes: Writes{"blocked_by": "fired"}}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// a reaches block after one step; b reaches it only after refine, one
+	// step later. Both eventually route to block, and it must still have
+	// run exactly once.
+	if got := r.count("block"); got != 1 {
+		t.Fatalf("block ran %d times, want exactly 1: the later arrival from refine should have been absorbed", got)
+	}
+	if v, _ := final.State.Get("blocked_by"); v != "fired" {
+		t.Errorf("blocked_by = %v, want block to have run", v)
+	}
+}
+
+// The same abandonment has to hold when the dissenting predecessor
+// resolves a step after another one already recorded an arrival, not only
+// when both resolve in the same step. A partial arrival list has to be
+// discarded rather than left to complete from whoever runs next.
+func TestExecuteWaitJoinAbandonedAcrossSteps(t *testing.T) {
+	const def = `
+version: v1
+name: checks
+entry: split
+state:
+  x: string
+nodes:
+  split: { kind: function, fn: prep, routes: [go] }
+  fast: { kind: function, fn: f, routes: [signed, unsigned] }
+  slow: { kind: function, fn: f, routes: [refine] }
+  refine: { kind: function, fn: f, routes: [green, red] }
+  gate: { kind: function, fn: gate, join: [fast, refine], routes: [ready] }
+  block: { kind: function, fn: block, join: any }
+edges:
+  split:
+    go: [fast, slow]
+  fast:
+    signed: gate
+    unsigned: block
+  slow:
+    refine: refine
+  refine:
+    green: gate
+    red: block
+  gate:
+    ready: block
+`
+	r := newRunner().
+		on("fast", scripted{res: Result{Route: "signed"}}).
+		on("slow", scripted{res: Result{Route: "refine"}}).
+		on("refine", scripted{res: Result{Route: "red"}})
+
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := r.count("gate"); got != 0 {
+		t.Errorf("gate ran %d times, want 0: refine's dissent should have killed it a step after fast's arrival", got)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("status = %v, want succeeded rather than a deadlock", final.Status)
+	}
+}
+
+// A wait-mode join can name a real direct predecessor that turns out, at
+// runtime, to be conditional on a branch upstream that never reaches it.
+// That predecessor never settles, and the run has to say so rather than
+// waiting forever while reporting nothing wrong.
+func TestExecuteWaitJoinDeadlocksOnAPredecessorThatNeverRuns(t *testing.T) {
+	const def = `
+version: v1
+name: deadlock
+entry: start
+state:
+  x: string
+nodes:
+  start: { kind: function, fn: f, routes: [go] }
+  fork_a: { kind: function, fn: f, routes: [done] }
+  choose: { kind: function, fn: f, routes: [x, y] }
+  maybe: { kind: function, fn: f, routes: [done] }
+  dead_end: { kind: function, fn: f }
+  join_node: { kind: function, fn: f, join: [fork_a, maybe] }
+edges:
+  start:
+    go: [fork_a, choose]
+  fork_a:
+    done: join_node
+  choose:
+    x: maybe
+    y: dead_end
+  maybe:
+    done: join_node
+`
+	r := newRunner().on("choose", scripted{res: Result{Route: "y"}})
+
+	e, _ := newExec(t, def, r)
+	_, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("want a deadlock error: maybe never runs, so join_node never completes")
+	}
+	if !strings.Contains(err.Error(), "join_node") || !strings.Contains(err.Error(), "still waiting") {
+		t.Errorf("error should name the stuck join, got: %v", err)
+	}
+}
