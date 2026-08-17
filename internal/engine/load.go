@@ -37,6 +37,16 @@ func Load(data []byte, r Resolver) (*Graph, error) {
 	return g, nil
 }
 
+// Parse reads a definition into a Graph without inlining its subgraphs or
+// validating that it hangs together. It is what a Resolver needs: a
+// subgraph is validated as part of whatever graph it gets pasted into, not
+// on its own, so resolving one must stop short of Load's later stages.
+//
+// Reach for Load instead when the graph is meant to run or stand alone.
+func Parse(data []byte) (*Graph, error) {
+	return parse(data)
+}
+
 // parse reads a definition into a Graph without checking that it hangs
 // together. It handles shape and spelling: unknown fields, unknown enum
 // values, an unrecognized version, and the defaults the format documents.
