@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS tool_spans (
 	rule           TEXT,
 	ask_approved   INTEGER,
 	ask_latency_ns INTEGER,
+	abandoned      INTEGER NOT NULL DEFAULT 0,
+	waited_ns      INTEGER,
 	PRIMARY KEY (session_id, seq)
 );
 `
@@ -114,11 +116,18 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 		askLatency = sql.NullInt64{Int64: int64(stored.Ask.Latency), Valid: true}
 	}
 
+	abandoned := 0
+	var waited sql.NullInt64
+	if stored.Abandoned {
+		abandoned = 1
+		waited = sql.NullInt64{Int64: int64(stored.Waited), Valid: true}
+	}
+
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		stored.SessionID, stored.Seq, stored.Time.UnixNano(), stored.Tool, stored.Surface,
-		int(stored.Verdict), rule, askApproved, askLatency); err != nil {
+		int(stored.Verdict), rule, askApproved, askLatency, abandoned, waited); err != nil {
 		return Span{}, err
 	}
 

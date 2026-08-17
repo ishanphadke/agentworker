@@ -37,7 +37,9 @@ type Span struct {
 
 	// Tool and Surface identify the call. Surface is the exact string
 	// permissions.Evaluate matched patterns against, kept here because a
-	// rule's Pattern alone does not show what it matched against.
+	// rule's Pattern alone does not show what it matched against. Both
+	// are empty for an abandoned ask that was never about a tool call in
+	// the first place: see Abandoned.
 	Tool    string
 	Surface string
 
@@ -50,12 +52,37 @@ type Span struct {
 	Verdict permissions.Verdict
 	Rule    *permissions.Rule
 
-	// Ask carries the human's resolution of a VerdictAsk call: whether
-	// they approved it and how long they took to answer. It is nil for
-	// every other verdict. For VerdictAsk it is required, since an ask
-	// with no recorded answer is exactly the gap the permission advisor
-	// cannot see past.
+	// Ask carries the human's resolution of an answered VerdictAsk call:
+	// whether they approved it and how long they took to answer. It is
+	// nil for every other verdict, and it is also nil when Abandoned is
+	// true, since an ask nobody ever answered has no resolution to carry.
+	// For an answered VerdictAsk it is required, since an ask with no
+	// recorded answer is exactly the gap the permission advisor cannot
+	// see past.
 	Ask *AskOutcome
+
+	// Abandoned marks a VerdictAsk span whose question was raised and
+	// then never answered: the run waited past its expiry and the engine
+	// gave up rather than a human deciding. ExpireApprovals
+	// (internal/engine/retention.go) is where this comes from, and it
+	// covers two distinct situations that both land on
+	// StatusApprovalAbandoned: a permission ask on a tool call that
+	// nobody approved or denied in time, and an authored human review
+	// node whose request expired the same way. Neither has a
+	// permissions.Decision behind it and neither has a human answer, so
+	// before this field existed there was no valid Span for either case:
+	// Validate required Ask on every VerdictAsk, and an abandoned ask has
+	// no Ask to give it. That gap made an abandoned approval invisible to
+	// the permission advisor, the exact failure mode this package exists
+	// to close, just relocated to a case nobody had checked. Abandoned is
+	// meaningless outside VerdictAsk, and Validate rejects it there.
+	Abandoned bool
+
+	// Waited is how long an abandoned ask sat before the engine gave up
+	// on it, the counterpart to Ask.Latency for a call that got an
+	// answer instead of a timeout. It is set exactly when Abandoned is
+	// true.
+	Waited time.Duration
 }
 
 // AskOutcome is the human side of a VerdictAsk decision.
@@ -76,18 +103,29 @@ func (s Span) Validate() error {
 	if s.SessionID == "" {
 		return errors.New("observability: span has no session id")
 	}
-	if s.Tool == "" {
-		return errors.New("observability: span has no tool name")
-	}
 	switch s.Verdict {
 	case permissions.VerdictDeny, permissions.VerdictAsk, permissions.VerdictAllow:
 	default:
 		return fmt.Errorf("observability: span has unknown verdict %v", s.Verdict)
 	}
-	if s.Verdict == permissions.VerdictAsk && s.Ask == nil {
-		return errors.New("observability: ask verdict has no recorded outcome")
+	if s.Abandoned && s.Verdict != permissions.VerdictAsk {
+		return fmt.Errorf("observability: %v span is marked abandoned, but only an unanswered ask can be", s.Verdict)
 	}
-	if s.Verdict != permissions.VerdictAsk && s.Ask != nil {
+
+	// An abandoned ask skips the usual tool-name requirement, since the
+	// authored-human-review-node half of ExpireApprovals's two cases was
+	// never about a tool call at all: there is no Tool to require.
+	abandonedAsk := s.Verdict == permissions.VerdictAsk && s.Abandoned
+	if s.Tool == "" && !abandonedAsk {
+		return errors.New("observability: span has no tool name")
+	}
+
+	switch {
+	case s.Verdict == permissions.VerdictAsk && s.Abandoned && s.Ask != nil:
+		return errors.New("observability: abandoned ask carries an answered outcome")
+	case s.Verdict == permissions.VerdictAsk && !s.Abandoned && s.Ask == nil:
+		return errors.New("observability: ask verdict has no recorded outcome")
+	case s.Verdict != permissions.VerdictAsk && s.Ask != nil:
 		return fmt.Errorf("observability: %v span carries an ask outcome", s.Verdict)
 	}
 	return nil

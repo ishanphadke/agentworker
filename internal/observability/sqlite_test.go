@@ -182,6 +182,105 @@ func TestSQLiteRecorderPreservesExplicitTime(t *testing.T) {
 	}
 }
 
+func TestSQLiteRecorderPersistsAbandonedAsk(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+
+	// The tool-call case: a permission ask that timed out. Tool is still
+	// known here, since a tool call did trigger the ask, only nobody
+	// answered it in time.
+	if _, err := r.Record(ctx, Span{
+		SessionID: "s1",
+		Tool:      "shell",
+		Verdict:   permissions.VerdictAsk,
+		Abandoned: true,
+		Waited:    90 * time.Minute,
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	var abandoned int
+	var waitedNS sql.NullInt64
+	var askApproved, askLatency sql.NullInt64
+	var tool string
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT tool, abandoned, waited_ns, ask_approved, ask_latency_ns FROM tool_spans WHERE session_id = 's1' AND seq = 0`,
+	).Scan(&tool, &abandoned, &waitedNS, &askApproved, &askLatency); err != nil {
+		t.Fatalf("reading back abandoned ask: %v", err)
+	}
+	if tool != "shell" {
+		t.Errorf("tool = %q, want %q", tool, "shell")
+	}
+	if abandoned != 1 {
+		t.Errorf("abandoned = %d, want 1", abandoned)
+	}
+	if !waitedNS.Valid || time.Duration(waitedNS.Int64) != 90*time.Minute {
+		t.Errorf("waited_ns = %v, want 90m", waitedNS)
+	}
+	if askApproved.Valid || askLatency.Valid {
+		t.Errorf("ask_approved = %v, ask_latency_ns = %v, want both NULL for an abandoned ask", askApproved, askLatency)
+	}
+}
+
+// TestSQLiteRecorderPersistsAbandonedApprovalNodeWithNoTool locks the other
+// half of ExpireApprovals's two cases: an authored human review node timed
+// out, so there was never a tool call, a Surface, or a permissions.Decision
+// behind the ask in the first place.
+func TestSQLiteRecorderPersistsAbandonedApprovalNodeWithNoTool(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+
+	if _, err := r.Record(ctx, Span{
+		SessionID: "s1",
+		Verdict:   permissions.VerdictAsk,
+		Abandoned: true,
+		Waited:    3 * 24 * time.Hour,
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	var tool, surface string
+	var abandoned int
+	var waitedNS sql.NullInt64
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT tool, surface, abandoned, waited_ns FROM tool_spans WHERE session_id = 's1' AND seq = 0`,
+	).Scan(&tool, &surface, &abandoned, &waitedNS); err != nil {
+		t.Fatalf("reading back abandoned approval node: %v", err)
+	}
+	if tool != "" || surface != "" {
+		t.Errorf("tool = %q, surface = %q, want both empty: no tool call happened", tool, surface)
+	}
+	if abandoned != 1 {
+		t.Errorf("abandoned = %d, want 1", abandoned)
+	}
+	if !waitedNS.Valid || time.Duration(waitedNS.Int64) != 72*time.Hour {
+		t.Errorf("waited_ns = %v, want 72h", waitedNS)
+	}
+}
+
+func TestSQLiteRecorderRejectsAbandonedAskCarryingAnAnsweredOutcome(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+
+	if _, err := r.Record(ctx, Span{
+		SessionID: "s1",
+		Tool:      "shell",
+		Verdict:   permissions.VerdictAsk,
+		Abandoned: true,
+		Ask:       &AskOutcome{Approved: true, Latency: time.Second},
+	}); err == nil {
+		t.Fatal("Record accepted a span marked abandoned that also carried an answered outcome")
+	}
+
+	var count int
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_spans`).Scan(&count); err != nil {
+		t.Fatalf("counting rows: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("a rejected span left %d rows behind, want 0", count)
+	}
+}
+
 func TestSQLiteRecorderHonoursContextCancellation(t *testing.T) {
 	r := openTestRecorder(t)
 	ctx, cancel := context.WithCancel(context.Background())
