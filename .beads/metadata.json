@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "agentworker",
+  "project_id": "feeb94b8-a6c5-4c70-9ba6-331750473314"
+}
