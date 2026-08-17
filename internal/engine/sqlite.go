@@ -39,13 +39,22 @@ var _ Checkpointer = (*SQLiteCheckpointer)(nil)
 // for a throwaway store.
 //
 // WAL is enabled so the daemon can checkpoint a running graph while the
-// server reads sessions for the dashboard. SQLite still serializes
-// writers, and busy_timeout means the loser waits rather than failing.
+// server reads sessions for the dashboard.
+//
+// The pool is held to one connection. Two things make that necessary
+// rather than cautious. The pragmas below are per-connection, so a second
+// pooled connection would be opened without them and write with no
+// busy_timeout at all. And Save reads MAX(seq) before it inserts, which
+// starts its transaction as a reader that cannot upgrade once another
+// writer has committed, a conflict busy_timeout does not cover. Without
+// this, concurrent saves fail with SQLITE_BUSY rather than waiting, and a
+// daemon running several agents at once loses most of its checkpoints.
 func OpenSQLite(path string) (*SQLiteCheckpointer, error) {
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
+	db.SetMaxOpenConns(1)
 
 	pragmas := []string{
 		"PRAGMA journal_mode = WAL",
