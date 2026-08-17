@@ -111,6 +111,40 @@ func TestResolveRepairsMalformedJSON(t *testing.T) {
 	}
 }
 
+// A response that drops a field output_schema lists in required is the same
+// class of failure as an out-of-enum route label, and belongs on the same
+// repair path. Accepting it instead lets the node succeed while the channel
+// is never written, so the next node reads a zero value that is
+// indistinguishable from the model having answered with one.
+func TestResolveRepairsAMissingRequiredField(t *testing.T) {
+	s := &scriptedSend{responses: []string{
+		`{"risk_level":"low"}`, // risks is required and absent
+		`{"risk_level":"low","risks":["auto-renews"]}`,
+	}}
+
+	writes, route, err := resolve(context.Background(), s.send, "smart",
+		contractReviewSchema(), "risk_level", []string{"low", "medium", "high"},
+		initialMessages("assess"), 2)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if route != "low" {
+		t.Errorf("route = %q, want low", route)
+	}
+	if writes["risks"] == nil {
+		t.Error("writes[risks] missing from the repaired response")
+	}
+	if len(s.calls) != 2 {
+		t.Fatalf("made %d calls, want 2 (initial + one repair)", len(s.calls))
+	}
+
+	repairTurn := s.calls[1].Messages
+	last := repairTurn[len(repairTurn)-1]
+	if !strings.Contains(last.Content, "risks") {
+		t.Errorf("repair prompt = %q, want it to name the field that was missing", last.Content)
+	}
+}
+
 // A model that never gets the shape right exhausts repairAttempts and
 // falls through to an error, which is what lets the executor's own
 // error-route/retry-ceiling machinery take over (see execute.go's

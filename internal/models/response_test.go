@@ -79,6 +79,20 @@ func TestDecodeOutput(t *testing.T) {
 	}
 }
 
+// A bare null parses as JSON but is not an object, and unmarshalling it
+// into a map leaves the map nil without reporting anything. Left alone it
+// reads downstream as a response that simply set no fields, which is how a
+// node returning nothing at all succeeds.
+func TestDecodeOutputRejectsABareNull(t *testing.T) {
+	_, err := decodeOutput(`null`)
+	if err == nil {
+		t.Fatal("want an error for a bare null")
+	}
+	if !strings.Contains(err.Error(), "not a valid JSON object") {
+		t.Errorf("err = %v, want it to name the JSON problem", err)
+	}
+}
+
 func TestDecodeOutputRejectsMalformedJSON(t *testing.T) {
 	_, err := decodeOutput(`{"risk_level": "low"`)
 	if err == nil {

@@ -19,6 +19,14 @@ import (
 // ceiling only ever sees one outcome per call to Run: success, or the
 // error resolve returns once every repair attempt here is spent.
 //
+// The two ceilings multiply, and neither one is stated in terms of the
+// other. A node gets PerEntry*MaxEntries attempts from the executor, and
+// each of those spends up to 1+RepairAttempts model calls here, so one node
+// can cost PerEntry*MaxEntries*(1+RepairAttempts) calls in a single run.
+// That is 3 with everything left at its default, and 27 for a node
+// declaring per_entry: 3 alongside max_entries: 3, which is worth knowing
+// before pointing this at a metered provider.
+//
 // The spike at agentworker-6iq could not measure how often a repair is
 // needed against a real model, but its actionable conclusion does not wait
 // on that number: whatever the real reliability turns out to be, this loop
@@ -87,6 +95,9 @@ func parseAttempt(content string, schema map[string]any, routeProp string, route
 
 	values, err := decodeOutput(content)
 	if err != nil {
+		return nil, "", err
+	}
+	if err := checkRequired(schema, values); err != nil {
 		return nil, "", err
 	}
 	route, err := extractRoute(values, routeProp, routes)

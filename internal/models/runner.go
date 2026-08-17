@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 )
@@ -21,6 +22,21 @@ const DefaultBaseURL = "http://localhost:11434/v1"
 // loop when RepairAttempts is unset.
 const DefaultRepairAttempts = 2
 
+// DefaultRequestTimeout bounds one round trip when HTTPClient is unset.
+// http.DefaultClient has none, and nothing else on the model path carries a
+// clock: a node's retry ceiling counts failures rather than seconds, and
+// the per-tool timeouts DESIGN.md section 7 leans on live in the tool
+// layer, which a model node never enters. A server that accepts the
+// connection and then stops answering would otherwise park the run for as
+// long as the process lives. Generous rather than tight, because a local
+// model generating a long answer on CPU is slow rather than broken. Set
+// HTTPClient to choose a different bound.
+const DefaultRequestTimeout = 5 * time.Minute
+
+// defaultHTTPClient is shared, matching http.DefaultClient's own reuse of
+// one connection pool across callers.
+var defaultHTTPClient = &http.Client{Timeout: DefaultRequestTimeout}
+
 // Runner is the engine.Runner backend for KindModel nodes. A model node
 // holds no tools, so it needs no permission check (see graph.go's
 // ModelNode doc comment): Run's whole job is one HTTP round trip, wrapped
@@ -33,7 +49,8 @@ type Runner struct {
 	// /chat/completions. Empty defaults to DefaultBaseURL.
 	BaseURL string
 
-	// HTTPClient sends the request. Nil defaults to http.DefaultClient.
+	// HTTPClient sends the request. Nil defaults to a client bounded by
+	// DefaultRequestTimeout.
 	HTTPClient *http.Client
 
 	// RepairAttempts bounds repair.go's loop. Unset (<= 0) defaults to
@@ -59,7 +76,7 @@ func (r *Runner) baseURL() string {
 
 func (r *Runner) httpClient() *http.Client {
 	if r.HTTPClient == nil {
-		return http.DefaultClient
+		return defaultHTTPClient
 	}
 	return r.HTTPClient
 }

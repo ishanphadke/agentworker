@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 )
@@ -247,6 +249,57 @@ func TestRunnerRunWithNoOutputSchema(t *testing.T) {
 	}
 	if fs.lastBody.ResponseFormat != nil {
 		t.Error("request set response_format even though the node declares no output_schema")
+	}
+}
+
+// A Runner left to its own defaults must still be bounded in time.
+// http.DefaultClient carries no timeout, and nothing else on the model path
+// carries a clock: a node's retry ceiling counts failures rather than
+// seconds, and the per-tool timeouts DESIGN.md section 7 relies on live in
+// the tool layer, which a model node never enters. A server that accepts
+// the connection and then never answers would park the run indefinitely.
+func TestDefaultHTTPClientIsBounded(t *testing.T) {
+	if got := (&Runner{}).httpClient().Timeout; got <= 0 {
+		t.Fatalf("default client timeout = %v, want a bounded one", got)
+	}
+}
+
+// The bound has to reach send, and a request that trips it is a
+// protocol-level failure like any other: re-prompting a connection that
+// stopped answering cannot improve it, so it must not spend repair
+// attempts on the way out.
+func TestRunSurfacesATimeoutWithoutSpendingRepairAttempts(t *testing.T) {
+	prev := defaultHTTPClient
+	defaultHTTPClient = &http.Client{Timeout: 100 * time.Millisecond}
+	t.Cleanup(func() { defaultHTTPClient = prev })
+
+	block := make(chan struct{})
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		<-block
+	}))
+	t.Cleanup(func() {
+		close(block)
+		srv.Close()
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := (&Runner{BaseURL: srv.URL}).Run(context.Background(), assessNode(), nil)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Run should have failed against a server that never answers")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run is still blocked on a server that never answers")
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("server saw %d calls, want exactly 1: a timeout should not spend repair attempts", got)
 	}
 }
 

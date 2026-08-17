@@ -50,7 +50,38 @@ func decodeOutput(content string) (map[string]any, error) {
 	if err := json.Unmarshal([]byte(content), &values); err != nil {
 		return nil, fmt.Errorf("response is not a valid JSON object: %w", err)
 	}
+	// A bare null unmarshals into a map without complaint, leaving it nil.
+	// Every field then reads as absent rather than wrong, which is how a
+	// response carrying nothing at all would otherwise be taken for one
+	// that simply set no fields.
+	if values == nil {
+		return nil, fmt.Errorf("response is not a valid JSON object: got null")
+	}
 	return values, nil
+}
+
+// checkRequired reports the first property output_schema lists in required
+// that the response left out.
+//
+// extractRoute already insists on the route property, and a field a code
+// node reads next deserves the same treatment: the seam this package sits
+// on exists so a function node never receives prose, and a channel that was
+// never written reads downstream as a zero value indistinguishable from the
+// model having answered with one. Constrained decoding is supposed to make
+// this impossible, which is exactly the assumption repair.go was written
+// not to trust.
+func checkRequired(schema map[string]any, values map[string]any) error {
+	required, _ := schema["required"].([]any)
+	for _, raw := range required {
+		name, isString := raw.(string)
+		if !isString {
+			continue
+		}
+		if _, present := values[name]; !present {
+			return fmt.Errorf("response is missing required field %q", name)
+		}
+	}
+	return nil
 }
 
 // routeProperty finds which property in schema carries the route label, by
