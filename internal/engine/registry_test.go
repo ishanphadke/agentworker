@@ -120,3 +120,21 @@ edges:
 		t.Errorf("seen = %v, want the tool backend's write, made after the function backend's", v)
 	}
 }
+
+// Run's unregistered-kind branch exists so a missing backend fails with a
+// named error rather than a nil dereference. A nil backend registered under
+// a real kind walked straight past that branch and dereferenced nil inside
+// the super-step instead, which is the same crash arriving later and with
+// nothing in the message to say which kind was miswired.
+func TestRegistryRejectsANilBackend(t *testing.T) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("registering a nil backend was accepted, and it will dereference nil mid-run")
+		}
+		if msg, ok := r.(string); !ok || !strings.Contains(msg, "tool") {
+			t.Errorf("panic message = %v, want it to name the kind that was miswired", r)
+		}
+	}()
+	NewRegistry().Register(KindTool, nil)
+}
