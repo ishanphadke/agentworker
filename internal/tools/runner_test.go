@@ -75,7 +75,7 @@ nodes:
   work: { kind: tool, tool: uppercase, args: { text: text } }
 `
 
-func seedText(t *testing.T, cp *engine.MemoryCheckpointer, threadID, value string) {
+func seedText(t *testing.T, cp engine.Checkpointer, threadID, value string) {
 	t.Helper()
 	if _, err := cp.Save(context.Background(), &engine.Checkpoint{
 		ThreadID: threadID,
@@ -429,6 +429,312 @@ func TestDispatchAskParksThenApproveRecordsThroughRealSQLiteRecorder(t *testing.
 	}
 	if !askApproved.Valid || askApproved.Int64 != 1 {
 		t.Errorf("stored ask_approved = %+v, want 1 (true)", askApproved)
+	}
+}
+
+// uppercaseWithFallbackGraph gives the guarded call somewhere to go when
+// it is denied, since a *DeniedError with no error route fails the run
+// instead of being routed around.
+const uppercaseWithFallbackGraph = `
+version: v1
+name: guarded_uppercase
+entry: work
+state:
+  text:   string
+  result: string
+nodes:
+  work:     { kind: tool, tool: uppercase, args: { text: text } }
+  fallback: { kind: tool, tool: noop }
+edges:
+  work:
+    error: fallback
+`
+
+// freshRunner builds a ToolRunner and a Registry from nothing, so a test
+// resuming an ask through one of these is resuming through a dispatcher
+// that has never seen the call.
+func freshRunner(t *testing.T, rules permissions.RuleSet, rec observability.Recorder) *ToolRunner {
+	t.Helper()
+	reg := NewRegistry()
+	mustRegister(t, reg, Uppercase)
+	mustRegister(t, reg, noopTool)
+	tr, err := NewToolRunner(reg, rules, rec)
+	if err != nil {
+		t.Fatalf("NewToolRunner: %v", err)
+	}
+	return tr
+}
+
+// executorOver is newExecutor for a store the test owns, which the restart
+// cases need: only a checkpointer outliving both executors makes the
+// second half a resume rather than a fresh run.
+func executorOver(t *testing.T, def string, tr *ToolRunner, cp engine.Checkpointer) *engine.Executor {
+	t.Helper()
+	g, err := engine.Load([]byte(def), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return &engine.Executor{Graph: g, Runner: tr, Checkpointer: cp}
+}
+
+// durableWait reads back what the two checkpoints say the person took,
+// which is the number resume is supposed to have reported. Both come out
+// of the store rather than off the values Run and Approve returned, so the
+// comparison is between two timestamps that were actually written down.
+func durableWait(t *testing.T, cp engine.Checkpointer, threadID string, parkedSeq, answeredSeq int) time.Duration {
+	t.Helper()
+	parked, err := cp.Get(context.Background(), threadID, parkedSeq)
+	if err != nil {
+		t.Fatalf("reading the parked checkpoint: %v", err)
+	}
+	answered, err := cp.Get(context.Background(), threadID, answeredSeq)
+	if err != nil {
+		t.Fatalf("reading the answered checkpoint: %v", err)
+	}
+	return answered.CreatedAt.Sub(parked.CreatedAt)
+}
+
+// The restart case, and the reason the park payload exists. Every other
+// test here drives both halves of an ask through one ToolRunner, which is
+// why none of them caught this: the rule and the time of the ask used to
+// live in a map on that instance, so a person answering after the process
+// had gone resumed into a dispatcher that had never heard of the call, and
+// the whole node failed. The decision itself was always durable, which is
+// what made the failure look like a bug in the graph rather than in here.
+//
+// Nothing is shared across the restart but the file the checkpoints are
+// in. The store is closed, reopened, and handed to a new Executor over a
+// new ToolRunner over a new Registry.
+func TestDispatchAskResumesThroughAFreshToolRunnerAndApproves(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "checkpoints.db")
+	rec := &spyRecorder{}
+	rules := mustRuleSet(t, nil, []string{"uppercase(hel*)"}, nil)
+
+	first, err := engine.OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	seedText(t, first, "t1", "hello")
+
+	parked, err := executorOver(t, uppercaseGraph, freshRunner(t, rules, rec), first).Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != engine.StatusAwaitingApproval {
+		t.Fatalf("status = %v, want awaiting_approval", parked.Status)
+	}
+	if len(rec.all()) != 0 {
+		t.Error("a span was recorded before the ask resolved")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("closing the store: %v", err)
+	}
+
+	// Long enough that the reported wait cannot be mistaken for zero.
+	time.Sleep(2 * time.Millisecond)
+
+	second, err := engine.OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("reopening the store: %v", err)
+	}
+	t.Cleanup(func() { second.Close() })
+
+	e := executorOver(t, uppercaseGraph, freshRunner(t, rules, rec), second)
+	answered, err := e.Approve(ctx, "t1", RouteApprove, nil)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	final, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run after approval in a fresh process: %v", err)
+	}
+	if final.Status != engine.StatusSucceeded {
+		t.Fatalf("status = %v, want succeeded", final.Status)
+	}
+	if v, _ := final.State.Get("result"); v != "HELLO" {
+		t.Errorf("result = %v, want HELLO: an approved call has to actually run", v)
+	}
+
+	spans := rec.all()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want exactly 1, recorded only at resume", len(spans))
+	}
+	span := spans[0]
+	if span.Verdict != permissions.VerdictAsk {
+		t.Errorf("verdict = %v, want ask", span.Verdict)
+	}
+	if span.Ask == nil || !span.Ask.Approved {
+		t.Fatalf("Ask = %+v, want a recorded approval", span.Ask)
+	}
+	if span.Rule == nil || span.Rule.String() != "uppercase(hel*)" {
+		t.Errorf("Rule = %v, want the ask rule the first process matched", span.Rule)
+	}
+	want := durableWait(t, second, "t1", parked.Seq, answered.Seq)
+	if span.Ask.Latency != want {
+		t.Errorf("Ask.Latency = %v, want the wait the checkpoints record, %v", span.Ask.Latency, want)
+	}
+	if span.Ask.Latency < 2*time.Millisecond {
+		t.Errorf("Ask.Latency = %v, want at least the 2ms the ask sat unanswered", span.Ask.Latency)
+	}
+}
+
+// The deny half of the restart, which fails differently: the tool must not
+// run, the span still has to be recorded with the rule that raised the
+// ask, and the *DeniedError has to route around rather than crash the run.
+func TestDispatchAskResumesThroughAFreshToolRunnerAndDenies(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "checkpoints.db")
+	rec := &spyRecorder{}
+	rules := mustRuleSet(t, nil, []string{"uppercase(hel*)"}, []string{"noop"})
+
+	first, err := engine.OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	seedText(t, first, "t1", "hello")
+
+	parked, err := executorOver(t, uppercaseWithFallbackGraph, freshRunner(t, rules, rec), first).Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != engine.StatusAwaitingApproval {
+		t.Fatalf("status = %v, want awaiting_approval", parked.Status)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("closing the store: %v", err)
+	}
+
+	time.Sleep(2 * time.Millisecond)
+
+	second, err := engine.OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("reopening the store: %v", err)
+	}
+	t.Cleanup(func() { second.Close() })
+
+	e := executorOver(t, uppercaseWithFallbackGraph, freshRunner(t, rules, rec), second)
+	answered, err := e.Approve(ctx, "t1", RouteDeny, nil)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	final, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run after denial in a fresh process: %v", err)
+	}
+	if final.Status != engine.StatusSucceeded {
+		t.Fatalf("status = %v, want succeeded (via the error route)", final.Status)
+	}
+	if v, _ := final.State.Get("result"); v != "" {
+		t.Errorf("result = %v, want unset: a denied ask must not run the tool", v)
+	}
+
+	spans := rec.all()
+	if len(spans) != 2 {
+		t.Fatalf("recorded %d spans, want 2 (the denied uppercase ask and the fallback's own allow)", len(spans))
+	}
+	span := spans[0]
+	if span.Verdict != permissions.VerdictAsk {
+		t.Errorf("verdict = %v, want ask", span.Verdict)
+	}
+	if span.Ask == nil || span.Ask.Approved {
+		t.Fatalf("Ask = %+v, want a recorded denial", span.Ask)
+	}
+	if span.Rule == nil || span.Rule.String() != "uppercase(hel*)" {
+		t.Errorf("Rule = %v, want the ask rule the first process matched", span.Rule)
+	}
+	want := durableWait(t, second, "t1", parked.Seq, answered.Seq)
+	if span.Ask.Latency != want {
+		t.Errorf("Ask.Latency = %v, want the wait the checkpoints record, %v", span.Ask.Latency, want)
+	}
+}
+
+// A call that matched no configured rule at all took the engine's default
+// Ask, and observability.Span.Rule says a nil rule means exactly that. So
+// the payload has to bring nil back as nil across the restart rather than
+// as a zero-valued rule, which would claim configuration that never
+// existed and mislead the advisor that reads these spans.
+func TestDispatchAskWithNoMatchingRuleResumesToANilRule(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "checkpoints.db")
+	rec := &spyRecorder{}
+
+	first, err := engine.OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	seedText(t, first, "t1", "hello")
+
+	// An empty RuleSet matches nothing, so the default Ask applies with no
+	// rule to name.
+	parked, err := executorOver(t, uppercaseGraph, freshRunner(t, permissions.RuleSet{}, rec), first).Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != engine.StatusAwaitingApproval {
+		t.Fatalf("status = %v, want awaiting_approval", parked.Status)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("closing the store: %v", err)
+	}
+
+	second, err := engine.OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("reopening the store: %v", err)
+	}
+	t.Cleanup(func() { second.Close() })
+
+	e := executorOver(t, uppercaseGraph, freshRunner(t, permissions.RuleSet{}, rec), second)
+	if _, err := e.Approve(ctx, "t1", RouteApprove, nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if _, err := e.Run(ctx, "t1"); err != nil {
+		t.Fatalf("run after approval in a fresh process: %v", err)
+	}
+
+	spans := rec.all()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	if spans[0].Rule != nil {
+		t.Errorf("Rule = %v, want nil: no configured rule matched, and nil is how that is reported", spans[0].Rule)
+	}
+}
+
+// An answer arriving with no payload means the engine dropped something
+// between park and resume, which is a bug in the plumbing rather than
+// anything a person did. Running the tool anyway would record a span
+// claiming a rule nobody matched, so the call fails instead.
+func TestDispatchResumeWithoutAPayloadFailsLoudly(t *testing.T) {
+	ctx := context.Background()
+	cp := engine.NewMemoryCheckpointer()
+	rec := &spyRecorder{}
+
+	seedText(t, cp, "t1", "hello")
+	e := executorOver(t, uppercaseGraph, freshRunner(t, permissions.RuleSet{}, rec), cp)
+	if _, err := e.Run(ctx, "t1"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Approve carries the payload off the parked checkpoint, so clearing
+	// it there is how a dropped payload looks from the dispatcher's side.
+	parked, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	parked.ParkPayload = nil
+	if _, err := cp.Save(ctx, parked); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if _, err := e.Approve(ctx, "t1", RouteApprove, nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	if _, err := e.Run(ctx, "t1"); err == nil {
+		t.Fatal("want an error resuming with no park payload, since the rule that raised the ask is unrecoverable")
+	}
+	if len(rec.all()) != 0 {
+		t.Errorf("recorded %d spans, want none: a resume that lost its payload must not invent one", len(rec.all()))
 	}
 }
 

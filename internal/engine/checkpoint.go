@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -125,6 +126,13 @@ type Checkpoint struct {
 	// checkpoint that follows, whatever that step's outcome.
 	Answer *Answer
 
+	// ParkPayload is what the Runner of the node named Node asked to have
+	// handed back when its park resumes (see Result.ParkPayload). It is
+	// stored and returned verbatim, and the engine never decodes it: this
+	// is the only reason a Runner needs no memory of a call that a person
+	// may not answer until a later process.
+	ParkPayload json.RawMessage
+
 	CreatedAt time.Time
 }
 
@@ -178,7 +186,13 @@ func (c *Checkpoint) Clone() *Checkpoint {
 			}
 			a.Writes = w
 		}
+		if c.Answer.Payload != nil {
+			a.Payload = append(json.RawMessage(nil), c.Answer.Payload...)
+		}
 		out.Answer = &a
+	}
+	if c.ParkPayload != nil {
+		out.ParkPayload = append(json.RawMessage(nil), c.ParkPayload...)
 	}
 	return &out
 }

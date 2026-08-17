@@ -2,9 +2,11 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 )
 
 // DefaultMaxSteps bounds how many super-steps one run may take. A cycle
@@ -59,6 +61,16 @@ type Result struct {
 	// when it is set. See Answer for how the node's Runner learns what a
 	// person decided once the run resumes.
 	Park bool
+
+	// ParkPayload is whatever the Runner needs handed back to it when this
+	// park resumes. The engine stores it on the checkpoint, returns it on
+	// the Answer, and never looks inside: the Runner owns the encoding.
+	//
+	// It exists so a Runner can park without keeping anything in memory. A
+	// person may answer days later, from a different process, and anything
+	// the Runner remembered in a field of its own is gone by then. It is
+	// ignored unless Park is set.
+	ParkPayload json.RawMessage
 }
 
 // Executor runs a graph to a terminal state.
@@ -215,7 +227,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			// whatever side effect it had, but its Result is discarded
 			// here and it runs again on resume; see internal/tools' README
 			// for why that is a known limitation rather than a solved one.
-			return e.park(ctx, cur, id)
+			return e.park(ctx, cur, id, res.ParkPayload)
 		}
 
 		if len(res.Writes) > 0 {
@@ -561,10 +573,20 @@ func (e *Executor) parkedOn(active []string) string {
 // nothing this step computed is trustworthy once one of its nodes could
 // not finish. Approve is what turns this back into a running checkpoint,
 // by attaching an Answer for id and handing the step to Run again.
-func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string) (*Checkpoint, error) {
+//
+// payload is the Runner's own bookkeeping for the parked call, kept here
+// so it can be handed back on the Answer (see Result.ParkPayload).
+func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload json.RawMessage) (*Checkpoint, error) {
 	out := cur.Clone()
 	out.Status = StatusAwaitingApproval
 	out.Node = id
+	out.ParkPayload = payload
+	// Cleared so the store stamps the moment the run stopped to ask. Clone
+	// carries the time of the checkpoint written before this step ran, and
+	// a store only fills the field in when it is unset, so keeping it would
+	// date the park to before the work that discovered it and report every
+	// wait for a person as instant.
+	out.CreatedAt = time.Time{}
 	return e.Checkpointer.Save(ctx, out)
 }
 
@@ -648,7 +670,9 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 // and Status running again, so the next call to Run retries the step,
 // carries the Answer to that one node's Runner.Run through context (see
 // AnswerFromContext), and lets the ordinary routing at the end of step
-// decide what comes after.
+// decide what comes after. The Answer also carries back the Runner's own
+// ParkPayload and how long the person took, both read off the durable
+// checkpoints rather than from anything the Runner held in memory.
 func (e *Executor) Approve(ctx context.Context, threadID, route string, writes Writes) (*Checkpoint, error) {
 	cur, err := e.Checkpointer.Latest(ctx, threadID)
 	if err != nil {
@@ -664,9 +688,20 @@ func (e *Executor) Approve(ctx context.Context, threadID, route string, writes W
 	}
 
 	if n.Kind != KindHuman {
+		// One reading of the clock, used both to stamp this checkpoint and
+		// to price the wait, so the two cannot disagree about when the
+		// person answered.
+		now := nowFunc()
 		out := cur.Clone()
 		out.Status = StatusRunning
-		out.Answer = &Answer{Node: cur.Node, Route: route, Writes: writes}
+		out.CreatedAt = now
+		out.Answer = &Answer{
+			Node:    cur.Node,
+			Route:   route,
+			Writes:  writes,
+			Payload: cur.ParkPayload,
+			Waited:  now.Sub(cur.CreatedAt),
+		}
 		return e.Checkpointer.Save(ctx, out)
 	}
 

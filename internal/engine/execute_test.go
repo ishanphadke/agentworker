@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // scripted is one queued outcome for a node.
@@ -639,6 +640,78 @@ edges:
 	}
 	if afterRuns != 1 {
 		t.Errorf("after ran %d times, want 1", afterRuns)
+	}
+}
+
+// A Result.Park cycle has to produce two checkpoints with two different
+// times. Both park and Approve's non-human branch build their checkpoint
+// from Clone, which copies CreatedAt, and both stores only stamp the field
+// when it is unset, so an unattended clone gives the park and the approval
+// the timestamp of the step before either happened. They then look
+// simultaneous, and BuildReport prices every permission ask at zero no
+// matter how long it actually sat in the inbox.
+func TestResultParkAndApproveAreTimedApart(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: guarded
+nodes:
+  guarded: { kind: tool, tool: risky }
+`
+	run := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		if _, ok := AnswerFromContext(ctx); ok {
+			return Result{}, nil
+		}
+		return Result{Park: true}, nil
+	})
+
+	e, cp := newExec(t, def, run)
+	ctx := context.Background()
+
+	before, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning, State: NewState(nil), Next: []string{"guarded"}})
+	if err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !parked.CreatedAt.After(before.CreatedAt) {
+		t.Fatalf("the parked checkpoint is stamped %v, not later than the step before it at %v",
+			parked.CreatedAt, before.CreatedAt)
+	}
+
+	// Long enough that a wait reported as zero is a bug rather than a
+	// clock too coarse to see one.
+	time.Sleep(2 * time.Millisecond)
+
+	approved, err := e.Approve(ctx, "t1", "approve", nil)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if !approved.CreatedAt.After(parked.CreatedAt) {
+		t.Fatalf("the approval is stamped %v, not later than the park at %v",
+			approved.CreatedAt, parked.CreatedAt)
+	}
+	if approved.Answer == nil {
+		t.Fatal("Approve stored no Answer")
+	}
+	if approved.Answer.Waited != approved.CreatedAt.Sub(parked.CreatedAt) {
+		t.Errorf("Answer.Waited = %v, want the gap between the two checkpoints %v",
+			approved.Answer.Waited, approved.CreatedAt.Sub(parked.CreatedAt))
+	}
+
+	if _, err := e.Run(ctx, "t1"); err != nil {
+		t.Fatalf("run after approval: %v", err)
+	}
+
+	r, err := BuildReport(ctx, cp, "t1", "ask")
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	if r.WaitingForHuman < 2*time.Millisecond {
+		t.Errorf("WaitingForHuman = %v, want at least the 2ms the ask actually sat unanswered", r.WaitingForHuman)
 	}
 }
 

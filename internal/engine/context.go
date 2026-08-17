@@ -1,6 +1,10 @@
 package engine
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
 
 type ctxKey int
 
@@ -14,10 +18,10 @@ const (
 // every Runner.Run call the thread makes for the rest of that call to Run,
 // including calls made while resuming a parked node.
 //
-// A Runner that needs to remember something about a call across a park
-// (internal/tools' dispatcher does, to price the latency of an Ask verdict
-// once it resolves) has nowhere else to get the thread id from: Run takes
-// it as a bare string, and Runner.Run is never handed the Checkpoint.
+// A Runner that has to name the run it is part of (internal/tools' does,
+// since every span it records is keyed by session) has nowhere else to get
+// the thread id from: Run takes it as a bare string, and Runner.Run is
+// never handed the Checkpoint.
 func ThreadID(ctx context.Context) (string, bool) {
 	id, ok := ctx.Value(ctxKeyThreadID).(string)
 	return id, ok
@@ -55,6 +59,26 @@ type Answer struct {
 	Node   string
 	Route  string
 	Writes Writes
+
+	// Payload is the Result.ParkPayload the Runner handed back when it
+	// parked, returned verbatim. It is how a Runner gets its own
+	// bookkeeping for this call across the park without keeping any in
+	// memory, which is what makes an answer survive a process restart
+	// rather than only a pause. The engine never looks inside it.
+	//
+	// It is omitted when empty rather than encoded as null, because a
+	// store that read null back would hand the Runner a payload holding
+	// the four bytes "null" where there was none, and a Runner is entitled
+	// to treat a missing payload as the bug it is.
+	Payload json.RawMessage `json:",omitempty"`
+
+	// Waited is how long the run sat parked between the ask being raised
+	// and the person answering. It is measured from the durable timestamps
+	// of the two checkpoints involved, so it is correct even when the
+	// process that raised the ask is not the one that resumes it. It is
+	// not how long the resume itself took to be scheduled, which is the
+	// gap between Approve and the next call to Run.
+	Waited time.Duration
 }
 
 // AnswerFromContext returns the Answer set for the node currently running,
