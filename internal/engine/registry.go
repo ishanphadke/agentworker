@@ -28,7 +28,16 @@ func NewRegistry() *Registry {
 // Backends land in separate packages on separate schedules, one per kind,
 // which is why this is a method that accumulates entries rather than a
 // single constructor argument that would force them all to exist at once.
+//
+// A nil backend panics. Registering one would otherwise satisfy the lookup
+// in Run and then dereference nil partway through a super-step, which is
+// the failure the unregistered-kind branch exists to avoid, arriving by a
+// different route and much later. This is a wiring mistake, it is made
+// once at setup, and setup is where it should be heard about.
 func (r *Registry) Register(kind NodeKind, backend Runner) *Registry {
+	if backend == nil {
+		panic(fmt.Sprintf("registry: nil backend registered for kind %q", kind))
+	}
 	r.backends[kind] = backend
 	return r
 }

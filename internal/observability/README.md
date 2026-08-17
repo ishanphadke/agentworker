@@ -11,6 +11,10 @@ What lives here:
 
 Everything emits through this package; no other package calls a tracing API directly.
 
+## Current state
+
+Only the tool-call verdict slice below exists in code so far: `Span`, `Recorder`, and `SQLiteRecorder` (`span.go`, `sqlite.go`). Everything else this README describes — the nested agent-run/LLM-call/tool-call span tree, `gen_ai.*` attributes, OTLP export, cost and token accounting — is still aspirational; none of it exists yet. `Span` here is flat and tool-call-only, deliberately not a node in that future tree.
+
 ## Permission decisions must be traced
 
 Every tool call emits a span **whatever its verdict** — denied and asked calls included, not only the ones that executed. The instinct when writing dispatch is to trace what runs; that instinct throws away the data permanently.
@@ -24,3 +28,5 @@ Each tool-call span carries:
 - for `ask` verdicts, the human's answer and how long it took
 
 This is a hard requirement, not a nice-to-have. The permission advisor (#7) is entirely retrospective, so a call that goes untraced here is invisible to it forever and no later migration recovers it. The window to get this right closes when `internal/tools` dispatch is written.
+
+`Span` (`span.go`) carries exactly these fields, taking `Rule` straight from `Decision.Rule` rather than re-deriving it. `Recorder.Record` assigns `Seq` and, if unset, `Time`, so a dispatch caller never invents either. `SQLiteRecorder` (`sqlite.go`) is the local-first implementation, one `tool_spans` table, `Rule` stored as `Rule.String()`. For an `ask` verdict, `Record` is meant to be called once resolution is known — the span's `Ask` field is required exactly when `Verdict` is `VerdictAsk` — so dispatch calls it after a parked call's checkpoint resumes with a human answer, not at the moment the question is raised.
