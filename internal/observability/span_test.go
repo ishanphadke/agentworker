@@ -100,6 +100,11 @@ func TestSpanValidate(t *testing.T) {
 			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAllow, Waited: time.Hour},
 			wantErr: true,
 		},
+		{
+			name:    "abandoned ask with a surface but no tool name",
+			span:    Span{SessionID: "s1", Surface: "rm -rf /", Verdict: permissions.VerdictAsk, Abandoned: true, Waited: time.Hour},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

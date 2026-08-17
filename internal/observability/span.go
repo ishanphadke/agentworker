@@ -119,6 +119,12 @@ func (s Span) Validate() error {
 	if s.Tool == "" && !abandonedAsk {
 		return errors.New("observability: span has no tool name")
 	}
+	// The waiver covers the case where there was no tool call, so it covers
+	// Surface with it. A surface is the string Evaluate matched patterns
+	// against, and there is no such string where nothing was evaluated.
+	if s.Tool == "" && s.Surface != "" {
+		return errors.New("observability: span has a surface but no tool name")
+	}
 
 	switch {
 	case s.Verdict == permissions.VerdictAsk && s.Abandoned && s.Ask != nil:
