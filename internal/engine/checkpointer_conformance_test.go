@@ -607,6 +607,58 @@ func TestSQLiteSurvivesReopening(t *testing.T) {
 	}
 }
 
+// Answer has to survive a checkpoint round trip the same way Settled,
+// Fired, and Abandoned do: Approve sets it for a non-human park, and the
+// step that resumes the node depends on reading back exactly what was
+// stored, including after a crash between the two calls.
+func TestCheckpointerRoundTripsAnswer(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Save(ctx, &Checkpoint{
+			ThreadID: "t1",
+			Status:   StatusRunning,
+			State:    NewState(nil),
+			Next:     []string{"guarded"},
+			Answer:   &Answer{Node: "guarded", Route: "approve", Writes: Writes{"note": "ok"}},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.Answer == nil {
+			t.Fatal("Answer was not stored")
+		}
+		if got.Answer.Node != "guarded" || got.Answer.Route != "approve" {
+			t.Errorf("Answer = %+v, want node guarded route approve", got.Answer)
+		}
+		if got.Answer.Writes["note"] != "ok" {
+			t.Errorf("Answer.Writes = %v, want note: ok", got.Answer.Writes)
+		}
+	})
+}
+
+// A checkpoint saved with no Answer must come back with none, not an
+// empty-but-non-nil struct: step's cur.Answer != nil check is what tells it
+// whether a resume is in progress at all.
+func TestCheckpointerAnswerDefaultsToNil(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning, State: NewState(nil)}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.Answer != nil {
+			t.Errorf("Answer = %+v, want nil", got.Answer)
+		}
+	})
+}
+
 // A join partway through an unbalanced fork has to survive a checkpoint
 // round trip the same way any other field does, since the whole point of
 // tracking it on the checkpoint is that a crash between two branches

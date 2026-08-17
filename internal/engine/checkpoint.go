@@ -117,6 +117,14 @@ type Checkpoint struct {
 	// one once every other node has finished.
 	Abandoned map[string]bool
 
+	// Answer is a person's resolution of the node named Node, waiting to be
+	// delivered to that node's Runner when the super-step that discovered
+	// this checkpoint's AwaitingApproval status is retried. Approve sets it
+	// for a parked node that is not KindHuman (see the Answer doc). step
+	// consumes it for the one node it names and never carries it into the
+	// checkpoint that follows, whatever that step's outcome.
+	Answer *Answer
+
 	CreatedAt time.Time
 }
 
@@ -160,6 +168,17 @@ func (c *Checkpoint) Clone() *Checkpoint {
 		for k, v := range c.Abandoned {
 			out.Abandoned[k] = v
 		}
+	}
+	if c.Answer != nil {
+		a := *c.Answer
+		if c.Answer.Writes != nil {
+			w := make(Writes, len(c.Answer.Writes))
+			for k, v := range c.Answer.Writes {
+				w[k] = v
+			}
+			a.Writes = w
+		}
+		out.Answer = &a
 	}
 	return &out
 }

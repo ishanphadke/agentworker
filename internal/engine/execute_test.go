@@ -566,6 +566,82 @@ edges:
 	}
 }
 
+// A non-human node can also park the run, discovered from inside its own
+// Run call rather than by the executor beforehand the way a human node is
+// (see parkedOn). Result.Park is the bridge internal/tools' dispatcher uses
+// on a permissions Ask verdict: the run stops and waits exactly like it
+// does for a human node, and Approve's non-human branch plus the Answer it
+// attaches are what let the same node's Runner finish the call once a
+// person answers, rather than Approve resolving a route on its own.
+func TestExecuteParksOnResultPark(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: guarded
+state:
+  outcome: string
+nodes:
+  guarded: { kind: tool, tool: risky, routes: [done] }
+  after: { kind: function, fn: noop }
+edges:
+  guarded:
+    done: after
+`
+	var afterRuns int
+	run := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		switch n.ID {
+		case "guarded":
+			if answer, ok := AnswerFromContext(ctx); ok {
+				return Result{Route: "done", Writes: Writes{"outcome": answer.Route}}, nil
+			}
+			return Result{Park: true}, nil
+		case "after":
+			afterRuns++
+			return Result{}, nil
+		}
+		return Result{}, nil
+	})
+
+	e, _ := newExec(t, def, run)
+	parked, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != StatusAwaitingApproval {
+		t.Fatalf("status = %v, want awaiting_approval", parked.Status)
+	}
+	if parked.Node != "guarded" {
+		t.Errorf("parked on %q, want guarded", parked.Node)
+	}
+	if afterRuns != 0 {
+		t.Error("after should not run before the ask resolves")
+	}
+
+	// Running again while parked changes nothing, same as a human node.
+	again, err := e.Run(context.Background(), "t1")
+	if err != nil || again.Status != StatusAwaitingApproval {
+		t.Fatalf("a parked run should stay parked, got %v, %v", again.Status, err)
+	}
+
+	if _, err := e.Approve(context.Background(), "t1", "approve", nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("run after approval: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("status = %v, want succeeded", final.Status)
+	}
+	if v, _ := final.State.Get("outcome"); v != "approve" {
+		t.Errorf("outcome = %v, want the resumed answer's route", v)
+	}
+	if afterRuns != 1 {
+		t.Errorf("after ran %d times, want 1", afterRuns)
+	}
+}
+
 func TestApproveRejectsARunThatIsNotWaiting(t *testing.T) {
 	r := newRunner()
 	e, _ := newExec(t, linearGraph, r)
