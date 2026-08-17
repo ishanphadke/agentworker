@@ -85,6 +85,21 @@ func TestSpanValidate(t *testing.T) {
 			span:    Span{SessionID: "s1", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true}},
 			wantErr: true,
 		},
+		{
+			name:    "abandoned ask recording no wait at all",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Abandoned: true},
+			wantErr: true,
+		},
+		{
+			name:    "answered ask carrying a wait as well as its latency",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Latency: time.Second}, Waited: time.Hour},
+			wantErr: true,
+		},
+		{
+			name:    "allow verdict carrying a wait",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAllow, Waited: time.Hour},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

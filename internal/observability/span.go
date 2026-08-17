@@ -128,6 +128,18 @@ func (s Span) Validate() error {
 	case s.Verdict != permissions.VerdictAsk && s.Ask != nil:
 		return fmt.Errorf("observability: %v span carries an ask outcome", s.Verdict)
 	}
+
+	// Waited is to an abandoned ask what Ask is to an answered one, so it
+	// is held to the same standard. An abandoned ask that reports no wait
+	// tells the advisor a question expired the instant it was raised, and a
+	// span that was not abandoned has no wait of its own to report: its
+	// verdict came back, and for an ask the time that took is Ask.Latency.
+	switch {
+	case s.Abandoned && s.Waited == 0:
+		return errors.New("observability: abandoned ask records no wait")
+	case !s.Abandoned && s.Waited != 0:
+		return fmt.Errorf("observability: %v span that was not abandoned records a wait", s.Verdict)
+	}
 	return nil
 }
 
