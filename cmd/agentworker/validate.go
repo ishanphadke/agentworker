@@ -29,10 +29,15 @@ func runAgentValidate(args []string, stdout, stderr io.Writer) int {
 }
 
 // validateFile loads the definition at path and reports the result. It
-// keeps three failure modes visibly distinct, so a user can tell a typo in
-// the path from a syntax mistake from a mistake in the graph itself:
-// reading the file, parsing and inlining it into a runnable graph, and
-// validating that graph's wiring.
+// keeps the failure modes visibly distinct, so a user can tell a typo in
+// the path from a syntax mistake from a mistake in the graph's wiring.
+//
+// The load itself goes through engine.Load rather than running its stages
+// here. Load's doc is explicit that it owns that sequence, and this
+// command's whole job is to agree with what the runtime will do: a
+// validate that ran its own stages would keep passing definitions the
+// executor rejects the day the two drift apart. The stage sentinels are
+// what make one call still able to say which part was wrong.
 func validateFile(path string, stdout, stderr io.Writer) int {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -44,22 +49,21 @@ func validateFile(path string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	g, err := engine.Parse(data)
+	g, err := engine.Load(data, fsResolver{root: filepath.Dir(path)})
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: not a valid definition\n", path)
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-
-	g, err = engine.Inline(g, fsResolver{root: filepath.Dir(path)})
-	if err != nil {
-		fmt.Fprintf(stderr, "%s: could not be loaded\n", path)
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-
-	if err := engine.Validate(g); err != nil {
-		fmt.Fprintf(stderr, "%s: failed validation\n", path)
+		var le *engine.LoadError
+		stage := engine.LoadStage("")
+		if errors.As(err, &le) {
+			stage = le.Stage
+		}
+		switch stage {
+		case engine.StageParse:
+			fmt.Fprintf(stderr, "%s: not a valid definition\n", path)
+		case engine.StageValidate:
+			fmt.Fprintf(stderr, "%s: failed validation\n", path)
+		default:
+			fmt.Fprintf(stderr, "%s: could not be loaded\n", path)
+		}
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

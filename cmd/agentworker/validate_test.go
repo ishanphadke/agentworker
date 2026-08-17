@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
 )
 
 const minimalValidGraph = `
@@ -204,5 +208,111 @@ nodes:
 	}
 	if !strings.Contains(stderr.String(), "could not be loaded") {
 		t.Errorf("stderr = %q, want it to say the definition could not be loaded", stderr.String())
+	}
+}
+
+// The point of this command is to agree with what the runtime will do, so
+// the thing worth pinning is not any one message but that it accepts
+// exactly the definitions engine.Load accepts. It once ran Load's three
+// stages itself to tell them apart in its output, which meant a fourth
+// stage, or a reordering, would have left it quietly passing definitions
+// the executor rejects. It goes through Load now, and this walks the whole
+// fixture corpus to keep it that way.
+func TestValidateAgreesWithLoadOnEveryFixture(t *testing.T) {
+	root, err := filepath.Abs("../../internal/engine/testdata/workflows")
+	if err != nil {
+		t.Fatalf("resolving the fixture root: %v", err)
+	}
+
+	var checked int
+	for _, group := range []string{"valid", "invalid"} {
+		dir := filepath.Join(root, group)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("reading %s: %v", dir, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".yaml" {
+				continue
+			}
+			path := filepath.Join(dir, entry.Name())
+			t.Run(group+"/"+entry.Name(), func(t *testing.T) {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("reading the fixture: %v", err)
+				}
+				_, loadErr := engine.Load(data, fsResolver{root: dir})
+				code := validateFile(path, io.Discard, io.Discard)
+
+				if loadErr == nil && code != 0 {
+					t.Errorf("Load accepted this definition but validate exited %d", code)
+				}
+				if loadErr != nil && code == 0 {
+					t.Errorf("Load rejected this definition (%v) but validate reported it valid", loadErr)
+				}
+			})
+			checked++
+		}
+	}
+	if checked == 0 {
+		t.Fatal("walked no fixtures, so this proves nothing")
+	}
+}
+
+// The stage a load failed at is what lets one call to Load still produce
+// three distinct messages. Without it the command would be back to running
+// the stages itself to find out.
+func TestValidateReportsTheStageThatFailed(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name  string
+		body  string
+		stage engine.LoadStage
+		want  string
+	}{
+		{
+			name:  "parse",
+			body:  "this is not a definition at all\n",
+			stage: engine.StageParse,
+			want:  "not a valid definition",
+		},
+		{
+			name: "validate",
+			body: `
+version: v1
+name: broken
+entry: nowhere
+nodes:
+  work: { kind: function, fn: noop }
+`,
+			stage: engine.StageValidate,
+			want:  "failed validation",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name+".yaml")
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatalf("writing the fixture: %v", err)
+			}
+
+			_, err := engine.Load([]byte(tc.body), fsResolver{root: dir})
+			var le *engine.LoadError
+			if !errors.As(err, &le) {
+				t.Fatalf("Load returned %v, want a *engine.LoadError", err)
+			}
+			if le.Stage != tc.stage {
+				t.Errorf("stage = %q, want %q", le.Stage, tc.stage)
+			}
+
+			var stderr bytes.Buffer
+			if code := validateFile(path, io.Discard, &stderr); code != 1 {
+				t.Errorf("exit code = %d, want 1", code)
+			}
+			if !strings.Contains(stderr.String(), tc.want) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.want)
+			}
+		})
 	}
 }
