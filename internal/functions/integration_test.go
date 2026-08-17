@@ -173,3 +173,89 @@ func TestReleaseGateRunsEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+// A number channel holding something no int can represent is what a
+// checkpoint round-trip can hand a gate, since JSON carries 1e300 back
+// intact and nothing between here and there checks it against the channel's
+// declared type. Clamping it to the largest int would open the gate on a
+// count nobody wrote, so the gate has to fail and leave by its error route.
+const garbageCountDef = `
+version: v1
+name: garbage-count
+entry: gate
+
+state:
+  checks_passed: { type: number, reducer: add }
+  required:      integer
+  failures:      { type: array, reducer: append }
+  brief:         string
+  digest:        string
+
+nodes:
+  gate:
+    kind: function
+    fn: all_checks_passed
+    args:
+      passed: checks_passed
+      required: required
+    routes: [ready, blocked]
+
+  released:
+    kind: function
+    fn: assemble_brief
+    args:
+      parts: failures
+
+  halted:
+    kind: function
+    fn: record_empty_window
+
+edges:
+  gate:
+    ready: released
+    blocked: released
+    error: halted
+`
+
+func TestGarbageCountTakesTheErrorRouteRatherThanOpeningTheGate(t *testing.T) {
+	ctx := context.Background()
+
+	g, err := engine.Load([]byte(garbageCountDef), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := engine.Validate(g); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	cp := engine.NewMemoryCheckpointer()
+	e := &engine.Executor{
+		Graph:        g,
+		Runner:       engine.NewRegistry().Register(engine.KindFunction, NewRunner(Builtins())),
+		Checkpointer: cp,
+	}
+
+	state := engine.NewState(g.Channels)
+	if err := state.Merge(g.Channels, map[string]engine.Writes{
+		"seed": {"checks_passed": 1e300, "required": 3},
+	}); err != nil {
+		t.Fatalf("seeding state: %v", err)
+	}
+	if _, err := cp.Save(ctx, &engine.Checkpoint{
+		ThreadID: "garbage",
+		Status:   engine.StatusRunning,
+		State:    state,
+		Next:     []string{"gate"},
+		Attempts: map[string]int{},
+	}); err != nil {
+		t.Fatalf("saving seed checkpoint: %v", err)
+	}
+
+	final, err := e.Run(ctx, "garbage")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if digest, _ := final.State.Get("digest"); digest == "" {
+		t.Errorf("the run did not reach the error route: digest is empty, state = %#v", final.State)
+	}
+}
