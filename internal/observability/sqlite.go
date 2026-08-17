@@ -34,6 +34,16 @@ func OpenSQLiteRecorder(path string) (*SQLiteRecorder, error) {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}
 
+	// One connection, for two reasons that both end in a lost span. The
+	// pragmas below are per-connection, so a second pooled connection
+	// writes with no busy_timeout at all. And Record reads MAX(seq) before
+	// it inserts, which starts its transaction as a reader: two of those
+	// racing means one cannot take the write lock its snapshot needs, and
+	// SQLITE_BUSY_SNAPSHOT is not a wait that busy_timeout serves. Holding
+	// the pool to one connection makes a concurrent Record queue behind the
+	// one in flight instead of failing.
+	db.SetMaxOpenConns(1)
+
 	pragmas := []string{
 		"PRAGMA journal_mode = WAL",
 		"PRAGMA busy_timeout = 5000",

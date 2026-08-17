@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -278,6 +279,59 @@ func TestSQLiteRecorderRejectsAbandonedAskCarryingAnAnsweredOutcome(t *testing.T
 	}
 	if count != 0 {
 		t.Errorf("a rejected span left %d rows behind, want 0", count)
+	}
+}
+
+// Dispatch has several tool calls in flight on one session at once, so
+// Record is called concurrently on it. Every one of those calls has to
+// leave a row: a writer that loses the race has to wait its turn rather
+// than fail, since a span dropped here is invisible to the advisor
+// forever.
+func TestSQLiteRecorderIsConcurrencySafeOnOneSession(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+
+	const writers, each = 8, 20
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				if _, err := r.Record(ctx, Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAllow}); err != nil {
+					t.Errorf("Record: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	rows, err := r.db.QueryContext(ctx, `SELECT seq FROM tool_spans WHERE session_id = 's1' ORDER BY seq`)
+	if err != nil {
+		t.Fatalf("reading back sequence numbers: %v", err)
+	}
+	defer rows.Close()
+
+	var got []int
+	for rows.Next() {
+		var seq int
+		if err := rows.Scan(&seq); err != nil {
+			t.Fatalf("scanning seq: %v", err)
+		}
+		got = append(got, seq)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("reading back sequence numbers: %v", err)
+	}
+
+	if len(got) != writers*each {
+		t.Fatalf("stored %d spans, want %d", len(got), writers*each)
+	}
+	for i, seq := range got {
+		if seq != i {
+			t.Fatalf("span %d has seq %d, so numbering raced", i, seq)
+		}
 	}
 }
 
