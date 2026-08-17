@@ -138,6 +138,13 @@ func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error
 		if parked := e.parkedOn(cur.Next); parked != "" {
 			cur.Status = StatusAwaitingApproval
 			cur.Node = parked
+			// Cleared so the store stamps when the run stopped, the same
+			// way park does for a Runner that asks. cur still carries the
+			// time of the checkpoint written before this one, and a store
+			// only fills the field in when it is unset. The two writes are
+			// adjacent, so the copied time is only microseconds stale, but
+			// that makes it right by coincidence rather than by rule.
+			cur.CreatedAt = time.Time{}
 			return e.Checkpointer.Save(ctx, cur)
 		}
 
@@ -581,6 +588,12 @@ func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload
 	out.Status = StatusAwaitingApproval
 	out.Node = id
 	out.ParkPayload = payload
+	// Cleared because Clone carries forward the Answer this step already
+	// consumed, and a checkpoint waiting on a person must not look like
+	// one a person has answered. Approve overwrites it before it could be
+	// delivered twice, so this is about what the checkpoint claims rather
+	// than about the run taking a wrong turn.
+	out.Answer = nil
 	// Cleared so the store stamps the moment the run stopped to ask. Clone
 	// carries the time of the checkpoint written before this step ran, and
 	// a store only fills the field in when it is unset, so keeping it would

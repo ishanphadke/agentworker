@@ -1172,3 +1172,120 @@ edges:
 		t.Errorf("error should name the stuck join, got: %v", err)
 	}
 }
+
+// A checkpoint that is waiting on a person must not carry an Answer, or a
+// dashboard reading checkpoints would show a run as answered while it is
+// still asking. Checkpoint.Answer's doc promises a consumed answer never
+// reaches the checkpoint that follows, and park clones the checkpoint it
+// was handed, so without clearing it the promise holds everywhere except
+// the one path that exists to wait for an answer.
+func TestReparkDoesNotCarryTheConsumedAnswer(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: guarded
+state:
+  outcome: string
+nodes:
+  guarded: { kind: tool, tool: risky, routes: [done] }
+  after: { kind: function, fn: noop }
+edges:
+  guarded:
+    done: after
+`
+	var resumes int
+	run := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		if n.ID != "guarded" {
+			return Result{}, nil
+		}
+		if _, ok := AnswerFromContext(ctx); !ok {
+			return Result{Park: true}, nil
+		}
+		resumes++
+		// The first answer is not enough for this node, so it asks again.
+		if resumes == 1 {
+			return Result{Park: true}, nil
+		}
+		return Result{Route: "done"}, nil
+	})
+
+	ctx := context.Background()
+	e, cp := newExec(t, def, run)
+	if _, err := e.Run(ctx, "t1"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, err := e.Approve(ctx, "t1", "approve", nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	reparked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run after the first approval: %v", err)
+	}
+	if reparked.Status != StatusAwaitingApproval {
+		t.Fatalf("status = %v, want awaiting_approval again", reparked.Status)
+	}
+	if reparked.Answer != nil {
+		t.Errorf("a re-parked checkpoint carries Answer %+v, want none: it is asking, not answered", reparked.Answer)
+	}
+
+	stored, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if stored.Answer != nil {
+		t.Errorf("the stored re-parked checkpoint carries Answer %+v, want none", stored.Answer)
+	}
+}
+
+// A human node's park is stamped when the run stopped, not copied from the
+// checkpoint before it. The two writes are adjacent so the copied value was
+// only microseconds stale, which made it correct by coincidence: this pins
+// the rule rather than the coincidence.
+func TestHumanParkIsStampedWhenItParks(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: work
+state:
+  outcome: string
+nodes:
+  work: { kind: function, fn: noop, routes: [done] }
+  gate: { kind: human, prompt: "ok?", routes: [done] }
+  after: { kind: function, fn: noop }
+edges:
+  work:
+    done: gate
+  gate:
+    done: after
+`
+	run := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		if n.ID == "work" {
+			return Result{Route: "done"}, nil
+		}
+		return Result{}, nil
+	})
+
+	ctx := context.Background()
+	e, cp := newExec(t, def, run)
+	if _, err := e.Run(ctx, "t1"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	saved, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(saved) < 2 {
+		t.Fatalf("saved %d checkpoints, want the step before the park and the park", len(saved))
+	}
+	parked := saved[len(saved)-1]
+	before := saved[len(saved)-2]
+	if parked.Status != StatusAwaitingApproval {
+		t.Fatalf("last checkpoint is %v, want awaiting_approval", parked.Status)
+	}
+	if !parked.CreatedAt.After(before.CreatedAt) {
+		t.Errorf("the park is stamped %v, not later than the step before it at %v: the time was copied, not taken",
+			parked.CreatedAt, before.CreatedAt)
+	}
+}
