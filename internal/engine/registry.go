@@ -44,6 +44,50 @@ func (r *Registry) Register(kind NodeKind, backend Runner) *Registry {
 
 // Run looks up n.Kind and calls the matching backend.
 //
+// A backend that returns Result.Park has to be able to resume it, and one
+// that cannot is rejected here rather than when a person answers. The
+// executor makes the same check against its own Runner, but that check
+// cannot see this case: a Registry satisfies Resumer whatever its backends
+// do, so the backend that actually parked has to be checked where the park
+// crosses back out of it.
+func (r *Registry) Run(ctx context.Context, n *Node, s *State) (Result, error) {
+	backend, err := r.backend(n)
+	if err != nil {
+		return Result{}, err
+	}
+
+	res, err := backend.Run(ctx, n, s)
+	if err != nil || !res.Park {
+		return res, err
+	}
+	if _, ok := backend.(Resumer); !ok {
+		return Result{}, fmt.Errorf("registry: the %q backend %T parked node %q but does not implement Resumer, so nothing could finish the call once a person answered", n.Kind, backend, n.ID)
+	}
+	return res, nil
+}
+
+// Resume implements Resumer by dispatching to the backend that parked, so a
+// Registry drops into Executor.Runner without a park losing its way back to
+// the one backend that knows how to finish it.
+//
+// Run rejects a park from a backend that cannot resume, so reaching here
+// with one means the wiring changed between the park and the answer, which
+// a park outliving its process makes possible.
+func (r *Registry) Resume(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+	backend, err := r.backend(n)
+	if err != nil {
+		return Result{}, err
+	}
+
+	resumer, ok := backend.(Resumer)
+	if !ok {
+		return Result{}, fmt.Errorf("registry: the %q backend %T cannot resume node %q, though something parked it", n.Kind, backend, n.ID)
+	}
+	return resumer.Resume(ctx, n, s, a)
+}
+
+// backend returns the Runner registered for n.Kind.
+//
 // KindHuman never reaches a Runner in a real run: the executor parks on a
 // human node before it becomes part of any super-step, rather than handing
 // it to Run (see Executor.parkedOn). A human node arriving here anyway is a
@@ -52,14 +96,14 @@ func (r *Registry) Register(kind NodeKind, backend Runner) *Registry {
 // A kind with no registered backend, including KindAgent before anything
 // builds one, fails with an error naming the kind rather than a nil-pointer
 // panic or a silent no-op.
-func (r *Registry) Run(ctx context.Context, n *Node, s *State) (Result, error) {
+func (r *Registry) backend(n *Node) (Runner, error) {
 	if n.Kind == KindHuman {
-		return Result{}, fmt.Errorf("registry: node %q is a human node, which the executor should have parked on instead of dispatching to a runner", n.ID)
+		return nil, fmt.Errorf("registry: node %q is a human node, which the executor should have parked on instead of dispatching to a runner", n.ID)
 	}
 
 	backend, ok := r.backends[n.Kind]
 	if !ok {
-		return Result{}, fmt.Errorf("registry: no runner registered for kind %q (node %q)", n.Kind, n.ID)
+		return nil, fmt.Errorf("registry: no runner registered for kind %q (node %q)", n.Kind, n.ID)
 	}
-	return backend.Run(ctx, n, s)
+	return backend, nil
 }
