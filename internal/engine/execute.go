@@ -220,7 +220,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			answer = cur.Answer
 		}
 
-		res, err := e.runNode(ctx, n, cur.State, attempts, answer)
+		res, err := e.runNodeIsolated(ctx, n, cur.State, attempts, answer)
 		if err != nil {
 			// The node is out of attempts. Its error route decides what
 			// happens next, and a node without one fails the run.
