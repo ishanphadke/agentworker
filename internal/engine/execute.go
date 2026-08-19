@@ -21,6 +21,14 @@ const DefaultMaxSteps = 1000
 // A Runner receives the state as it stood at the start of the super-step
 // and returns what the node wrote. It must not mutate the state it is
 // given, because every node in a step sees the same input.
+//
+// A Runner must rebuild everything a call needs from the node and the state
+// it is handed, and keep nothing about a call in flight in a field of its
+// own. That is a rule rather than an efficiency for a Runner that parks:
+// the process that resumes a park may not be the one that raised it, so
+// anything remembered in memory is gone by the time a person answers. See
+// Resumer, and ParkFor for carrying across the park whatever the node and
+// the state cannot supply.
 type Runner interface {
 	Run(ctx context.Context, n *Node, s *State) (Result, error)
 }
@@ -207,12 +215,12 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			return nil, &nodeError{node: id, err: fmt.Errorf("node %q does not exist", id)}
 		}
 
-		nodeCtx := ctx
+		var answer *Answer
 		if cur.Answer != nil && cur.Answer.Node == id {
-			nodeCtx = withAnswer(ctx, *cur.Answer)
+			answer = cur.Answer
 		}
 
-		res, err := e.runNode(nodeCtx, n, cur.State, attempts)
+		res, err := e.runNode(ctx, n, cur.State, attempts, answer)
 		if err != nil {
 			// The node is out of attempts. Its error route decides what
 			// happens next, and a node without one fails the run.
@@ -224,6 +232,13 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 		}
 
 		if res.Park {
+			// Only the Runner that parked can finish the call, so one
+			// that cannot resume is refused here rather than stopping the
+			// run for a person whose answer nothing could act on.
+			if _, ok := e.Runner.(Resumer); !ok {
+				return nil, &nodeError{node: id, err: fmt.Errorf("node %q parked, but its runner %T does not implement Resumer, so nothing could finish the call once a person answered", id, e.Runner)}
+			}
+
 			// id cannot finish this call and the whole run stops for a
 			// person, the same as parking on a human node. Nothing this
 			// step has written so far is merged, and cur.Next carries over
@@ -287,7 +302,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 // tripping a retry ceiling that exists for failures. The budget is scoped
 // to the run rather than the entry, so an error route leading back to the
 // node cannot reset it.
-func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[string]int) (Result, error) {
+func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[string]int, answer *Answer) (Result, error) {
 	ceiling := n.Retry.Attempts()
 	if ceiling < 1 {
 		ceiling = 1
@@ -306,7 +321,7 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 			return Result{}, lastErr
 		}
 
-		res, err := e.Runner.Run(ctx, n, s)
+		res, err := e.dispatch(ctx, n, s, answer)
 		if err == nil {
 			return res, nil
 		}
@@ -314,6 +329,24 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 		lastErr = err
 	}
 	return Result{}, fmt.Errorf("node %q failed %d times in one entry: %w", n.ID, perEntry, lastErr)
+}
+
+// dispatch hands the node to its Runner, or to Resume when this call is the
+// one super-step carrying a person's answer back to a park.
+//
+// step already refused a park from a Runner that is not a Resumer, so a
+// missing Resume here means the wiring changed between the park and the
+// answer, which a park outliving its process makes possible. It fails the
+// call rather than panicking on the assertion.
+func (e *Executor) dispatch(ctx context.Context, n *Node, s *State, answer *Answer) (Result, error) {
+	if answer == nil {
+		return e.Runner.Run(ctx, n, s)
+	}
+	r, ok := e.Runner.(Resumer)
+	if !ok {
+		return Result{}, fmt.Errorf("node %q has an answer waiting, but its runner %T does not implement Resumer", n.ID, e.Runner)
+	}
+	return r.Resume(ctx, n, s, *answer)
 }
 
 // advance computes the nodes active in the next super-step.
@@ -681,11 +714,11 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 // node's behalf here. Instead it stores route and writes as the
 // checkpoint's Answer and hands the checkpoint back with Next unchanged
 // and Status running again, so the next call to Run retries the step,
-// carries the Answer to that one node's Runner.Run through context (see
-// AnswerFromContext), and lets the ordinary routing at the end of step
-// decide what comes after. The Answer also carries back the Runner's own
-// ParkPayload and how long the person took, both read off the durable
-// checkpoints rather than from anything the Runner held in memory.
+// hands the Answer to that one node's Runner through Resumer, and lets the
+// ordinary routing at the end of step decide what comes after. The Answer
+// also carries back the Runner's own ParkPayload and how long the person
+// took, both read off the durable checkpoints rather than from anything the
+// Runner held in memory.
 func (e *Executor) Approve(ctx context.Context, threadID, route string, writes Writes) (*Checkpoint, error) {
 	cur, err := e.Checkpointer.Latest(ctx, threadID)
 	if err != nil {

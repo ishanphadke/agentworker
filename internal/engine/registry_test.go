@@ -138,3 +138,83 @@ func TestRegistryRejectsANilBackend(t *testing.T) {
 	}()
 	NewRegistry().Register(KindTool, nil)
 }
+
+// A Registry implements Resumer whatever its backends do, so the executor's
+// own park check cannot see a backend that parked and cannot finish. The
+// Registry has to make that check itself, at the moment the park crosses
+// back out of the backend, rather than letting it surface only once a
+// person has answered it.
+func TestRegistryRejectsAParkFromABackendThatCannotResume(t *testing.T) {
+	reg := NewRegistry().Register(KindTool, RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		return Result{Park: true}, nil
+	}))
+
+	_, err := reg.Run(context.Background(), &Node{ID: "risky", Kind: KindTool}, nil)
+	if err == nil {
+		t.Fatal("a backend that parks without implementing Resumer should be rejected")
+	}
+	if !strings.Contains(err.Error(), "tool") || !strings.Contains(err.Error(), "Resumer") {
+		t.Errorf("error should name the kind that parked and what it is missing, got: %v", err)
+	}
+}
+
+// parkingBackend parks on Run and finishes on Resume, the shape any backend
+// that can stop for a person has to take once Result.Park is in play.
+type parkingBackend struct{ resumed bool }
+
+func (b *parkingBackend) Run(ctx context.Context, n *Node, s *State) (Result, error) {
+	return Result{Park: true}, nil
+}
+
+func (b *parkingBackend) Resume(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+	b.resumed = true
+	return Result{Route: a.Route}, nil
+}
+
+// A Registry sitting in Executor.Runner is what the executor hands an answer
+// to, so it has to carry that answer down to the one backend that parked and
+// to no other, the same way Run dispatches by kind.
+func TestRegistryResumesThroughTheBackendThatParked(t *testing.T) {
+	parked := &parkingBackend{}
+	other := &parkingBackend{}
+	reg := NewRegistry().Register(KindTool, parked).Register(KindFunction, other)
+
+	node := &Node{ID: "risky", Kind: KindTool}
+	res, err := reg.Run(context.Background(), node, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !res.Park {
+		t.Fatal("the backend parked but the Registry did not pass it on")
+	}
+
+	res, err = reg.Resume(context.Background(), node, nil, Answer{Node: "risky", Route: "approve"})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if res.Route != "approve" {
+		t.Errorf("route = %q, want the backend's own answer to the resume", res.Route)
+	}
+	if !parked.resumed {
+		t.Error("the backend that parked was never resumed")
+	}
+	if other.resumed {
+		t.Error("the answer reached a backend of another kind entirely")
+	}
+}
+
+// Run rejects a park from a backend that cannot resume, so reaching Resume
+// with one means the wiring changed between the park and the answer, which a
+// park outliving its process makes possible. It names the kind rather than
+// panicking on the failed assertion.
+func TestRegistryResumeRejectsABackendThatIsNotAResumer(t *testing.T) {
+	reg := NewRegistry().Register(KindTool, &stubRunner{})
+
+	_, err := reg.Resume(context.Background(), &Node{ID: "risky", Kind: KindTool}, nil, Answer{Node: "risky", Route: "approve"})
+	if err == nil {
+		t.Fatal("resuming through a backend that cannot resume should be rejected")
+	}
+	if !strings.Contains(err.Error(), "tool") {
+		t.Errorf("error should name the kind that cannot resume, got: %v", err)
+	}
+}
