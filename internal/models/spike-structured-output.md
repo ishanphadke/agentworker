@@ -20,47 +20,57 @@ target.
 
 ## Headline finding
 
-**Harness built and ready, but could not be executed against a real model in
-this environment.** This environment has no reachable OpenAI-compatible
-inference endpoint: no `ollama` binary is installed, nothing listens on
-`localhost:11434`, and there is no `OPENAI`/`OLLAMA` configuration pointing
-elsewhere. Outbound HTTPS to the general internet does work (plain `curl` to
-public sites succeeds), but there is no running model server to reach, and
-installing a runtime plus pulling multi-gigabyte model weights is outside
-the scope of this spike and would need explicit sign-off given the
-sandbox's rules around downloading and executing new software.
+**Run against two real models on 2026-08-19. 60 trials, 60 valid enum
+values, zero protocol failures.**
 
-**No pass/fail numbers below are from a real model.** Any percentage in this
-document that looks like a result is either a description of the harness's
-own self-test against a fake, hand-scripted server (used only to confirm
-the harness's parsing/categorization logic is correct) or is explicitly
-marked as not yet collected. Do not treat anything here as evidence about
-real model behavior.
+| model | valid enum returned | matched the expected route |
+|---|---|---|
+| `llama3.2:3b` (2 GB) | **30/30 (100%)** | 21/30 |
+| `bench-glm-4.7-flash` (18 GB) | **30/30 (100%)** | 29/30 |
 
-## What was verified in this environment
+Across all 60 trials only two categories occurred, and both are successes at
+the protocol level: `success_valid_and_expected` (50) and
+`success_valid_but_unexpected_route` (10). Not one
+`invalid_enum_value`, `malformed_json`, `missing_route_field`,
+`empty_content`, `model_refusal`, `http_error`, `request_error` or
+`response_envelope_parse_error`.
 
-1. **Reachability check, honestly negative.** `curl -s http://localhost:11434/api/tags`
-   fails to connect (`connection refused`); `which ollama` finds nothing;
-   `ps aux | grep ollama` finds no process; no `OLLAMA_*`/`OPENAI_*` env vars
-   are set. General internet egress works (`curl https://1.1.1.1` and
-   `curl https://api.ollama.com` both return HTTP responses), which rules out
-   "no network at all" as the reason and confirms it specifically is "no
-   inference server available."
-2. **The harness builds and runs.** `gofmt -l .`, `go vet ./...`, and
-   `go build ./...` are all clean from the repo root with the harness in
-   place.
-3. **The harness's request shape is right and its categorization logic is
-   correct**, verified against a small local fake HTTP server (not a real
-   model) that returned five different canned response shapes on a
-   round-robin: a valid enum value, an invalid enum value, truncated/malformed
-   JSON, a JSON object missing the `route` field, and an HTTP 500. The harness
-   correctly bucketed all five into `success_valid_but_unexpected_route`,
-   `invalid_enum_value`, `malformed_json`, `missing_route_field`, and
-   `http_error` respectively, and its reachability probe correctly refused to
-   run at all against `localhost:11434` before any trials, with a clear
-   message pointing at `ollama serve`. This confirms the harness itself is
-   not the reason no real data exists here, only the absence of a model
-   server is.
+**The design question this spike existed to answer is settled: a
+JSON-schema `response_format` with an enum field does reliably return a
+value from that enum, including on a 3B model.** The route-label mechanism
+`ModelNode` and `validate.go` are built around works.
+
+The second column is a different question and should not be read as a
+failure rate. A route that is valid but not the one a human would have
+picked is a model-quality result, not a plumbing one: the enum constraint
+held in every case, and the engine cannot tell the difference because both
+are legal routes. The gap between the 3B model (21/30) and the larger one
+(29/30) is the honest cost of running small, and it is a reason to pick
+models carefully rather than a reason to distrust the mechanism.
+
+## How these numbers were produced
+
+Ollama 0.32.14 on an Apple Silicon machine, reached over an SSH tunnel to
+keep the harness running from the repo rather than installing a toolchain on
+the model host. 30 trials per model, cycling the 12 built-in support-ticket
+scenarios, temperature 0.7, via the OpenAI-compatible
+`/v1/chat/completions` surface with
+`{"type": "json_schema", "json_schema": {"strict": true, ...}}`.
+
+```
+go run ./spike/structured-output \
+  -models llama3.2:3b,bench-glm-4.7-flash \
+  -trials 30 -out results.jsonl
+```
+
+Both models were served by the same Ollama instance, so the result is a
+property of that backend's schema enforcement as much as of the models.
+
+**What this does not cover.** All 12 scenarios are clear-cut support
+tickets. Nothing here tests an ambiguous input, an adversarial one, a
+deeply nested schema, or a large enum. 60/60 says the mechanism works for
+well-formed cases on this backend; it is not a claim about every schema a
+graph author might write.
 
 ## The harness
 
@@ -120,60 +130,50 @@ categorized failure counts underneath say which kind.
 
 ## Recommendation
 
-Because there is no real data yet, this is a conditional recommendation
-based on the mechanism, not a verified one — it should not be treated as
-confirmation the design is safe, only as the best available reasoning until
-someone runs the harness above against a real Ollama install.
+Now verified rather than conditional.
 
-- **The design is directionally reasonable but should not be trusted
-  as-is until the harness above actually runs.** JSON-schema-constrained
-  decoding (grammar-based sampling restricted to the schema) is a mechanical
-  guarantee for well-supported backends: it makes syntactically invalid JSON
-  and out-of-schema enum values structurally impossible, provided the
-  backend genuinely enforces the grammar rather than just prompting the
-  model to try. Ollama has documented structured-output support, but
-  "documented" and "works reliably across the small local models this
-  project targets" are different claims, and this spike exists precisely
-  because that gap has never been checked.
-- **The load-bearing unknowns this spike was supposed to close, and still
-  has not:**
-  1. Does Ollama's OpenAI-compatible `/v1/chat/completions` actually enforce
-     the schema (rejecting/constraining generation), or does it silently
-     fall back to unconstrained generation for models or versions that
-     don't support it? A silent fallback is worse than an explicit error,
-     because it means requests fail the exact way this harness would
-     categorize as `malformed_json` or `invalid_enum_value`, not
-     `http_error`.
-  2. Do small models (1B-3B parameter range, the ones a laptop-friendly local
-     setup would actually use) support this at all, or does structured
-     output only kick in reliably above some model size / instruction-tuning
-     threshold?
-  3. What is the failure rate when it does work but the model is simply
-     confused (`success_valid_but_unexpected_route` in this harness's
-     terms)? That is a model-quality problem, not a plumbing problem, but it
-     still affects whether "routing via structured output" is usable
-     end-to-end.
-- **What the engine design should have regardless of the answer:** the
-  `validate.go` load-time check (output_schema required whenever routes are
-  declared) is correct and should stay — it is necessary but not sufficient,
-  since it only checks the graph definition, not runtime behavior. What is
-  still missing at the runner layer (`internal/models`, not built yet) is a
-  **runtime guard**: if the model returns content that fails to parse as the
-  schema, or parses but the enum value isn't one of the declared routes, the
-  runner needs a defined behavior rather than crashing the run — most likely
-  a bounded retry-with-repair (re-prompt with the parse error and ask again,
-  once or twice) falling through to the existing `ErrorRoute` mechanism
-  already defined in `internal/engine/graph.go` if repair also fails. That
-  fallback path should exist regardless of what real numbers eventually
-  come back, because even a 99%-reliable mechanism needs a defined behavior
-  for the 1%. If real trials later show a high raw failure rate (say,
-  double-digit percent) on the models this project actually intends to
-  support, that upgrades from "nice to have" to "required before
-  `internal/models` ships."
+- **The routing design is sound and can be trusted.** Schema-constrained
+  decoding held in 60 of 60 trials across a 3B and an 18B-class model. The
+  `validate.go` load-time rule (an `output_schema` is required whenever
+  `routes` are declared) is doing real work and should stay.
 
-## Next step
+- **The three unknowns this spike was written to close are closed:**
+  1. *Does Ollama's `/v1/chat/completions` actually enforce the schema, or
+     silently fall back to unconstrained generation?* It enforces. A silent
+     fallback would have shown up as `malformed_json` or
+     `invalid_enum_value`; neither occurred once.
+  2. *Do small models support this at all, or only above some size?*
+     `llama3.2:3b` returned a valid enum value 30 times out of 30. There is
+     no observed size threshold for the constraint itself.
+  3. *What is the confused-but-valid rate?* 9/30 on the 3B model, 1/30 on
+     the larger one. Real, and entirely a model-quality axis: every one of
+     those was a legal route the engine had to honour.
 
-Whoever has access to a real Ollama install should run the command above
-and paste the resulting per-model summaries back into this file (or a
-follow-up section), replacing this conditional recommendation with a
-verified one.
+- **Keep the repair loop, and expect it to be cold.** `repair.go` should
+  stay, because a mechanism that never failed in 60 trials still needs a
+  defined behaviour for the trial that eventually does, and a graph author
+  can write a schema stranger than the one tested here. But these numbers
+  say it is a genuine fallback rather than a hot path, so it should not be
+  tuned or elaborated on the assumption that models routinely violate their
+  schemas. They did not.
+
+- **The finding that actually changes a decision:** the risk in model
+  routing is not malformed output, it is *confidently wrong* output. The
+  engine cannot detect a valid-but-wrong route, because it is
+  indistinguishable from a correct one. Guarding against that is a graph
+  design problem (a review step, a confirmation node) rather than something
+  the runner can fix, and it argues for choosing a capable model for nodes
+  whose route decides something expensive.
+
+## Reproducing this
+
+```
+go run ./spike/structured-output \
+  -models llama3.2:3b,bench-glm-4.7-flash \
+  -trials 30 -out results.jsonl
+```
+
+Point `-base-url` at any OpenAI-compatible endpoint. The number that matters
+is "valid enum value returned"; anything under 100% is a real failure the
+routing design has to account for, and the categorized counts underneath say
+which kind.
