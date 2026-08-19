@@ -60,11 +60,64 @@ func OpenSQLiteRecorder(path string) (*SQLiteRecorder, error) {
 		db.Close()
 		return nil, fmt.Errorf("creating schema: %w", err)
 	}
+	if err := migrateColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrating schema: %w", err)
+	}
 	return &SQLiteRecorder{db: db}, nil
 }
 
 // Close releases the underlying database.
 func (r *SQLiteRecorder) Close() error { return r.db.Close() }
+
+// migrateColumns adds columns a later version of the schema introduced, so
+// a database written before abandoned asks were representable still works.
+// CREATE TABLE IF NOT EXISTS does nothing to a table that already exists,
+// so a new column needs its own step, guarded on whether it is already
+// there. Without it such a store opens without complaint and then fails
+// every Record, which is the whole file's worth of spans lost.
+func migrateColumns(db *sql.DB) error {
+	have, err := existingColumns(db, "tool_spans")
+	if err != nil {
+		return err
+	}
+	added := []struct{ name, decl string }{
+		{"abandoned", "INTEGER NOT NULL DEFAULT 0"},
+		{"waited_ns", "INTEGER"},
+	}
+	for _, c := range added {
+		if have[c.name] {
+			continue
+		}
+		if _, err := db.Exec(fmt.Sprintf(
+			`ALTER TABLE tool_spans ADD COLUMN %s %s`, c.name, c.decl)); err != nil {
+			return fmt.Errorf("adding column %q: %w", c.name, err)
+		}
+	}
+	return nil
+}
+
+func existingColumns(db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	have := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, ctype      string
+			dflt             any
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		have[name] = true
+	}
+	return have, rows.Err()
+}
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS tool_spans (
@@ -77,6 +130,8 @@ CREATE TABLE IF NOT EXISTS tool_spans (
 	rule           TEXT,
 	ask_approved   INTEGER,
 	ask_latency_ns INTEGER,
+	abandoned      INTEGER NOT NULL DEFAULT 0,
+	waited_ns      INTEGER,
 	PRIMARY KEY (session_id, seq)
 );
 `
@@ -124,11 +179,18 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 		askLatency = sql.NullInt64{Int64: int64(stored.Ask.Latency), Valid: true}
 	}
 
+	abandoned := 0
+	var waited sql.NullInt64
+	if stored.Abandoned {
+		abandoned = 1
+		waited = sql.NullInt64{Int64: int64(stored.Waited), Valid: true}
+	}
+
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		stored.SessionID, stored.Seq, stored.Time.UnixNano(), stored.Tool, stored.Surface,
-		int(stored.Verdict), rule, askApproved, askLatency); err != nil {
+		int(stored.Verdict), rule, askApproved, askLatency, abandoned, waited); err != nil {
 		return Span{}, err
 	}
 
