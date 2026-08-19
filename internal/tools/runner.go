@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -60,12 +59,16 @@ type ToolRunner struct {
 	Recorder observability.Recorder
 }
 
-var _ engine.Runner = (*ToolRunner)(nil)
+var (
+	_ engine.Runner  = (*ToolRunner)(nil)
+	_ engine.Resumer = (*ToolRunner)(nil)
+)
 
 // parkedAsk is what dispatch hands the engine to keep for it while a
 // person decides, and reads back on resume. It travels as
 // engine.Result.ParkPayload, which the engine stores verbatim and never
-// decodes, so this package owns the encoding.
+// looks inside, so this package owns what is in it even though
+// engine.ParkFor and engine.AnswerPayload do the encoding.
 //
 // The rule is carried as its canonical string rather than as the struct,
 // because permissions.Rule keeps its original text in an unexported field
@@ -103,8 +106,7 @@ func NewToolRunner(tools *Registry, rules permissions.RuleSet, rec observability
 // carrying a parkedAsk payload, the engine's bridge (see
 // engine.Result.Park and engine.Answer) into the same Approve-resumable
 // state a human node produces. The span for that call is recorded later,
-// from the second call to Run that carries the resolved engine.Answer,
-// which is the first point a real AskOutcome exists.
+// from Resume, which is the first point a real AskOutcome exists.
 //
 // The permission check happens once, here, and is never repeated on
 // resume. Re-evaluating against a rule set that changed while the question
@@ -112,25 +114,13 @@ func NewToolRunner(tools *Registry, rules permissions.RuleSet, rec observability
 // one the person was asked about, or quietly overrule their explicit
 // answer.
 func (tr *ToolRunner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engine.Result, error) {
-	if n.Kind != engine.KindTool || n.Tool == nil {
-		return engine.Result{}, fmt.Errorf("tools: node %q is not a tool node", n.ID)
+	tool, args, surface, err := tr.prepare(n, s)
+	if err != nil {
+		return engine.Result{}, err
 	}
-	tool, ok := tr.Tools.Get(n.Tool.Tool)
-	if !ok {
-		return engine.Result{}, fmt.Errorf("tools: no tool registered as %q (node %q)", n.Tool.Tool, n.ID)
-	}
-
-	args := resolveArgs(n.Tool.Args, s)
-	surface := tool.Surface(args)
-	call := permissions.ToolCall{Tool: tool.Name, Surface: surface}
-
 	threadID, _ := engine.ThreadID(ctx)
 
-	if answer, ok := engine.AnswerFromContext(ctx); ok {
-		return tr.resume(ctx, tool, args, call, threadID, n.ID, answer)
-	}
-
-	decision := permissions.Evaluate(tr.Rules, call)
+	decision := permissions.Evaluate(tr.Rules, permissions.ToolCall{Tool: tool.Name, Surface: surface})
 	switch decision.Verdict {
 	case permissions.VerdictAllow:
 		writes, err := tool.Handler(ctx, args)
@@ -161,52 +151,60 @@ func (tr *ToolRunner) Run(ctx context.Context, n *engine.Node, s *engine.State) 
 		return engine.Result{}, &DeniedError{Tool: tool.Name, Surface: surface, Rule: decision.Rule, Reason: decision.Reason}
 
 	case permissions.VerdictAsk:
-		payload, err := json.Marshal(parkedAsk{Rule: ruleText(decision.Rule)})
-		if err != nil {
-			return engine.Result{}, fmt.Errorf("tools: %q: encoding the parked ask: %w", tool.Name, err)
-		}
-		return engine.Result{Park: true, ParkPayload: payload}, nil
+		return engine.ParkFor(parkedAsk{Rule: ruleText(decision.Rule)})
 
 	default:
 		return engine.Result{}, fmt.Errorf("tools: %q: unknown verdict %v", tool.Name, decision.Verdict)
 	}
 }
 
-// resume finishes a call that previously parked on an Ask verdict, now
-// that answer carries a person's decision. It is the only place an
+// Resume implements engine.Resumer, finishing a call that previously parked
+// on an Ask verdict now that a person has decided. It is the only place an
 // Ask-verdict span is recorded, since it is the first point Latency and
 // Approved both exist.
 //
-// Everything it needs comes off answer: the rule out of the payload Run
-// parked with, and the wait out of the engine's own checkpoint timestamps.
-// Neither is re-derived here. Reading the clock now would time the resume
-// rather than the person, and re-evaluating the rules would answer a
-// different question from the one that was asked.
-func (tr *ToolRunner) resume(ctx context.Context, tool Tool, args map[string]any, call permissions.ToolCall, threadID, node string, answer engine.Answer) (engine.Result, error) {
-	rule, err := parkedRule(answer.Payload)
+// The call itself is rebuilt from n and s the way Run built it, because the
+// process resuming may not be the one that parked (see engine.Runner).
+// Everything else comes off a: the rule out of the payload Run parked with,
+// and the wait out of the engine's own checkpoint timestamps. Neither is
+// re-derived here. Reading the clock now would time the resume rather than
+// the person, and re-evaluating the rules would answer a different question
+// from the one that was asked.
+func (tr *ToolRunner) Resume(ctx context.Context, n *engine.Node, s *engine.State, a engine.Answer) (engine.Result, error) {
+	tool, args, surface, err := tr.prepare(n, s)
 	if err != nil {
-		return engine.Result{}, fmt.Errorf("tools: node %q resumed on thread %q: %w", node, threadID, err)
+		return engine.Result{}, err
+	}
+	threadID, _ := engine.ThreadID(ctx)
+
+	parked, err := engine.AnswerPayload[parkedAsk](a)
+	if err != nil {
+		return engine.Result{}, err
+	}
+	rule, err := parkedRule(parked)
+	if err != nil {
+		return engine.Result{}, fmt.Errorf("tools: node %q: %w", n.ID, err)
 	}
 
 	var approved bool
-	switch answer.Route {
+	switch a.Route {
 	case RouteApprove:
 		approved = true
 	case RouteDeny:
 		approved = false
 	default:
-		return engine.Result{}, fmt.Errorf("tools: node %q resumed with route %q, want %q or %q", node, answer.Route, RouteApprove, RouteDeny)
+		return engine.Result{}, fmt.Errorf("tools: node %q resumed with route %q, want %q or %q", n.ID, a.Route, RouteApprove, RouteDeny)
 	}
 
 	span := observability.Span{
 		SessionID: threadID,
 		Tool:      tool.Name,
-		Surface:   call.Surface,
+		Surface:   surface,
 		Verdict:   permissions.VerdictAsk,
 		Rule:      rule,
 		Ask: &observability.AskOutcome{
 			Approved: approved,
-			Latency:  answer.Waited,
+			Latency:  a.Waited,
 		},
 	}
 
@@ -214,7 +212,7 @@ func (tr *ToolRunner) resume(ctx context.Context, tool Tool, args map[string]any
 		if recErr := tr.record(ctx, span); recErr != nil {
 			return engine.Result{}, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 		}
-		return engine.Result{}, &DeniedError{Tool: tool.Name, Surface: call.Surface, Rule: rule, Reason: "denied by the person asked"}
+		return engine.Result{}, &DeniedError{Tool: tool.Name, Surface: surface, Rule: rule, Reason: "denied by the person asked"}
 	}
 
 	writes, err := tool.Handler(ctx, args)
@@ -245,19 +243,13 @@ func ruleText(r *permissions.Rule) string {
 
 // parkedRule recovers the rule dispatch parked with.
 //
-// A payload that is missing or will not decode is a bug in the engine or
-// in this package rather than a person's doing, so it fails the call
-// loudly instead of proceeding with an unknown rule. A resume that has
-// lost track of what it was asking about would record a span the
-// permission advisor reads as fact.
-func parkedRule(payload []byte) (*permissions.Rule, error) {
-	if len(payload) == 0 {
-		return nil, errors.New("no park payload came back with the answer, so the rule that raised the ask is unknown")
-	}
-	var parked parkedAsk
-	if err := json.Unmarshal(payload, &parked); err != nil {
-		return nil, fmt.Errorf("decoding the park payload: %w", err)
-	}
+// An empty rule is the default Ask having applied with nothing configured
+// to name, and comes back nil for the reason ruleText carried it as empty.
+// One that no longer parses is a bug in this package rather than a person's
+// doing, so it fails the call loudly instead of proceeding with an unknown
+// rule: a resume that has lost track of what it was asking about would
+// record a span the permission advisor reads as fact.
+func parkedRule(parked parkedAsk) (*permissions.Rule, error) {
 	if parked.Rule == "" {
 		return nil, nil
 	}
@@ -266,6 +258,22 @@ func parkedRule(payload []byte) (*permissions.Rule, error) {
 		return nil, fmt.Errorf("the parked rule %q no longer parses: %w", parked.Rule, err)
 	}
 	return &rule, nil
+}
+
+// prepare rebuilds everything a dispatch needs from the node and the state
+// alone. Run and Resume both start here, and neither may carry anything
+// between them in memory, because the process that answers an ask may not
+// be the one that raised it (see engine.Runner).
+func (tr *ToolRunner) prepare(n *engine.Node, s *engine.State) (Tool, map[string]any, string, error) {
+	if n.Kind != engine.KindTool || n.Tool == nil {
+		return Tool{}, nil, "", fmt.Errorf("tools: node %q is not a tool node", n.ID)
+	}
+	tool, ok := tr.Tools.Get(n.Tool.Tool)
+	if !ok {
+		return Tool{}, nil, "", fmt.Errorf("tools: no tool registered as %q (node %q)", n.Tool.Tool, n.ID)
+	}
+	args := resolveArgs(n.Tool.Args, s)
+	return tool, args, tool.Surface(args), nil
 }
 
 // resolveArgs turns a ToolNode's Args (parameter name to channel name) into
