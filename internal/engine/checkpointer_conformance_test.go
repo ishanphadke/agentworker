@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -605,6 +606,173 @@ func TestSQLiteSurvivesReopening(t *testing.T) {
 	if got.Node != "work" || len(got.Next) != 1 {
 		t.Errorf("metadata lost across reopen: %+v", got)
 	}
+}
+
+// Answer has to survive a checkpoint round trip the same way Settled,
+// Fired, and Abandoned do: Approve sets it for a non-human park, and the
+// step that resumes the node depends on reading back exactly what was
+// stored, including after a crash between the two calls.
+func TestCheckpointerRoundTripsAnswer(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Save(ctx, &Checkpoint{
+			ThreadID: "t1",
+			Status:   StatusRunning,
+			State:    NewState(nil),
+			Next:     []string{"guarded"},
+			Answer:   &Answer{Node: "guarded", Route: "approve", Writes: Writes{"note": "ok"}},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.Answer == nil {
+			t.Fatal("Answer was not stored")
+		}
+		if got.Answer.Node != "guarded" || got.Answer.Route != "approve" {
+			t.Errorf("Answer = %+v, want node guarded route approve", got.Answer)
+		}
+		if got.Answer.Writes["note"] != "ok" {
+			t.Errorf("Answer.Writes = %v, want note: ok", got.Answer.Writes)
+		}
+	})
+}
+
+// A checkpoint saved with no Answer must come back with none, not an
+// empty-but-non-nil struct: step's cur.Answer != nil check is what tells it
+// whether a resume is in progress at all.
+func TestCheckpointerAnswerDefaultsToNil(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning, State: NewState(nil)}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.Answer != nil {
+			t.Errorf("Answer = %+v, want nil", got.Answer)
+		}
+	})
+}
+
+// ParkPayload has to survive the round trip for a sharper reason than
+// Answer does. It is the Runner's only record of a call a person may not
+// answer until a later process, so a store that loses it does not degrade
+// the resumed call, it fails it outright.
+func TestCheckpointerRoundTripsParkPayload(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		payload := json.RawMessage(`{"rule":"shell(rm *)"}`)
+		if _, err := cp.Save(ctx, &Checkpoint{
+			ThreadID:    "t1",
+			Status:      StatusAwaitingApproval,
+			Node:        "guarded",
+			State:       NewState(nil),
+			Next:        []string{"guarded"},
+			ParkPayload: payload,
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if string(got.ParkPayload) != string(payload) {
+			t.Errorf("ParkPayload = %s, want %s", got.ParkPayload, payload)
+		}
+	})
+}
+
+// A checkpoint that never parked has to come back with no payload at all,
+// not with the four bytes "null". A Runner reads a missing payload as a
+// bug in the engine and fails loudly, so a store that invents one turns
+// that into a silent wrong answer instead.
+func TestCheckpointerParkPayloadDefaultsToNil(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "t1", Status: StatusRunning, State: NewState(nil)}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.ParkPayload != nil {
+			t.Errorf("ParkPayload = %s, want nil", got.ParkPayload)
+		}
+	})
+}
+
+// The payload and the wait travel back to the Runner inside the Answer,
+// not beside it, so they need their own round trip. Waited especially:
+// pricing an ask from durable timestamps is the whole reason a restart
+// during the wait still reports a real latency.
+func TestCheckpointerRoundTripsAnswerPayloadAndWait(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Save(ctx, &Checkpoint{
+			ThreadID: "t1",
+			Status:   StatusRunning,
+			State:    NewState(nil),
+			Next:     []string{"guarded"},
+			Answer: &Answer{
+				Node:    "guarded",
+				Route:   "approve",
+				Payload: json.RawMessage(`{"rule":"shell(rm *)"}`),
+				Waited:  90 * time.Minute,
+			},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.Answer == nil {
+			t.Fatal("Answer was not stored")
+		}
+		if string(got.Answer.Payload) != `{"rule":"shell(rm *)"}` {
+			t.Errorf("Answer.Payload = %s, want the rule the ask parked with", got.Answer.Payload)
+		}
+		if got.Answer.Waited != 90*time.Minute {
+			t.Errorf("Answer.Waited = %v, want 90m", got.Answer.Waited)
+		}
+	})
+}
+
+// An Answer for a park whose Runner kept nothing has to come back with a
+// nil Payload, the same way a checkpoint's own ParkPayload does. The two
+// stores encode it differently, so this is exactly the sort of divergence
+// the shared suite exists to catch.
+func TestCheckpointerAnswerPayloadDefaultsToNil(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Save(ctx, &Checkpoint{
+			ThreadID: "t1",
+			Status:   StatusRunning,
+			State:    NewState(nil),
+			Answer:   &Answer{Node: "guarded", Route: "approve"},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.Answer == nil {
+			t.Fatal("Answer was not stored")
+		}
+		if got.Answer.Payload != nil {
+			t.Errorf("Answer.Payload = %s, want nil", got.Answer.Payload)
+		}
+	})
 }
 
 // A join partway through an unbalanced fork has to survive a checkpoint
