@@ -57,6 +57,54 @@ func TestSpanValidate(t *testing.T) {
 			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAllow, Ask: &AskOutcome{}},
 			wantErr: true,
 		},
+		{
+			name: "well formed abandoned ask on a tool call",
+			span: Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Abandoned: true, Waited: time.Hour},
+		},
+		{
+			name: "well formed abandoned ask with no tool call, an authored human review node timing out",
+			span: Span{SessionID: "s1", Verdict: permissions.VerdictAsk, Abandoned: true, Waited: 72 * time.Hour},
+		},
+		{
+			name:    "abandoned ask also carrying an answered outcome",
+			span:    Span{SessionID: "s1", Verdict: permissions.VerdictAsk, Abandoned: true, Ask: &AskOutcome{Approved: true}},
+			wantErr: true,
+		},
+		{
+			name:    "abandoned true on a verdict other than ask",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAllow, Abandoned: true},
+			wantErr: true,
+		},
+		{
+			name:    "abandoned true on a deny verdict with no tool name either",
+			span:    Span{SessionID: "s1", Verdict: permissions.VerdictDeny, Abandoned: true},
+			wantErr: true,
+		},
+		{
+			name:    "unanswered, un-abandoned ask still requires a tool name",
+			span:    Span{SessionID: "s1", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true}},
+			wantErr: true,
+		},
+		{
+			name:    "abandoned ask recording no wait at all",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Abandoned: true},
+			wantErr: true,
+		},
+		{
+			name:    "answered ask carrying a wait as well as its latency",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Latency: time.Second}, Waited: time.Hour},
+			wantErr: true,
+		},
+		{
+			name:    "allow verdict carrying a wait",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAllow, Waited: time.Hour},
+			wantErr: true,
+		},
+		{
+			name:    "abandoned ask with a surface but no tool name",
+			span:    Span{SessionID: "s1", Surface: "rm -rf /", Verdict: permissions.VerdictAsk, Abandoned: true, Waited: time.Hour},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
