@@ -57,6 +57,23 @@ func (r *scriptRunner) count(id string) int {
 	return r.calls[id]
 }
 
+// parkRunner is a stub that parks on one call and finishes on the answer
+// that follows, which is the shape Result.Park exists for. Run and Resume
+// are separate functions here for the same reason they are separate methods
+// on the interface: a test that wants one is not silently given the other.
+type parkRunner struct {
+	run    func(ctx context.Context, n *Node, s *State) (Result, error)
+	resume func(ctx context.Context, n *Node, s *State, a Answer) (Result, error)
+}
+
+func (p parkRunner) Run(ctx context.Context, n *Node, s *State) (Result, error) {
+	return p.run(ctx, n, s)
+}
+
+func (p parkRunner) Resume(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+	return p.resume(ctx, n, s, a)
+}
+
 func mustGraph(t *testing.T, def string) *Graph {
 	t.Helper()
 	g, err := Load([]byte(def), nil)
@@ -589,19 +606,20 @@ edges:
     done: after
 `
 	var afterRuns int
-	run := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
-		switch n.ID {
-		case "guarded":
-			if answer, ok := AnswerFromContext(ctx); ok {
-				return Result{Route: "done", Writes: Writes{"outcome": answer.Route}}, nil
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			switch n.ID {
+			case "guarded":
+				return Result{Park: true}, nil
+			case "after":
+				afterRuns++
 			}
-			return Result{Park: true}, nil
-		case "after":
-			afterRuns++
 			return Result{}, nil
-		}
-		return Result{}, nil
-	})
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			return Result{Route: "done", Writes: Writes{"outcome": a.Route}}, nil
+		},
+	}
 
 	e, _ := newExec(t, def, run)
 	parked, err := e.Run(context.Background(), "t1")
@@ -643,6 +661,109 @@ edges:
 	}
 }
 
+// A park is a promise that someone can finish the call later, and only the
+// Runner that raised it can. One that cannot resume would write a
+// checkpoint waiting for a person whose answer nothing could act on, so the
+// park is refused where it appears, before any person is asked.
+func TestParkFromARunnerThatCannotResumeIsRefused(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: guarded
+nodes:
+  guarded: { kind: tool, tool: risky }
+`
+	run := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		return Result{Park: true}, nil
+	})
+
+	e, cp := newExec(t, def, run)
+	final, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("a runner that parks without implementing Resumer should be refused, not parked on")
+	}
+	if !strings.Contains(err.Error(), "guarded") || !strings.Contains(err.Error(), "Resumer") {
+		t.Errorf("error should name the node and what it is missing, got: %v", err)
+	}
+	if final.Status != StatusFailed {
+		t.Errorf("status = %v, want failed: nobody could ever answer this park", final.Status)
+	}
+
+	stored, err := cp.Latest(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if stored.Status == StatusAwaitingApproval {
+		t.Error("an unanswerable park reached the inbox anyway")
+	}
+}
+
+// The answer reaches the Runner as an argument to a method it had to write,
+// rather than as a value hidden in the context of an ordinary Run that a
+// Runner can forget to look for. The resuming super-step must therefore
+// call Resume and not Run at all, and hand it the payload the park carried.
+func TestAParkResumesThroughResumeRatherThanRun(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: guarded
+state:
+  outcome: string
+nodes:
+  guarded: { kind: tool, tool: risky }
+`
+	var runs, resumes int
+	var got Answer
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			runs++
+			return ParkFor(parkedQuestion{Rule: "risky(*)"})
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			resumes++
+			got = a
+			return Result{Writes: Writes{"outcome": a.Route}}, nil
+		},
+	}
+
+	ctx := context.Background()
+	e, _ := newExec(t, def, run)
+	if _, err := e.Run(ctx, "t1"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if runs != 1 || resumes != 0 {
+		t.Fatalf("before the answer: %d runs and %d resumes, want 1 and 0", runs, resumes)
+	}
+
+	if _, err := e.Approve(ctx, "t1", "approve", nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	final, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run after approval: %v", err)
+	}
+
+	if runs != 1 {
+		t.Errorf("Run was called %d times, want 1: the resuming step goes to Resume instead", runs)
+	}
+	if resumes != 1 {
+		t.Errorf("Resume was called %d times, want 1", resumes)
+	}
+	if got.Route != "approve" || got.Node != "guarded" {
+		t.Errorf("Resume got %+v, want the answer for guarded", got)
+	}
+	question, err := AnswerPayload[parkedQuestion](got)
+	if err != nil {
+		t.Fatalf("AnswerPayload: %v", err)
+	}
+	if question.Rule != "risky(*)" {
+		t.Errorf("payload rule = %q, want what the park carried", question.Rule)
+	}
+	if v, _ := final.State.Get("outcome"); v != "approve" {
+		t.Errorf("outcome = %v, want the resumed answer's route", v)
+	}
+}
+
 // A Result.Park cycle has to produce two checkpoints with two different
 // times. Both park and Approve's non-human branch build their checkpoint
 // from Clone, which copies CreatedAt, and both stores only stamp the field
@@ -658,12 +779,14 @@ entry: guarded
 nodes:
   guarded: { kind: tool, tool: risky }
 `
-	run := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
-		if _, ok := AnswerFromContext(ctx); ok {
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			return Result{Park: true}, nil
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
 			return Result{}, nil
-		}
-		return Result{Park: true}, nil
-	})
+		},
+	}
 
 	e, cp := newExec(t, def, run)
 	ctx := context.Background()
@@ -1194,20 +1317,22 @@ edges:
     done: after
 `
 	var resumes int
-	run := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
-		if n.ID != "guarded" {
-			return Result{}, nil
-		}
-		if _, ok := AnswerFromContext(ctx); !ok {
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			if n.ID != "guarded" {
+				return Result{}, nil
+			}
 			return Result{Park: true}, nil
-		}
-		resumes++
-		// The first answer is not enough for this node, so it asks again.
-		if resumes == 1 {
-			return Result{Park: true}, nil
-		}
-		return Result{Route: "done"}, nil
-	})
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			resumes++
+			// The first answer is not enough for this node, so it asks again.
+			if resumes == 1 {
+				return Result{Park: true}, nil
+			}
+			return Result{Route: "done"}, nil
+		},
+	}
 
 	ctx := context.Background()
 	e, cp := newExec(t, def, run)
