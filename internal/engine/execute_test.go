@@ -565,7 +565,7 @@ edges:
 		t.Fatalf("a parked run should stay parked, got %v, %v", again.Status, err)
 	}
 
-	if _, err := e.Approve(context.Background(), "t1", "ok", Writes{"verdict": "approved"}); err != nil {
+	if _, err := e.Approve(context.Background(), "t1", parked.Seq, "ok", Writes{"verdict": "approved"}); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 
@@ -642,7 +642,7 @@ edges:
 		t.Fatalf("a parked run should stay parked, got %v, %v", again.Status, err)
 	}
 
-	if _, err := e.Approve(context.Background(), "t1", "approve", nil); err != nil {
+	if _, err := e.Approve(context.Background(), "t1", parked.Seq, "approve", nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 
@@ -728,14 +728,15 @@ nodes:
 
 	ctx := context.Background()
 	e, _ := newExec(t, def, run)
-	if _, err := e.Run(ctx, "t1"); err != nil {
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	if runs != 1 || resumes != 0 {
 		t.Fatalf("before the answer: %d runs and %d resumes, want 1 and 0", runs, resumes)
 	}
 
-	if _, err := e.Approve(ctx, "t1", "approve", nil); err != nil {
+	if _, err := e.Approve(ctx, "t1", parked.Seq, "approve", nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 	final, err := e.Run(ctx, "t1")
@@ -809,7 +810,7 @@ nodes:
 	// clock too coarse to see one.
 	time.Sleep(2 * time.Millisecond)
 
-	approved, err := e.Approve(ctx, "t1", "approve", nil)
+	approved, err := e.Approve(ctx, "t1", parked.Seq, "approve", nil)
 	if err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
@@ -838,13 +839,81 @@ nodes:
 	}
 }
 
+// The sequence in agentworker-oiu: a thread parks on one question, that
+// question resolves, and the thread later parks on a different one. An
+// answer to the first, replayed from a control that outlived it, must not
+// authorize the second. An asynchronous channel keeps its messages around
+// and people answer late, so this is ordinary rather than exotic, and it
+// lands on the path meant to gate dangerous calls.
+func TestApproveRefusesAnAnswerReplayedAgainstALaterQuestion(t *testing.T) {
+	const def = `
+version: v1
+name: two_asks
+entry: spend
+nodes:
+  spend:   { kind: human, prompt: Approve the spend? , routes: [ok] }
+  command: { kind: human, prompt: Run the shell command? , routes: [ok, no] }
+  shell:   { kind: function, fn: shell }
+  skipped: { kind: function, fn: noop }
+edges:
+  spend:
+    ok: command
+  command:
+    ok: shell
+    no: skipped
+`
+	r := newRunner()
+	e, cp := newExec(t, def, r)
+	ctx := context.Background()
+
+	spend, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if spend.Node != "spend" || spend.Status != StatusAwaitingApproval {
+		t.Fatalf("parked at %q as %v, want spend awaiting_approval", spend.Node, spend.Status)
+	}
+
+	if _, err := e.Approve(ctx, "t1", spend.Seq, "ok", nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	command, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run after the first answer: %v", err)
+	}
+	if command.Node != "command" || command.Status != StatusAwaitingApproval {
+		t.Fatalf("parked at %q as %v, want command awaiting_approval", command.Node, command.Status)
+	}
+
+	// Someone goes back to the first message and taps Approve.
+	if _, err := e.Approve(ctx, "t1", spend.Seq, "ok", nil); err == nil {
+		t.Fatal("the answer to spend was replayed and accepted, so it authorized command instead")
+	} else if !strings.Contains(err.Error(), "stale") {
+		t.Errorf("error should say the answer is stale, got: %v", err)
+	}
+
+	still, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if still.Seq != command.Seq || still.Status != StatusAwaitingApproval {
+		t.Errorf("the thread moved to checkpoint %d as %v, want it still parked at %d awaiting_approval",
+			still.Seq, still.Status, command.Seq)
+	}
+	if r.count("shell") != 0 {
+		t.Errorf("shell ran %d times: a stale approval authorized a call it was never shown for", r.count("shell"))
+	}
+}
+
 func TestApproveRejectsARunThatIsNotWaiting(t *testing.T) {
 	r := newRunner()
 	e, _ := newExec(t, linearGraph, r)
-	if _, err := e.Run(context.Background(), "t1"); err != nil {
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	_, err := e.Approve(context.Background(), "t1", "", nil)
+	_, err = e.Approve(context.Background(), "t1", final.Seq, "", nil)
 	if err == nil || !strings.Contains(err.Error(), "not waiting for approval") {
 		t.Errorf("approving a finished run should be refused, got: %v", err)
 	}
@@ -1336,10 +1405,11 @@ edges:
 
 	ctx := context.Background()
 	e, cp := newExec(t, def, run)
-	if _, err := e.Run(ctx, "t1"); err != nil {
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if _, err := e.Approve(ctx, "t1", "approve", nil); err != nil {
+	if _, err := e.Approve(ctx, "t1", parked.Seq, "approve", nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 

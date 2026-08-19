@@ -235,7 +235,7 @@ func TestDispatchAskParksThenApproveRunsToolAndRecordsAskSpan(t *testing.T) {
 		t.Error("a span was recorded before the ask resolved")
 	}
 
-	if _, err := e.Approve(context.Background(), "t1", RouteApprove, nil); err != nil {
+	if _, err := e.Approve(context.Background(), "t1", parked.Seq, RouteApprove, nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 
@@ -305,10 +305,11 @@ edges:
 	e := &engine.Executor{Graph: g, Runner: tr, Checkpointer: cp}
 	seedText(t, cp, "t1", "hello")
 
-	if _, err := e.Run(context.Background(), "t1"); err != nil {
+	parked, err := e.Run(context.Background(), "t1")
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if _, err := e.Approve(context.Background(), "t1", RouteDeny, nil); err != nil {
+	if _, err := e.Approve(context.Background(), "t1", parked.Seq, RouteDeny, nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 
@@ -350,10 +351,11 @@ func TestDispatchResumeRejectsAnUnrecognizedRoute(t *testing.T) {
 	e, cp := newExecutor(t, uppercaseGraph, tr)
 	seedText(t, cp, "t1", "hello")
 
-	if _, err := e.Run(context.Background(), "t1"); err != nil {
+	parked, err := e.Run(context.Background(), "t1")
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if _, err := e.Approve(context.Background(), "t1", "maybe", nil); err != nil {
+	if _, err := e.Approve(context.Background(), "t1", parked.Seq, "maybe", nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 
@@ -387,10 +389,11 @@ func TestDispatchAskParksThenApproveRecordsThroughRealSQLiteRecorder(t *testing.
 	e, cp := newExecutor(t, uppercaseGraph, tr)
 	seedText(t, cp, "t1", "hello")
 
-	if _, err := e.Run(context.Background(), "t1"); err != nil {
+	parked, err := e.Run(context.Background(), "t1")
+	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if _, err := e.Approve(context.Background(), "t1", RouteApprove, nil); err != nil {
+	if _, err := e.Approve(context.Background(), "t1", parked.Seq, RouteApprove, nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 	final, err := e.Run(context.Background(), "t1")
@@ -541,7 +544,7 @@ func TestDispatchAskResumesThroughAFreshToolRunnerAndApproves(t *testing.T) {
 	t.Cleanup(func() { second.Close() })
 
 	e := executorOver(t, uppercaseGraph, freshRunner(t, rules, rec), second)
-	answered, err := e.Approve(ctx, "t1", RouteApprove, nil)
+	answered, err := e.Approve(ctx, "t1", parked.Seq, RouteApprove, nil)
 	if err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
@@ -614,7 +617,7 @@ func TestDispatchAskResumesThroughAFreshToolRunnerAndDenies(t *testing.T) {
 	t.Cleanup(func() { second.Close() })
 
 	e := executorOver(t, uppercaseWithFallbackGraph, freshRunner(t, rules, rec), second)
-	answered, err := e.Approve(ctx, "t1", RouteDeny, nil)
+	answered, err := e.Approve(ctx, "t1", parked.Seq, RouteDeny, nil)
 	if err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
@@ -685,7 +688,7 @@ func TestDispatchAskWithNoMatchingRuleResumesToANilRule(t *testing.T) {
 	t.Cleanup(func() { second.Close() })
 
 	e := executorOver(t, uppercaseGraph, freshRunner(t, permissions.RuleSet{}, rec), second)
-	if _, err := e.Approve(ctx, "t1", RouteApprove, nil); err != nil {
+	if _, err := e.Approve(ctx, "t1", parked.Seq, RouteApprove, nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 	if _, err := e.Run(ctx, "t1"); err != nil {
@@ -723,10 +726,11 @@ func TestDispatchResumeWithoutAPayloadFailsLoudly(t *testing.T) {
 		t.Fatalf("Latest: %v", err)
 	}
 	parked.ParkPayload = nil
-	if _, err := cp.Save(ctx, parked); err != nil {
+	cleared, err := cp.Save(ctx, parked)
+	if err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	if _, err := e.Approve(ctx, "t1", RouteApprove, nil); err != nil {
+	if _, err := e.Approve(ctx, "t1", cleared.Seq, RouteApprove, nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 
