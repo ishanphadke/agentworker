@@ -253,7 +253,7 @@ func TestValidSamplesReachATerminalState(t *testing.T) {
 				if n, ok := g.Node(final.Node); ok && len(n.Routes) > 0 {
 					route = n.Routes[0]
 				}
-				if _, err := e.Approve(context.Background(), "sample", route, nil); err != nil {
+				if _, err := e.Approve(context.Background(), "sample", final.Seq, route, nil); err != nil {
 					t.Fatalf("Approve at %q: %v", final.Node, err)
 				}
 				final, err = e.Run(context.Background(), "sample")
