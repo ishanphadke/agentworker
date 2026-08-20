@@ -206,9 +206,16 @@ func validateModelIO(n Node, channels map[string]bool, errs *[]error) {
 
 	// A schema whose values are mapped nowhere would leave the node
 	// writing nothing and the run reporting success, which hides the
-	// mistake better than the crash this replaces.
-	if n.Model.OutputSchema != nil && len(n.Model.Outputs) == 0 {
-		add("node %q declares an output_schema but no outputs, so nothing it produces would be stored", n.ID)
+	// mistake better than the crash this replaces. Omitting outputs is
+	// what that mistake looks like, so it is the case this rejects.
+	//
+	// An empty outputs says something different and is allowed: a node
+	// that only chooses a branch stores nothing on purpose, which is what
+	// the route property being independent of writes makes possible. The
+	// two are distinguishable because an absent mapping parses to a nil
+	// map and an empty one does not, so an author says which they mean.
+	if n.Model.OutputSchema != nil && n.Model.Outputs == nil {
+		add("node %q declares an output_schema but no outputs, so nothing it produces would be stored: map a property to a channel, or write outputs: {} for a node that only routes", n.ID)
 		return
 	}
 	if len(n.Model.Outputs) == 0 {

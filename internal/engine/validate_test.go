@@ -774,3 +774,41 @@ nodes:
 		t.Errorf("error should explain why, got: %v", err)
 	}
 }
+
+// A model node that only chooses a branch stores nothing on purpose. The
+// route property is independent of writes, so requiring a mapping here
+// would force an author to declare a channel they do not want in order to
+// express a decision they do. An omitted outputs is still the mistake the
+// rule exists to catch, and the two are told apart by an absent mapping
+// parsing to a nil map where an empty one does not.
+func TestValidateAcceptsAModelNodeThatOnlyRoutes(t *testing.T) {
+	const def = `
+version: v1
+name: routing_only
+entry: triage
+state:
+  ticket: string
+nodes:
+  triage:
+    kind: model
+    model: fast
+    prompt: Which queue?
+    inputs: { ticket: ticket }
+    output_schema:
+      type: object
+      properties:
+        queue: { type: string, enum: [billing, technical] }
+      required: [queue]
+    outputs: {}
+    routes: [billing, technical]
+  billing:   { kind: function, fn: noop }
+  technical: { kind: function, fn: noop }
+edges:
+  triage:
+    billing: billing
+    technical: technical
+`
+	if _, err := Load([]byte(def), nil); err != nil {
+		t.Fatalf("a model node that only routes was rejected: %v", err)
+	}
+}
