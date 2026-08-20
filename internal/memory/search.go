@@ -1,0 +1,568 @@
+package memory
+
+// Search over the records tier, per issue #68: Dolt FULLTEXT for keyword
+// search and Dolt vectors for semantic search, both from day one.
+//
+// # What the embedded driver actually supports, verified
+//
+// Every claim here was tested against dolthub/driver/v2 in this repo, not
+// taken from the docs.
+//
+//   - FULLTEXT works on the read path: an inline FULLTEXT KEY,
+//     MATCH...AGAINST with placeholders, AS OF 'HEAD', and on run
+//     branches. Two quirks. A multi-term query returns one row per
+//     matched term, and deduplicating with GROUP BY plus MAX trips a data
+//     race in the engine's parallel aggregation, so SearchKeyword
+//     collapses the duplicates in Go instead.
+//   - FULLTEXT does NOT reliably survive a three-way merge. Dolt's merge
+//     skips modified pseudo-index tables and relies on a rebuild pass,
+//     but the rebuild only fires when the merged records table differs
+//     from BOTH sides. When the merge result equals theirs exactly, which
+//     is any merge whose records contribution is one-sided while the
+//     group moved for another reason, the group keeps its stale pseudo
+//     tables and MATCH silently returns nothing. Reproduced empirically;
+//     the mechanism is the TableModified skip in dolt's merge.go against
+//     the theirsChanged gate in fulltext_rebuild.go. The store therefore
+//     rebuilds the index after every merge, see rebuildFulltext.
+//   - The VECTOR(N) column type works: the engine itself rejects an
+//     insert whose dimension disagrees with the column, NULL is legal,
+//     VEC_DISTANCE_L2_SQUARED orders correctly, and vector data survives
+//     branch and merge like any other column.
+//   - A Dolt vector index is NOT usable for this schema, for two verified
+//     reasons. CREATE VECTOR INDEX refuses nullable columns, and records
+//     without embeddings must stay legal because keyword-only writers
+//     exist. And the indexed read path (IndexedTableAccess in EXPLAIN
+//     PLAN) only engages for a bare single-table ORDER BY distance LIMIT:
+//     any WHERE filter or join reverts to a TopN scan, and excluding
+//     superseded records is exactly such a filter.
+//
+// So the shipped vector path is the brute-force distance scan over live
+// records that #68 accepts at this scale: a TopN over the branch's live
+// rows, computed by the engine. If the store outgrows it, the candidates
+// are a NOT NULL side table with over-fetching or the SQLite sidecar #68
+// defers.
+//
+// # Index identity
+//
+// The vector tier's identity is the embedding model name plus dimension,
+// stored as data in the embedding_index table rather than as
+// configuration, so a config edit cannot silently invalidate every stored
+// vector. EnsureEmbeddingIndex establishes the identity and adds the
+// embedding column on every branch, because the VECTOR type carries the
+// dimension. Changing the identity is ReindexEmbeddings, an explicit
+// destructive operation that wipes stored vectors, because vectors from
+// different models are not comparable. The migration lands as one
+// identical commit per branch; verified that a run branch migrated this
+// way still merges into its group cleanly.
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// EmbeddingIndex is the identity of the vector tier: which model produced
+// the stored vectors and at what dimension. Vectors from a different
+// model or dimension are not comparable to the stored ones, so this pair
+// gates every embedding write and vector search.
+type EmbeddingIndex struct {
+	Model     string
+	Dimension int
+}
+
+// ErrNoEmbeddingIndex reports a vector operation on a store whose
+// embedding index has never been configured.
+var ErrNoEmbeddingIndex = errors.New("memory: no embedding index configured")
+
+// EmbeddingIndexMismatchError reports an EnsureEmbeddingIndex call whose
+// identity disagrees with what the store has recorded. Changing the
+// identity invalidates every stored vector, so it requires an explicit
+// ReindexEmbeddings call rather than a config edit.
+type EmbeddingIndexMismatchError struct {
+	Stored   EmbeddingIndex
+	Proposed EmbeddingIndex
+}
+
+func (e *EmbeddingIndexMismatchError) Error() string {
+	return fmt.Sprintf("memory: embedding index is %s/%d but %s/%d was configured; changing it requires ReindexEmbeddings",
+		e.Stored.Model, e.Stored.Dimension, e.Proposed.Model, e.Proposed.Dimension)
+}
+
+// EmbeddingDimensionError reports a vector whose length disagrees with
+// the recorded embedding index. Nothing was stored or searched.
+type EmbeddingDimensionError struct {
+	Index EmbeddingIndex
+	Got   int
+}
+
+func (e *EmbeddingDimensionError) Error() string {
+	return fmt.Sprintf("memory: vector has %d dimensions but the embedding index %s expects %d",
+		e.Got, e.Index.Model, e.Index.Dimension)
+}
+
+// KeywordHit is one keyword search result. Score is the FULLTEXT
+// relevance, higher is better.
+type KeywordHit struct {
+	Record
+	Score float64
+}
+
+// VectorHit is one vector search result. Distance is the squared L2
+// distance to the query vector, lower is closer. Squared L2 preserves
+// cosine ordering for the unit-normalized vectors embedding models emit.
+type VectorHit struct {
+	Record
+	Distance float64
+}
+
+// GetEmbeddingIndex returns the recorded embedding index identity, or
+// false when none has been configured.
+func (s *Store) GetEmbeddingIndex(ctx context.Context) (EmbeddingIndex, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return EmbeddingIndex{}, false, err
+	}
+	defer conn.Close()
+	if err := useDB(ctx, conn); err != nil {
+		return EmbeddingIndex{}, false, err
+	}
+	return readEmbeddingIndex(ctx, conn)
+}
+
+// EnsureEmbeddingIndex records idx as the store's embedding identity and
+// adds the embedding column to records on every branch. It is idempotent:
+// re-ensuring the recorded identity heals any branch a crash left
+// unmigrated and otherwise no-ops. Ensuring a different identity fails
+// with a *EmbeddingIndexMismatchError, because changing the identity is
+// ReindexEmbeddings, not a config edit.
+func (s *Store) EnsureEmbeddingIndex(ctx context.Context, idx EmbeddingIndex) error {
+	if err := validateEmbeddingIndex(idx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := useDB(ctx, conn); err != nil {
+		return err
+	}
+	stored, ok, err := readEmbeddingIndex(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if ok && stored != idx {
+		return &EmbeddingIndexMismatchError{Stored: stored, Proposed: idx}
+	}
+	msg := fmt.Sprintf("embedding index %s/%d", idx.Model, idx.Dimension)
+	return migrateEmbeddings(ctx, conn, idx, false, msg)
+}
+
+// ReindexEmbeddings replaces the embedding index identity with idx and
+// wipes every stored vector on every branch, because vectors from a
+// different model or dimension are not comparable. Records and their
+// content are untouched. The caller re-embeds live records with
+// PutRecordEmbedding afterwards.
+func (s *Store) ReindexEmbeddings(ctx context.Context, idx EmbeddingIndex) error {
+	if err := validateEmbeddingIndex(idx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := useDB(ctx, conn); err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("reindex embeddings %s/%d", idx.Model, idx.Dimension)
+	return migrateEmbeddings(ctx, conn, idx, true, msg)
+}
+
+// PutRecordEmbedding stores the embedding for record id on run's branch
+// as a single Dolt commit. The vector's length must match the recorded
+// embedding index, or the write fails with a *EmbeddingDimensionError and
+// stores nothing. Replaying an identical write is a no-op.
+func (s *Store) PutRecordEmbedding(ctx context.Context, run Run, o Origin, id string, vec []float32) (WriteResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return WriteResult{}, err
+	}
+	defer conn.Close()
+	if err := beginWrite(ctx, conn, run); err != nil {
+		return WriteResult{}, err
+	}
+	idx, ok, err := readEmbeddingIndex(ctx, conn)
+	if err != nil {
+		return WriteResult{}, err
+	}
+	if !ok {
+		return WriteResult{}, ErrNoEmbeddingIndex
+	}
+	if len(vec) != idx.Dimension {
+		return WriteResult{}, &EmbeddingDimensionError{Index: idx, Got: len(vec)}
+	}
+	var n int
+	if err := conn.QueryRowContext(ctx,
+		"SELECT count(*) FROM records WHERE id = ?", id).Scan(&n); err != nil {
+		return WriteResult{}, err
+	}
+	if n == 0 {
+		return WriteResult{}, fmt.Errorf("%w: %s on %s", ErrRecordNotFound, id, run.Branch)
+	}
+	if _, err := conn.ExecContext(ctx,
+		"UPDATE records SET embedding = STRING_TO_VECTOR(?) WHERE id = ?",
+		vecJSON(vec), id); err != nil {
+		return WriteResult{}, fmt.Errorf("embedding record %s: %w", id, err)
+	}
+	msg := fmt.Sprintf("embed record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
+	return commitIfChanged(ctx, conn, msg)
+}
+
+// SearchKeyword returns the live records on ref whose content matches
+// query by FULLTEXT relevance, best first. Superseded records are
+// excluded, same as Records. A query matching nothing returns no hits.
+//
+// Deduplication and the limit happen in Go rather than in SQL. A
+// multi-term MATCH through the embedded driver returns one row per
+// matched term, and the natural fix, GROUP BY with MAX over the
+// relevance, trips a data race inside the engine: the parallel GROUP BY
+// executor evaluates the shared MatchAgainst expression state from
+// several goroutines at once (caught under -race, in the pseudo-index
+// TupleBuilder). The duplicate rows are bounded by the term count, so
+// collapsing them client-side costs nothing at this scale.
+func (s *Store) SearchKeyword(ctx context.Context, ref, query string, limit int) ([]KeywordHit, error) {
+	if query == "" {
+		return nil, fmt.Errorf("keyword query is empty")
+	}
+	if limit < 1 {
+		return nil, fmt.Errorf("search limit must be positive, got %d", limit)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if err := useBranch(ctx, conn, ref); err != nil {
+		return nil, err
+	}
+	rows, err := conn.QueryContext(ctx,
+		`SELECT id, content, source_thread, source_seq, created_at,
+			MATCH(content) AGAINST (?) AS score
+		FROM records AS OF 'HEAD'
+		WHERE MATCH(content) AGAINST (?) AND superseded_by IS NULL`,
+		query, query)
+	if err != nil {
+		return nil, fmt.Errorf("keyword search on %s: %w", ref, err)
+	}
+	defer rows.Close()
+	var out []KeywordHit
+	rank := make(map[string]int)
+	for rows.Next() {
+		var h KeywordHit
+		if err := scanHit(rows, &h.Record, &h.Score); err != nil {
+			return nil, err
+		}
+		if i, ok := rank[h.ID]; ok {
+			if h.Score > out[i].Score {
+				out[i].Score = h.Score
+			}
+			continue
+		}
+		rank[h.ID] = len(out)
+		out = append(out, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// SearchVector returns the live records on ref nearest to queryVec by
+// squared L2 distance, closest first. Superseded records and records
+// without embeddings are excluded. The caller produces queryVec with the
+// same model the embedding index records; its length must match the
+// recorded dimension.
+func (s *Store) SearchVector(ctx context.Context, ref string, queryVec []float32, limit int) ([]VectorHit, error) {
+	if limit < 1 {
+		return nil, fmt.Errorf("search limit must be positive, got %d", limit)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if err := useBranch(ctx, conn, ref); err != nil {
+		return nil, err
+	}
+	idx, ok, err := readEmbeddingIndex(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrNoEmbeddingIndex
+	}
+	if len(queryVec) != idx.Dimension {
+		return nil, &EmbeddingDimensionError{Index: idx, Got: len(queryVec)}
+	}
+	rows, err := conn.QueryContext(ctx,
+		`SELECT id, content, source_thread, source_seq, created_at,
+			VEC_DISTANCE_L2_SQUARED(embedding, STRING_TO_VECTOR(?)) AS distance
+		FROM records AS OF 'HEAD'
+		WHERE superseded_by IS NULL AND embedding IS NOT NULL
+		ORDER BY distance, id
+		LIMIT ?`, vecJSON(queryVec), limit)
+	if err != nil {
+		return nil, fmt.Errorf("vector search on %s: %w", ref, err)
+	}
+	defer rows.Close()
+	var out []VectorHit
+	for rows.Next() {
+		var h VectorHit
+		if err := scanHit(rows, &h.Record, &h.Distance); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// rrfK is the standard reciprocal rank fusion damping constant.
+const rrfK = 60
+
+// SearchHybrid combines SearchKeyword and SearchVector by reciprocal
+// rank fusion and returns the fused top records. A nil queryVec degrades
+// to keyword-only, for callers without an embedder. The two searches run
+// back to back rather than in one snapshot, which at this scale is
+// acceptable: fusion tolerates a record surfacing in only one list.
+func (s *Store) SearchHybrid(ctx context.Context, ref, query string, queryVec []float32, limit int) ([]Record, error) {
+	kw, err := s.SearchKeyword(ctx, ref, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	if queryVec == nil {
+		out := make([]Record, len(kw))
+		for i, h := range kw {
+			out[i] = h.Record
+		}
+		return out, nil
+	}
+	vec, err := s.SearchVector(ctx, ref, queryVec, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	type fused struct {
+		rec   Record
+		score float64
+	}
+	byID := make(map[string]*fused, len(kw)+len(vec))
+	add := func(rank int, rec Record) {
+		f, ok := byID[rec.ID]
+		if !ok {
+			f = &fused{rec: rec}
+			byID[rec.ID] = f
+		}
+		f.score += 1 / float64(rrfK+rank+1)
+	}
+	for rank, h := range kw {
+		add(rank, h.Record)
+	}
+	for rank, h := range vec {
+		add(rank, h.Record)
+	}
+	all := make([]*fused, 0, len(byID))
+	for _, f := range byID {
+		all = append(all, f)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].score != all[j].score {
+			return all[i].score > all[j].score
+		}
+		return all[i].rec.ID < all[j].rec.ID
+	})
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	out := make([]Record, len(all))
+	for i, f := range all {
+		out[i] = f.rec
+	}
+	return out, nil
+}
+
+func validateEmbeddingIndex(idx EmbeddingIndex) error {
+	if idx.Model == "" {
+		return fmt.Errorf("embedding index needs a model name")
+	}
+	if idx.Dimension < 1 {
+		return fmt.Errorf("embedding index needs a positive dimension, got %d", idx.Dimension)
+	}
+	return nil
+}
+
+// readEmbeddingIndex reads the committed identity on whatever branch conn
+// is pinned to.
+func readEmbeddingIndex(ctx context.Context, conn *sql.Conn) (EmbeddingIndex, bool, error) {
+	var idx EmbeddingIndex
+	err := conn.QueryRowContext(ctx,
+		"SELECT model, dimension FROM embedding_index AS OF 'HEAD' WHERE id = 1").
+		Scan(&idx.Model, &idx.Dimension)
+	if err == sql.ErrNoRows {
+		return EmbeddingIndex{}, false, nil
+	}
+	if err != nil {
+		return EmbeddingIndex{}, false, fmt.Errorf("reading embedding index: %w", err)
+	}
+	return idx, true, nil
+}
+
+// migrateEmbeddings applies the identity and the embedding column to
+// every branch, one commit per branch, so groups and run branches forked
+// before the vector tier was configured are searchable too. Identical
+// per-branch commits were verified to merge cleanly. wipe drops an
+// existing column first, discarding stored vectors; without wipe an
+// existing column of the right type is left alone, which is what makes
+// re-ensuring heal a crashed migration instead of destroying data.
+func migrateEmbeddings(ctx context.Context, conn *sql.Conn, idx EmbeddingIndex, wipe bool, msg string) error {
+	branches, err := queryStrings(ctx, conn, "SELECT name FROM dolt_branches ORDER BY name")
+	if err != nil {
+		return err
+	}
+	want := fmt.Sprintf("VECTOR(%d)", idx.Dimension)
+	for _, br := range branches {
+		if err := useBranch(ctx, conn, br); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, "CALL DOLT_RESET('--hard')"); err != nil {
+			return fmt.Errorf("resetting %s: %w", br, err)
+		}
+		colType, has, err := embeddingColumn(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if has && (wipe || !strings.EqualFold(colType, want)) {
+			if _, err := conn.ExecContext(ctx, "ALTER TABLE records DROP COLUMN embedding"); err != nil {
+				return fmt.Errorf("dropping embedding column on %s: %w", br, err)
+			}
+			has = false
+		}
+		if !has {
+			q := fmt.Sprintf("ALTER TABLE records ADD COLUMN embedding vector(%d) NULL", idx.Dimension)
+			if _, err := conn.ExecContext(ctx, q); err != nil {
+				return fmt.Errorf("adding embedding column on %s: %w", br, err)
+			}
+		}
+		if _, err := conn.ExecContext(ctx,
+			"REPLACE INTO embedding_index (id, model, dimension) VALUES (1, ?, ?)",
+			idx.Model, idx.Dimension); err != nil {
+			return fmt.Errorf("recording embedding index on %s: %w", br, err)
+		}
+		if _, err := commitIfChanged(ctx, conn, msg); err != nil {
+			return fmt.Errorf("committing migration on %s: %w", br, err)
+		}
+	}
+	return nil
+}
+
+// rebuildFulltext regenerates the records FULLTEXT index from the rows
+// on the branch conn is pinned to, committing only when the rebuild
+// changed anything. Merge calls it because Dolt's three-way merge can
+// leave the pseudo-index tables stale, per the package findings above: a
+// clean merge then reads as keyword silence, which is worse than an
+// error. Dropping and re-adding the index regenerates the pseudo tables
+// deterministically, so on a merge Dolt handled correctly the diff is
+// empty and no commit is added.
+func rebuildFulltext(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx,
+		"ALTER TABLE records DROP INDEX records_content_ft"); err != nil {
+		return fmt.Errorf("dropping fulltext index: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx,
+		"ALTER TABLE records ADD FULLTEXT INDEX records_content_ft (content)"); err != nil {
+		return fmt.Errorf("recreating fulltext index: %w", err)
+	}
+	if _, err := commitIfChanged(ctx, conn, "rebuild fulltext index after merge"); err != nil {
+		return fmt.Errorf("committing fulltext rebuild: %w", err)
+	}
+	return nil
+}
+
+// embeddingColumn reports the records embedding column's type on the
+// current branch, or false when the column does not exist.
+func embeddingColumn(ctx context.Context, conn *sql.Conn) (string, bool, error) {
+	rows, err := conn.QueryContext(ctx, "SHOW COLUMNS FROM records LIKE 'embedding'")
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return "", false, rows.Err()
+	}
+	var field, typ, null, key string
+	var def, extra sql.NullString
+	if err := rows.Scan(&field, &typ, &null, &key, &def, &extra); err != nil {
+		return "", false, err
+	}
+	return typ, true, rows.Err()
+}
+
+// scanHit scans one search row: the record columns in Records order minus
+// superseded_by, which the queries filter to NULL, plus the metric.
+func scanHit(rows *sql.Rows, r *Record, metric *float64) error {
+	var created any
+	if err := rows.Scan(&r.ID, &r.Content, &r.Thread, &r.Seq, &created, metric); err != nil {
+		return err
+	}
+	t, err := asTime(created)
+	if err != nil {
+		return err
+	}
+	r.CreatedAt = t
+	return nil
+}
+
+// vecJSON renders a vector as the JSON array STRING_TO_VECTOR parses.
+func vecJSON(vec []float32) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, f := range vec {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatFloat(float64(f), 'g', -1, 32))
+	}
+	b.WriteByte(']')
+	return b.String()
+}
