@@ -1,0 +1,44 @@
+# The smallest definition "agentworker agent run" executes end to end, and
+# the one to reach for when checking that an installation works.
+#
+#   agentworker agent run --set 'parts=["ship it","tests pass"]' agents/shout.yaml
+#
+# It parks, because "uppercase" matches no permission rule and no rule
+# means ask. That is the point: the first run of an unfamiliar graph stops
+# and says what it wanted to do. Allow it for this run with
+#
+#   --allow 'uppercase(ship it*)'
+#
+# or put the rule in ~/.agentworker/permissions.yaml to keep it.
+#
+# Both steps come from what internal/ ships: assemble_brief is a function
+# from the builtin library, uppercase is one of the two illustrative native
+# tools. Neither shells out, reaches the network, or touches a file.
+version: v1
+name: shout
+description: Joins the parts it is given and shouts the result.
+
+entry: assemble
+
+state:
+  parts: { type: array }
+  brief: string
+  result: string
+
+nodes:
+  assemble:
+    kind: function
+    fn: assemble_brief
+    args:
+      parts: parts
+    routes: [assembled]
+
+  shout:
+    kind: tool
+    tool: uppercase
+    args:
+      text: brief
+
+edges:
+  assemble:
+    assembled: shout

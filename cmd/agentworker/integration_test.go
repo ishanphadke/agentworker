@@ -42,6 +42,44 @@ func TestBinaryAgainstRealSamples(t *testing.T) {
 		}
 	})
 
+	// The shipped sample is the one a user is told to try first, so the
+	// binary running it is the claim worth checking rather than the
+	// definitions this package writes itself.
+	t.Run("running the shipped sample", func(t *testing.T) {
+		cmd := exec.Command(bin, "agent", "run",
+			"--home", t.TempDir(),
+			"--allow", "uppercase(ship it*)",
+			"--set", `parts=["ship it","tests pass"]`,
+			filepath.Join(repoRoot, "agents/shout.yaml"))
+		out, err := cmd.CombinedOutput()
+
+		if err != nil {
+			t.Fatalf("agent run exited with error: %v\noutput:\n%s", err, out)
+		}
+		if !strings.Contains(string(out), `"SHIP IT\n\nTESTS PASS"`) {
+			t.Errorf("output = %q, want the tool node's write", out)
+		}
+	})
+
+	t.Run("the shipped sample parks with nothing allowed", func(t *testing.T) {
+		cmd := exec.Command(bin, "agent", "run",
+			"--home", t.TempDir(),
+			"--set", `parts=["ship it"]`,
+			filepath.Join(repoRoot, "agents/shout.yaml"))
+		out, err := cmd.CombinedOutput()
+
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatalf("agent run did not park as expected, err=%v\noutput:\n%s", err, out)
+		}
+		if exitErr.ExitCode() != 3 {
+			t.Errorf("exit code = %d, want 3 (parked)\noutput:\n%s", exitErr.ExitCode(), out)
+		}
+		if !strings.Contains(string(out), "waiting for a person") {
+			t.Errorf("output = %q, want it to say what the run is waiting for", out)
+		}
+	})
+
 	t.Run("invalid sample", func(t *testing.T) {
 		path := filepath.Join(repoRoot, "internal/engine/testdata/workflows/invalid/route-without-edge.yaml")
 		cmd := exec.Command(bin, "agent", "validate", path)
