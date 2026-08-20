@@ -41,12 +41,15 @@ type completer func(ctx context.Context, req chatRequest) (string, error)
 
 // resolve runs the repair loop. schema and routeProp may be empty/absent,
 // which happens for a model node that declares no routes (see
-// routeProperty), in which case there is nothing to repair.
+// routeProperty), in which case there is nothing to repair. outputs is
+// the node's property-to-channel map, which buildWrites needs and nothing
+// in the loop itself looks at.
 func resolve(
 	ctx context.Context,
 	send completer,
 	model string,
 	schema map[string]any,
+	outputs map[string]string,
 	routeProp string,
 	routes []string,
 	messages []chatMessage,
@@ -65,7 +68,7 @@ func resolve(
 
 		values, route, perr := parseAttempt(content, schema, routeProp, routes)
 		if perr == nil {
-			return buildWrites(schema, values), route, nil
+			return buildWrites(outputs, values), route, nil
 		}
 		lastErr = perr
 

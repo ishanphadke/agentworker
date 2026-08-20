@@ -54,9 +54,19 @@ func buildRequest(model string, messages []chatMessage, schema map[string]any) c
 }
 
 // initialMessages builds the one-shot conversation a model node starts
-// with. A model node has no Args field the way FunctionNode and ToolNode
-// do (see graph.go): its only input is Prompt, sent verbatim as the user
-// turn, with no channel substitution.
-func initialMessages(prompt string) []chatMessage {
-	return []chatMessage{{Role: "user", Content: prompt}}
+// with: the values its inputs name, then the prompt, each as its own user
+// turn. The prompt is sent verbatim and nothing is substituted into it,
+// for the reasons inputs.go gives.
+//
+// The instruction comes last so a channel's contents cannot trail it with
+// instructions of their own. A node that declares no inputs sends the
+// prompt alone, exactly as before.
+func initialMessages(prompt string, inputs map[string]any) []chatMessage {
+	if len(inputs) == 0 {
+		return []chatMessage{{Role: "user", Content: prompt}}
+	}
+	return []chatMessage{
+		{Role: "user", Content: renderInputs(inputs)},
+		{Role: "user", Content: prompt},
+	}
 }

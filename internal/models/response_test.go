@@ -123,6 +123,13 @@ func contractReviewSchema() map[string]any {
 	}
 }
 
+// contractReviewOutputs is the same sample's outputs map. Both properties
+// happen to land in a channel of the same name there, which is why the
+// mapping went unnoticed for as long as it did.
+func contractReviewOutputs() map[string]string {
+	return map[string]string{"risk_level": "risk_level", "risks": "risks"}
+}
+
 func TestRoutePropertyFindsTheMatchingEnum(t *testing.T) {
 	name, ok, err := routeProperty(contractReviewSchema(), []string{"low", "medium", "high"})
 	if err != nil {
@@ -246,13 +253,13 @@ func TestExtractRoute(t *testing.T) {
 	})
 }
 
-func TestBuildWritesIncludesEveryDeclaredPropertyPresentInTheResponse(t *testing.T) {
+func TestBuildWritesIncludesEveryMappedPropertyPresentInTheResponse(t *testing.T) {
 	values := map[string]any{
 		"risk_level": "high",
 		"risks":      []any{"auto-renews"},
 		"extra":      "not declared in the schema",
 	}
-	writes := buildWrites(contractReviewSchema(), values)
+	writes := buildWrites(contractReviewOutputs(), values)
 
 	if writes["risk_level"] != "high" {
 		t.Errorf("writes[risk_level] = %v, want high (the route field is written too, matching contract-review.yaml's decline node reading it back)", writes["risk_level"])
@@ -261,19 +268,55 @@ func TestBuildWritesIncludesEveryDeclaredPropertyPresentInTheResponse(t *testing
 		t.Error("writes is missing risks")
 	}
 	if _, ok := writes["extra"]; ok {
-		t.Error("writes should not include a field the schema never declared")
+		t.Error("writes should not include a field outputs never mapped")
 	}
 }
 
-func TestBuildWritesOmitsDeclaredFieldsTheResponseLeftOut(t *testing.T) {
-	writes := buildWrites(contractReviewSchema(), map[string]any{"risk_level": "low"})
+// A property's own name has nothing to do with where its value goes. Three
+// nodes each producing "summary" into one summaries channel is the shape
+// the format could not express before, and it is what the append reducer
+// was always there for.
+func TestBuildWritesKeysByChannelNotByPropertyName(t *testing.T) {
+	writes := buildWrites(
+		map[string]string{"summary": "summaries"},
+		map[string]any{"summary": "the urgent threads"},
+	)
+	if got, ok := writes["summaries"]; !ok || got != "the urgent threads" {
+		t.Errorf("writes[summaries] = %v (present=%v), want the summary keyed by its channel", got, ok)
+	}
+	if _, ok := writes["summary"]; ok {
+		t.Error("writes is keyed by the property name, which is the channel the graph does not declare")
+	}
+}
+
+// outputs is the only source of writes, so a property it does not name is
+// not written even though the schema declares it and the model answered
+// with it.
+func TestBuildWritesSkipsAnUnmappedProperty(t *testing.T) {
+	writes := buildWrites(
+		map[string]string{"risk_level": "risk_level"},
+		map[string]any{"risk_level": "high", "risks": []any{"auto-renews"}},
+	)
+	if _, ok := writes["risks"]; ok {
+		t.Error("writes includes risks, which outputs does not map")
+	}
+	if writes["risk_level"] != "high" {
+		t.Errorf("writes[risk_level] = %v, want high", writes["risk_level"])
+	}
+}
+
+// An optional property the model omitted is the model declining to answer,
+// not a failure. No write is produced, so a replace channel keeps whatever
+// it held before. checkRequired is what catches a required one.
+func TestBuildWritesOmitsMappedPropertiesTheResponseLeftOut(t *testing.T) {
+	writes := buildWrites(contractReviewOutputs(), map[string]any{"risk_level": "low"})
 	if _, ok := writes["risks"]; ok {
 		t.Error("writes should not invent a value for a field the response did not set")
 	}
 }
 
-func TestBuildWritesIsNilWithNoSchema(t *testing.T) {
+func TestBuildWritesIsNilWithNoOutputs(t *testing.T) {
 	if writes := buildWrites(nil, map[string]any{"anything": "x"}); writes != nil {
-		t.Errorf("writes = %v, want nil with no schema to declare fields", writes)
+		t.Errorf("writes = %v, want nil with nothing mapped to a channel", writes)
 	}
 }

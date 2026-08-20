@@ -88,11 +88,12 @@ func (r *Runner) repairAttempts() int {
 	return r.RepairAttempts
 }
 
-// Run implements engine.Runner. It builds a chat completion request from
-// n.Model.Prompt and n.Model.OutputSchema, resolves the response through
-// repair.go's loop, and returns the declared route label plus whatever
-// other output fields the schema declares (see buildWrites).
-func (r *Runner) Run(ctx context.Context, n *engine.Node, _ *engine.State) (engine.Result, error) {
+// Run implements engine.Runner. It reads the channels n.Model.Inputs
+// names out of the state, builds a chat completion request from those,
+// n.Model.Prompt, and n.Model.OutputSchema, resolves the response through
+// repair.go's loop, and returns the declared route label plus the writes
+// n.Model.Outputs asks for (see buildWrites).
+func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engine.Result, error) {
 	if n.Kind != engine.KindModel || n.Model == nil {
 		return engine.Result{}, fmt.Errorf("models: node %q is not a model node", n.ID)
 	}
@@ -114,8 +115,13 @@ func (r *Runner) Run(ctx context.Context, n *engine.Node, _ *engine.State) (engi
 		return engine.Result{}, fmt.Errorf("models: node %q declares %d routes but no output_schema to pick a label from", n.ID, len(n.Routes))
 	}
 
-	messages := initialMessages(n.Model.Prompt)
-	writes, route, err := resolve(ctx, r.send, n.Model.Model, schema, routeProp, n.Routes, messages, r.repairAttempts())
+	inputs, err := resolveInputs(n, s)
+	if err != nil {
+		return engine.Result{}, fmt.Errorf("models: %w", err)
+	}
+
+	messages := initialMessages(n.Model.Prompt, inputs)
+	writes, route, err := resolve(ctx, r.send, n.Model.Model, schema, n.Model.Outputs, routeProp, n.Routes, messages, r.repairAttempts())
 	if err != nil {
 		return engine.Result{}, fmt.Errorf("models: node %q: %w", n.ID, err)
 	}

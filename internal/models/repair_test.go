@@ -32,8 +32,8 @@ func TestResolveSucceedsOnTheFirstValidResponse(t *testing.T) {
 	s := &scriptedSend{responses: []string{`{"risk_level":"low","risks":[]}`}}
 
 	writes, route, err := resolve(context.Background(), s.send, "smart",
-		contractReviewSchema(), "risk_level", []string{"low", "medium", "high"},
-		initialMessages("assess"), 2)
+		contractReviewSchema(), contractReviewOutputs(), "risk_level", []string{"low", "medium", "high"},
+		initialMessages("assess", nil), 2)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -58,8 +58,8 @@ func TestResolveRepairsAnOutOfEnumValue(t *testing.T) {
 	}}
 
 	writes, route, err := resolve(context.Background(), s.send, "smart",
-		contractReviewSchema(), "risk_level", []string{"low", "medium", "high"},
-		initialMessages("assess"), 2)
+		contractReviewSchema(), contractReviewOutputs(), "risk_level", []string{"low", "medium", "high"},
+		initialMessages("assess", nil), 2)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -92,8 +92,8 @@ func TestResolveRepairsMalformedJSON(t *testing.T) {
 	}}
 
 	_, route, err := resolve(context.Background(), s.send, "smart",
-		contractReviewSchema(), "risk_level", []string{"low", "medium", "high"},
-		initialMessages("assess"), 2)
+		contractReviewSchema(), contractReviewOutputs(), "risk_level", []string{"low", "medium", "high"},
+		initialMessages("assess", nil), 2)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -123,8 +123,8 @@ func TestResolveRepairsAMissingRequiredField(t *testing.T) {
 	}}
 
 	writes, route, err := resolve(context.Background(), s.send, "smart",
-		contractReviewSchema(), "risk_level", []string{"low", "medium", "high"},
-		initialMessages("assess"), 2)
+		contractReviewSchema(), contractReviewOutputs(), "risk_level", []string{"low", "medium", "high"},
+		initialMessages("assess", nil), 2)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
@@ -157,8 +157,8 @@ func TestResolveGivesUpAfterRepairAttemptsAreExhausted(t *testing.T) {
 	}}
 
 	_, _, err := resolve(context.Background(), s.send, "smart",
-		contractReviewSchema(), "risk_level", []string{"low", "medium", "high"},
-		initialMessages("assess"), 2)
+		contractReviewSchema(), contractReviewOutputs(), "risk_level", []string{"low", "medium", "high"},
+		initialMessages("assess", nil), 2)
 	if err == nil {
 		t.Fatal("resolve should have given up and returned an error")
 	}
@@ -179,8 +179,8 @@ func TestResolveDoesNotRepairAProtocolLevelFailure(t *testing.T) {
 	s := &scriptedSend{errs: []error{errors.New("connection refused")}}
 
 	_, _, err := resolve(context.Background(), s.send, "smart",
-		contractReviewSchema(), "risk_level", []string{"low", "medium", "high"},
-		initialMessages("assess"), 2)
+		contractReviewSchema(), contractReviewOutputs(), "risk_level", []string{"low", "medium", "high"},
+		initialMessages("assess", nil), 2)
 	if err == nil {
 		t.Fatal("want an error")
 	}
@@ -202,7 +202,8 @@ func TestResolveWithASingleRouteNeedsNoEnumMatch(t *testing.T) {
 	}
 
 	writes, route, err := resolve(context.Background(), s.send, "smart",
-		schema, "", []string{"drafted"}, initialMessages("draft"), 2)
+		schema, map[string]string{"redlines": "redlines"}, "",
+		[]string{"drafted"}, initialMessages("draft", nil), 2)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}

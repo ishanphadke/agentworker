@@ -83,6 +83,7 @@ func assessNode() *engine.Node {
 			Model:        "smart",
 			Prompt:       "Flag any risky clause.",
 			OutputSchema: contractReviewSchema(),
+			Outputs:      contractReviewOutputs(),
 		},
 	}
 }
@@ -206,6 +207,7 @@ func TestRunnerRunWithASingleRouteNode(t *testing.T) {
 				"type":       "object",
 				"properties": map[string]any{"redlines": map[string]any{"type": "string"}},
 			},
+			Outputs: map[string]string{"redlines": "redlines"},
 		},
 	}
 
@@ -367,5 +369,113 @@ edges:
 	}
 	if v, _ := final.State.Get("cleared"); v != nil {
 		t.Errorf("unexpected state for cleared: %v", v)
+	}
+}
+
+// The input half, end to end. Run once discarded the state it was handed,
+// so contract-review's assess node never received the contract it exists
+// to assess. The value has to reach the wire, in its own turn, with the
+// prompt still verbatim.
+func TestRunSendsStateToTheModel(t *testing.T) {
+	srv, fs := newFakeServer(t, `{"risk_level":"high","risks":["auto-renews"]}`)
+
+	channels := []engine.Channel{{Name: "contract", Type: engine.TypeString}}
+	s := stateWith(t, channels, engine.Writes{"contract": "Clause 4 auto-renews for five years."})
+
+	n := assessNode()
+	n.Model.Inputs = map[string]string{"document": "contract"}
+
+	if _, err := (&Runner{BaseURL: srv.URL}).Run(context.Background(), n, s); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	msgs := fs.lastBody.Messages
+	if len(msgs) != 2 {
+		t.Fatalf("server saw %d messages, want 2: the values and the prompt", len(msgs))
+	}
+	if !strings.Contains(msgs[0].Content, "Clause 4 auto-renews") {
+		t.Errorf("first message = %q, want it to carry the contract", msgs[0].Content)
+	}
+	if msgs[1].Content != "Flag any risky clause." {
+		t.Errorf("second message = %q, want the prompt unchanged", msgs[1].Content)
+	}
+}
+
+// The output half, end to end, on the shape the format could not express
+// before: a property named for what the model produces, landing in a
+// channel named for what the graph collects. Under the old rule this
+// wrote a "summary" channel the graph does not declare and the run died
+// at State.Merge with the model call already paid for.
+func TestRunWritesToTheMappedChannelThroughAnExecutor(t *testing.T) {
+	srv, _ := newFakeServer(t, `{"summary":"three threads need a reply"}`)
+
+	const def = `
+version: v1
+name: mini-digest
+entry: summarize
+state:
+  threads: { type: array, reducer: append }
+  summaries: { type: array, reducer: append }
+nodes:
+  summarize:
+    kind: model
+    model: fast
+    inputs:
+      threads: threads
+    prompt: Summarize the threads.
+    output_schema:
+      type: object
+      properties:
+        summary: { type: string }
+      required: [summary]
+    outputs:
+      summary: summaries
+`
+	g, err := engine.Load([]byte(def), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	reg := engine.NewRegistry().Register(engine.KindModel, &Runner{BaseURL: srv.URL})
+	ex := &engine.Executor{Graph: g, Runner: reg, Checkpointer: engine.NewMemoryCheckpointer()}
+
+	final, err := ex.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if final.Status != engine.StatusSucceeded {
+		t.Fatalf("status = %v, want succeeded", final.Status)
+	}
+
+	got, _ := final.State.Get("summaries")
+	items, ok := got.([]any)
+	if !ok || len(items) != 1 || items[0] != "three threads need a reply" {
+		t.Errorf("summaries = %#v, want the summary appended under the channel outputs names", got)
+	}
+	if v, ok := final.State.Get("summary"); ok {
+		t.Errorf("state holds a %q channel (%v), which the graph never declared", "summary", v)
+	}
+}
+
+// outputs is the only source of writes, so a property nothing maps is not
+// stored even when the model answered with it and the schema declares it.
+func TestRunDoesNotWriteAnUnmappedProperty(t *testing.T) {
+	srv, _ := newFakeServer(t, `{"risk_level":"high","risks":["auto-renews"]}`)
+
+	n := assessNode()
+	n.Model.Outputs = map[string]string{"risk_level": "risk_level"}
+
+	res, err := (&Runner{BaseURL: srv.URL}).Run(context.Background(), n, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Route != "high" {
+		t.Errorf("Route = %q, want high: the route is independent of what is written", res.Route)
+	}
+	if _, ok := res.Writes["risks"]; ok {
+		t.Error("Writes includes risks, which outputs does not map")
+	}
+	if res.Writes["risk_level"] != "high" {
+		t.Errorf("Writes[risk_level] = %v, want high", res.Writes["risk_level"])
 	}
 }

@@ -168,22 +168,31 @@ func extractRoute(values map[string]any, routeProp string, routes []string) (str
 	return "", fmt.Errorf("field %q was %q, which is not one of the declared routes %v", routeProp, s, routes)
 }
 
-// buildWrites turns a parsed response into channel writes: every property
-// output_schema declares that the response actually set, keyed by its own
-// name. This includes whichever property carries the route label, matching
-// testdata/workflows/valid/contract-review.yaml's assess node, whose
-// risk_level both selects the route and is written to the risk_level
-// channel for a later node to read.
-func buildWrites(schema map[string]any, values map[string]any) map[string]any {
-	props, _ := schema["properties"].(map[string]any)
-	if len(props) == 0 {
+// buildWrites turns a parsed response into channel writes, keyed by
+// channel. The node's outputs map is the only source of them: it says
+// which channel each schema property's value belongs in, and a property
+// it does not name is not written. That includes whichever property
+// carries the route label, which selects an edge whether or not it is
+// also stored; contract-review.yaml's assess node maps its risk_level so
+// a later node can read it back, and nothing here has to know that.
+//
+// A property the response left out produces no write at all. output_schema
+// already draws the line: repair.go re-prompts for a missing required one,
+// and an optional one the model omitted is the model declining to answer,
+// which leaves a replace channel holding what it held before.
+//
+// Two properties cannot name one channel, because writes are keyed by
+// channel and Go's map iteration order would pick the winner. validate.go
+// rejects that at load rather than leaving it to be discovered here.
+func buildWrites(outputs map[string]string, values map[string]any) map[string]any {
+	if len(outputs) == 0 {
 		return nil
 	}
 
-	writes := make(map[string]any, len(props))
-	for name := range props {
-		if v, ok := values[name]; ok {
-			writes[name] = v
+	writes := make(map[string]any, len(outputs))
+	for prop, channel := range outputs {
+		if v, ok := values[prop]; ok {
+			writes[channel] = v
 		}
 	}
 	if len(writes) == 0 {
