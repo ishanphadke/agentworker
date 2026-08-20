@@ -1,0 +1,255 @@
+// Package memory is the cross-run memory store: what an agent knows on
+// Monday that it learned on Friday. This is the store core only. The three
+// memory tools, search, and the consolidation pass build on it in later
+// slices. Issue #68 holds the design this implements.
+//
+// Memory lives in its own embedded Dolt database, separate from the
+// checkpoint and span SQLite stores. Dolt's version-control surface is
+// load-bearing: a long-lived branch is a memory group, a run branch forks
+// off the group when a run starts using memory, every write is one Dolt
+// commit whose message carries the thread and span seq that produced it,
+// and a merge carries a run's beliefs back to the group while preserving
+// per-write blame and revert. A failed or abandoned run is discarded, so
+// memory obeys checkpoint semantics: a discarded run's beliefs vanish.
+//
+// # Schema
+//
+// Two tiers, with the columns held to what the invariants need.
+//
+//   - blocks is the intro/ tier: small character-limited entries (persona,
+//     task, index) keyed by label. There are no provenance columns because
+//     Dolt itself is the provenance: dolt_history_blocks and each commit
+//     message carry who wrote what and when. Character limits are store
+//     configuration rather than a column, because a limit is policy, and
+//     policy stored as data would merge and conflict across branches.
+//   - records is the archival tier: append-only entries whose primary key
+//     is the hash of the write's idempotency key (thread, seq, content),
+//     so an identical replay is structurally the same row and no-ops
+//     instead of duplicating. Provenance is explicit here (source_thread,
+//     source_seq, created_at) because a record outlives the run that wrote
+//     it. Supersession is structural: superseded_by points at the
+//     replacement, retrieval excludes superseded rows by query, and there
+//     is no delete API. Superseding is the only way a record dies.
+//
+// superseded_by carries no FOREIGN KEY constraint. PutRecord writes the
+// replacement and the edge in one commit, so the edge cannot dangle, and a
+// constraint would only add merge-time constraint machinery on top of the
+// conflict detection the store already surfaces.
+//
+// # Concurrency
+//
+// Embedded Dolt takes an exclusive lock on the directory, so a store is
+// one handle per process with application-serialized writes, mirroring the
+// discipline internal/sqlitestore documents for SQLite. Open retries
+// under lock contention with backoff instead of failing on first contact,
+// bounded by its context. The driver additionally discards sessions
+// between pool checkouts, so every operation here runs on its own pinned
+// connection and re-selects its branch before touching data.
+//
+// Reads resolve AS OF 'HEAD': only committed state is ever returned.
+// Writes begin by resetting their branch's working set, so anything a
+// crashed process left uncommitted is discarded rather than silently
+// carried into the next commit.
+package memory
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"sync"
+	"time"
+
+	"github.com/cenkalti/backoff/v4"
+	embedded "github.com/dolthub/driver/v2"
+)
+
+// DefaultBlockLimit is the character limit applied to a block whose label
+// has no override in Options.BlockLimits.
+const DefaultBlockLimit = 2000
+
+// dbName is the single Dolt database a store manages inside its directory.
+const dbName = "memory"
+
+// Options configure a Store. The zero value is usable.
+type Options struct {
+	// CommitName and CommitEmail are the Dolt commit author. They default
+	// to "agentworker" and "agentworker@localhost".
+	CommitName  string
+	CommitEmail string
+
+	// BlockLimit is the default per-block character limit. Zero means
+	// DefaultBlockLimit.
+	BlockLimit int
+
+	// BlockLimits overrides the limit for specific block labels.
+	BlockLimits map[string]int
+}
+
+// Store is a handle on one memory database. Embedded Dolt holds an
+// exclusive lock on the directory, so a process opens at most one Store
+// per directory and all operations serialize on it.
+type Store struct {
+	mu   sync.Mutex
+	db   *sql.DB
+	opts Options
+}
+
+// Open opens or creates the memory store in dir. If another handle still
+// holds the directory's lock, Open retries with exponential backoff until
+// the lock frees or ctx ends, because contention at open is usually a
+// previous handle mid-close rather than a real double-open.
+func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
+	if opts.CommitName == "" {
+		opts.CommitName = "agentworker"
+	}
+	if opts.CommitEmail == "" {
+		opts.CommitEmail = "agentworker@localhost"
+	}
+	if opts.BlockLimit == 0 {
+		opts.BlockLimit = DefaultBlockLimit
+	}
+
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolving %s: %w", dir, err)
+	}
+	dsn := fmt.Sprintf("file://%s?commitname=%s&commitemail=%s",
+		abs, url.QueryEscape(opts.CommitName), url.QueryEscape(opts.CommitEmail))
+	cfg, err := embedded.ParseDSN(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("parsing dsn for %s: %w", abs, err)
+	}
+	bo := backoff.NewExponentialBackOff()
+	bo.MaxElapsedTime = 30 * time.Second
+	cfg.BackOff = bo
+	connector, err := embedded.NewConnector(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", abs, err)
+	}
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(1)
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("opening %s: %w", abs, err)
+	}
+
+	s := &Store{db: db, opts: opts}
+	if err := s.init(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// init creates the database and schema if missing and commits them on the
+// default branch, which every group forks from. A reopen after a crash
+// mid-init finds the tables staged but uncommitted and heals by
+// committing them here.
+func (s *Store) init(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	stmts := []string{
+		"CREATE DATABASE IF NOT EXISTS `" + dbName + "`",
+		"USE `" + dbName + "`",
+		`CREATE TABLE IF NOT EXISTS blocks (
+			label varchar(128) NOT NULL,
+			content text NOT NULL,
+			PRIMARY KEY (label)
+		)`,
+		`CREATE TABLE IF NOT EXISTS records (
+			id varchar(64) NOT NULL,
+			content text NOT NULL,
+			source_thread text NOT NULL,
+			source_seq int NOT NULL,
+			created_at datetime(6) NOT NULL,
+			superseded_by varchar(64),
+			PRIMARY KEY (id)
+		)`,
+	}
+	for _, q := range stmts {
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("initializing schema: %w", err)
+		}
+	}
+
+	var pending int
+	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM dolt_status").Scan(&pending); err != nil {
+		return fmt.Errorf("checking schema status: %w", err)
+	}
+	if pending > 0 {
+		if _, err := conn.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', 'memory schema')"); err != nil {
+			return fmt.Errorf("committing schema: %w", err)
+		}
+	}
+	return nil
+}
+
+// Close releases the store and the directory's lock.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.db.Close()
+}
+
+// useDB selects the memory database on conn at its default branch.
+func useDB(ctx context.Context, conn *sql.Conn) error {
+	_, err := conn.ExecContext(ctx, "USE `"+dbName+"`")
+	return err
+}
+
+// useBranch selects the memory database on conn pinned to ref, which is a
+// group name or a run branch. ref is validated before it is spliced into
+// the identifier.
+func useBranch(ctx context.Context, conn *sql.Conn, ref string) error {
+	if err := validateRef(ref); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "USE `"+dbName+"/"+ref+"`"); err != nil {
+		return fmt.Errorf("selecting branch %s: %w", ref, err)
+	}
+	return nil
+}
+
+var (
+	groupRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	labelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	refRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$`)
+)
+
+func validateGroup(group string) error {
+	if !groupRE.MatchString(group) {
+		return fmt.Errorf("invalid group name %q", group)
+	}
+	if group == "main" || group == "runs" {
+		return fmt.Errorf("group name %q is reserved", group)
+	}
+	return nil
+}
+
+func validateLabel(label string) error {
+	if !labelRE.MatchString(label) {
+		return fmt.Errorf("invalid block label %q", label)
+	}
+	return nil
+}
+
+func validateRef(ref string) error {
+	if !refRE.MatchString(ref) {
+		return fmt.Errorf("invalid branch ref %q", ref)
+	}
+	return nil
+}
+
+func (s *Store) blockLimit(label string) int {
+	if l, ok := s.opts.BlockLimits[label]; ok {
+		return l
+	}
+	return s.opts.BlockLimit
+}
