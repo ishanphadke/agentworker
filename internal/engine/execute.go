@@ -696,6 +696,11 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 // Approve records a person's decision on a parked run and clears the way
 // for the next call to Run.
 //
+// at is the Seq of the checkpoint the question was rendered from, and an
+// answer given against any other one is refused (see checkStale). It makes
+// (ThreadID, Seq) the correlation key a delivery channel puts in a
+// callback payload or a UI control.
+//
 // route is the label the person chose. A review step that can send work
 // back offers more than one, and there is no sensible default between
 // "approved" and "rework", so the caller has to say. It may be empty when
@@ -719,9 +724,12 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 // also carries back the Runner's own ParkPayload and how long the person
 // took, both read off the durable checkpoints rather than from anything the
 // Runner held in memory.
-func (e *Executor) Approve(ctx context.Context, threadID, route string, writes Writes) (*Checkpoint, error) {
+func (e *Executor) Approve(ctx context.Context, threadID string, at int, route string, writes Writes) (*Checkpoint, error) {
 	cur, err := e.Checkpointer.Latest(ctx, threadID)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkStale(cur, at); err != nil {
 		return nil, err
 	}
 	if cur.Status != StatusAwaitingApproval {
@@ -774,6 +782,21 @@ func (e *Executor) Approve(ctx context.Context, threadID, route string, writes W
 		Fired:     fired,
 		Abandoned: abandoned,
 	})
+}
+
+// checkStale is the first thing Approve asks about an answer: the
+// checkpoint the question was rendered from has to still be the thread's
+// latest. Approve applies the route to whatever the thread is parked on
+// now, so without this an answer to a question that expired or was
+// resolved elsewhere authorizes the next one instead. It comes before
+// every other check because a stale answer makes anything read off the
+// current node a fact about a checkpoint the person never saw.
+func checkStale(cur *Checkpoint, at int) error {
+	if cur.Seq == at {
+		return nil
+	}
+	return fmt.Errorf("answer for thread %q is stale: it was given at checkpoint %d and the thread is now at %d",
+		cur.ThreadID, at, cur.Seq)
 }
 
 func cloneAttempts(in map[string]int) map[string]int {
