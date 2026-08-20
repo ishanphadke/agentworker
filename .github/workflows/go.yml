@@ -21,8 +21,12 @@ jobs:
       with:
         go-version-file: go.mod
 
+    # -tags gms_pure_go selects go-mysql-server's pure-Go regexp instead of
+    # linking system ICU through cgo, which embedded Dolt (internal/memory)
+    # otherwise requires and runners do not reliably have. Nothing in this
+    # repo uses MySQL REGEXP, so the pure-Go path costs nothing.
     - name: Build
-      run: go build -v ./...
+      run: go build -tags gms_pure_go -v ./...
 
     - name: Test
-      run: go test -v ./...
+      run: go test -tags gms_pure_go -v ./...
