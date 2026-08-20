@@ -1,0 +1,187 @@
+package engine
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// aliasGraph fans out to two nodes that both read one array channel.
+// mutator runs first because step takes cur.Next in sorted order, so
+// whatever it does to the state is done before watcher looks.
+const aliasGraph = `
+version: v1
+name: alias
+entry: seed
+state:
+  items: array
+  seen: { type: array, reducer: append }
+nodes:
+  seed: { kind: function, fn: noop, routes: [go] }
+  mutator: { kind: function, fn: noop }
+  watcher: { kind: function, fn: noop }
+edges:
+  seed:
+    go: [mutator, watcher]
+`
+
+// A node that mutates the state it was handed must not be able to change
+// what its siblings in the same super-step read. They all observe the
+// state as it stood at the start of the step, which is the whole of the
+// Runner contract's "every node in a step sees the same input".
+//
+// This is what the copy does on its own, so the check is off here: the
+// point is that a run nobody is watching survives a mutating node, not
+// that a test catches one.
+func TestNodeCannotMutateWhatItsSiblingsRead(t *testing.T) {
+	undetected(t)
+
+	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		switch n.ID {
+		case "seed":
+			return Result{Route: "go", Writes: Writes{"items": []any{"c", "a", "b"}}}, nil
+		case "mutator":
+			items, _ := s.Get("items")
+			list := items.([]any)
+			list[0], list[2] = list[2], list[0]
+			return Result{}, nil
+		default:
+			items, _ := s.Get("items")
+			return Result{Writes: Writes{"seen": []any{items}}}, nil
+		}
+	})
+
+	e, _ := newExec(t, aliasGraph, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	seen, _ := final.State.Get("seen")
+	got := seen.([]any)[0]
+	if !reflect.DeepEqual(got, []any{"c", "a", "b"}) {
+		t.Errorf("watcher read %#v, want the state as it stood at the start of the step", got)
+	}
+
+	items, _ := final.State.Get("items")
+	if !reflect.DeepEqual(items, []any{"c", "a", "b"}) {
+		t.Errorf("checkpoint items = %#v, want the value seed wrote", items)
+	}
+}
+
+// The copy makes a mutation harmless, which also makes it silent: the node
+// believes it changed something and nothing downstream ever sees it. The
+// check is what turns that back into something the author can see.
+func TestMutatingTheStateIsCaught(t *testing.T) {
+	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		if n.ID == "seed" {
+			return Result{Route: "go", Writes: Writes{"items": []any{"c", "a", "b"}}}, nil
+		}
+		items, _ := s.Get("items")
+		list := items.([]any)
+		list[0], list[2] = list[2], list[0]
+		return Result{}, nil
+	})
+
+	e, _ := newExec(t, aliasGraph, r)
+	got := mutationPanic(t, e)
+	if got == "" {
+		t.Fatal("a node that mutated its state ran to completion unreported")
+	}
+	for _, want := range []string{`node "mutator"`, `channel "items"`, "Result.Writes"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("panic message %q does not mention %s", got, want)
+		}
+	}
+}
+
+// cloneValue deep copies []any and map[string]any, which is every shape a
+// channel holds once it has been through JSON, and nothing else. A node
+// handed a []string shares its backing array with the checkpoint, so the
+// copy does not contain that mutation. Comparing the state to its own
+// original would not see it either, since both sides would be looking at
+// the same mutated array. Rendering the values up front is what closes
+// that gap, and it is why the check is worth more than the copy alone.
+func TestMutationThroughAShallowCopyIsCaught(t *testing.T) {
+	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		if n.ID == "seed" {
+			return Result{Route: "go", Writes: Writes{"items": []string{"c", "a", "b"}}}, nil
+		}
+		items, _ := s.Get("items")
+		list := items.([]string)
+		list[0], list[2] = list[2], list[0]
+		return Result{}, nil
+	})
+
+	e, _ := newExec(t, aliasGraph, r)
+	if got := mutationPanic(t, e); got == "" {
+		t.Fatal("a mutation the copy could not contain went unreported")
+	}
+}
+
+// Clone is what the copy above is worth, so how deep it goes is worth
+// pinning rather than assuming. It reaches all the way down through nested
+// []any and map[string]any, and no further: a []string is carried over by
+// reference, which is the gap TestMutationThroughAShallowCopyIsCaught
+// covers from the other side.
+func TestCloneReachesEveryNestedJSONValue(t *testing.T) {
+	channels := []Channel{{Name: "deep", Type: TypeObject}, {Name: "typed", Type: TypeArray}}
+	s := NewState(channels)
+	if err := s.Merge(channels, map[string]Writes{"n": {
+		"deep": map[string]any{
+			"list": []any{
+				map[string]any{"inner": []any{map[string]any{"leaf": 1}}},
+			},
+		},
+		"typed": []string{"a"},
+	}}); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+
+	copied := s.Clone()
+
+	live, _ := s.Get("deep")
+	leaf := live.(map[string]any)["list"].([]any)[0].(map[string]any)["inner"].([]any)[0].(map[string]any)
+	leaf["leaf"] = 99
+
+	got, _ := copied.Get("deep")
+	want := map[string]any{"list": []any{map[string]any{"inner": []any{map[string]any{"leaf": 1}}}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("copy = %#v, want the value at clone time", got)
+	}
+
+	liveTyped, _ := s.Get("typed")
+	liveTyped.([]string)[0] = "changed"
+	copiedTyped, _ := copied.Get("typed")
+	if copiedTyped.([]string)[0] != "changed" {
+		t.Error("cloneValue now deep copies []string, so the check's independent rendering may be reconsidered")
+	}
+}
+
+// undetected turns the check off for the duration of one test, following
+// nowFunc's precedent for the same reason: a test that needs the
+// unguarded behaviour should say so rather than route around it. Nothing
+// in this package runs in parallel, so the package level flip cannot
+// reach another test.
+func undetected(t *testing.T) {
+	t.Helper()
+	was := detectMutation
+	detectMutation = false
+	t.Cleanup(func() { detectMutation = was })
+}
+
+// mutationPanic runs e and returns the panic a mutating node provoked, or
+// an empty string when the run finished without one.
+func mutationPanic(t *testing.T, e *Executor) (msg string) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			msg, _ = r.(string)
+		}
+	}()
+	if _, err := e.Run(context.Background(), "t1"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return ""
+}
