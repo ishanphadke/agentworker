@@ -14,6 +14,9 @@ version: v1
 name: route-without-edge
 entry: classify
 
+state:
+  urgency: string
+
 nodes:
   classify:
     kind: model
@@ -24,6 +27,8 @@ nodes:
       properties:
         urgency: { type: string }
       required: [urgency]
+    outputs:
+      urgency: urgency
     routes: [urgent, routine]
 
   handle_routine:

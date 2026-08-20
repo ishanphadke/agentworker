@@ -22,12 +22,16 @@ nodes:
   classify:
     kind: model
     model: fast
+    inputs:
+      ticket: ticket
     prompt: Decide whether this ticket can be closed automatically.
     output_schema:
       type: object
       properties:
         outcome: { type: string }
       required: [outcome]
+    outputs:
+      outcome: resolution
     routes: [auto_close, escalate]
 
   auto_close:

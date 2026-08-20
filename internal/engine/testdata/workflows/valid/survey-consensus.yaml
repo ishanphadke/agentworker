@@ -7,6 +7,8 @@
 #
 # The append reducer is load bearing: under a replace channel the parallel
 # writes would collide and the run would stop rather than lose two of them.
+# The three samplers all map their own "theme" property onto the one votes
+# channel, which is how the ballots reach one place.
 version: v1
 name: survey-consensus
 description: Labels survey responses by majority vote across samples.
@@ -36,34 +38,46 @@ nodes:
   sample_a:
     kind: model
     model: fast
+    inputs:
+      responses: responses
     prompt: Label this response with one theme.
     output_schema:
       type: object
       properties:
         theme: { type: string }
       required: [theme]
+    outputs:
+      theme: votes
     routes: [voted]
 
   sample_b:
     kind: model
     model: fast
+    inputs:
+      responses: responses
     prompt: Label this response with one theme.
     output_schema:
       type: object
       properties:
         theme: { type: string }
       required: [theme]
+    outputs:
+      theme: votes
     routes: [voted]
 
   sample_c:
     kind: model
     model: fast
+    inputs:
+      responses: responses
     prompt: Label this response with one theme.
     output_schema:
       type: object
       properties:
         theme: { type: string }
       required: [theme]
+    outputs:
+      theme: votes
     routes: [voted]
 
   tally:

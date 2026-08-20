@@ -24,6 +24,8 @@ nodes:
   triage:
     kind: model
     model: fast
+    inputs:
+      submission: submission
     prompt: |
       Decide which desk this submission belongs to. Spike anything that is
       not a news or opinion piece.
@@ -34,6 +36,8 @@ nodes:
           type: string
           enum: [news, opinion, spike]
       required: [desk]
+    outputs:
+      desk: desk
     routes: [news, opinion, spike]
 
   # Open-ended: the number of sources to chase is not knowable up front,
@@ -55,6 +59,8 @@ nodes:
   opinion_edit:
     kind: model
     model: smart
+    inputs:
+      submission: submission
     prompt: |
       Tighten the argument. Do not change the position being argued.
     output_schema:
@@ -62,6 +68,8 @@ nodes:
       properties:
         article: { type: string }
       required: [article]
+    outputs:
+      article: article
     routes: [edited]
 
   verify:
@@ -92,12 +100,17 @@ nodes:
   rework:
     kind: model
     model: smart
+    inputs:
+      article: article
+      findings: findings
     prompt: Apply the editor's notes without rewriting the piece.
     output_schema:
       type: object
       properties:
         article: { type: string }
       required: [article]
+    outputs:
+      article: article
     routes: [edited]
 
   publish:

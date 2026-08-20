@@ -327,6 +327,9 @@ nodes:
         risk_level: { type: string, enum: [low, medium, high] }
         risks: { type: array, items: { type: string } }
       required: [risk_level, risks]
+    outputs:
+      risk_level: risk_level
+      risks: risks
     routes: [low, medium, high]
   cleared:
     kind: function

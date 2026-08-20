@@ -38,12 +38,17 @@ nodes:
   write_copy:
     kind: model
     model: smart
+    inputs:
+      brief: brief
+      research_notes: research_notes
     prompt: Write the page copy from the brief and the research notes.
     output_schema:
       type: object
       properties:
         copy: { type: string }
       required: [copy]
+    outputs:
+      copy: copy
     routes: [written]
 
   style:
@@ -58,12 +63,17 @@ nodes:
   revise_copy:
     kind: model
     model: smart
+    inputs:
+      copy: copy
+      findings: findings
     prompt: Rewrite the copy to clear the style findings.
     output_schema:
       type: object
       properties:
         copy: { type: string }
       required: [copy]
+    outputs:
+      copy: copy
     routes: [written]
 
   render:

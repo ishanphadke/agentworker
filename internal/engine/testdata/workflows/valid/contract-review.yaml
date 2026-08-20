@@ -36,9 +36,15 @@ nodes:
       text: contract
     routes: [split]
 
+  # risk_level does two jobs, and they are declared separately: routes
+  # picks the edge from its enum, and outputs is what keeps the label
+  # around for decline to read back.
   assess:
     kind: model
     model: smart
+    inputs:
+      contract: contract
+      clauses: clauses
     prompt: |
       Flag any clause that shifts liability, auto-renews, or limits our
       ability to leave. Quote the clause you mean.
@@ -52,6 +58,9 @@ nodes:
           type: array
           items: { type: string }
       required: [risk_level, risks]
+    outputs:
+      risk_level: risk_level
+      risks: risks
     routes: [low, medium, high]
 
   # Waits as long as it takes. A contract sitting with counsel is not a
@@ -74,12 +83,16 @@ nodes:
   draft_redlines:
     kind: model
     model: smart
+    inputs:
+      risks: risks
     prompt: Draft redlines for the flagged clauses.
     output_schema:
       type: object
       properties:
         redlines: { type: string }
       required: [redlines]
+    outputs:
+      redlines: redlines
     routes: [drafted]
 
   send_redlines:

@@ -34,12 +34,16 @@ nodes:
   draft_announcement:
     kind: model
     model: fast
+    inputs:
+      article: article
     prompt: Draft the social announcement for this piece.
     output_schema:
       type: object
       properties:
         announcement: { type: string }
       required: [announcement]
+    outputs:
+      announcement: announcement
     routes: [drafted]
 
   publish:

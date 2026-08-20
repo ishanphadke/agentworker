@@ -26,9 +26,15 @@ nodes:
     kind: model
     model: fast
     prompt: Route this request.
+    inputs:
+      query: query
     routes: [simple, hard]
     output_schema:
       type: object
+      properties:
+        note: { type: string }
+    outputs:
+      note: messages
   simple_answer:
     kind: model
     model: fast

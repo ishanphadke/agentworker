@@ -330,7 +330,7 @@ type wireBudget struct {
 var allowedFields = map[NodeKind]map[string]bool{
 	KindFunction: {"fn": true, "args": true},
 	KindTool:     {"tool": true, "args": true},
-	KindModel:    {"model": true, "prompt": true, "output_schema": true},
+	KindModel:    {"model": true, "prompt": true, "inputs": true, "output_schema": true, "outputs": true},
 	KindAgent:    {"model": true, "prompt": true, "tools": true, "budget": true},
 	KindHuman:    {"prompt": true, "expires": true},
 	KindSubgraph: {"source": true, "inputs": true, "outputs": true},
@@ -399,7 +399,7 @@ func (w wireNode) toNode(id string) (Node, error) {
 	case KindTool:
 		n.Tool = &ToolNode{Tool: w.Tool, Args: w.Args}
 	case KindModel:
-		n.Model = &ModelNode{Model: w.Model, Prompt: w.Prompt, OutputSchema: w.OutputSchema}
+		n.Model = &ModelNode{Model: w.Model, Prompt: w.Prompt, Inputs: w.Inputs, OutputSchema: w.OutputSchema, Outputs: w.Outputs}
 	case KindAgent:
 		a := &AgentNode{Model: w.Model, Tools: w.Tools}
 		if w.Budget != nil {
