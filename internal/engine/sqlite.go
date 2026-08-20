@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 
-	_ "modernc.org/sqlite"
+	"github.com/ishanphadke/agentworker/internal/sqlitestore"
 )
 
 // SQLiteCheckpointer stores checkpoints in one SQLite file, which is the
@@ -36,44 +36,20 @@ type SQLiteCheckpointer struct {
 var _ Checkpointer = (*SQLiteCheckpointer)(nil)
 
 // OpenSQLite opens or creates a checkpoint store at path. Pass ":memory:"
-// for a throwaway store.
-//
-// WAL is enabled so the daemon can checkpoint a running graph while the
-// server reads sessions for the dashboard.
-//
-// The pool is held to one connection. Two things make that necessary
-// rather than cautious. The pragmas below are per-connection, so a second
-// pooled connection would be opened without them and write with no
-// busy_timeout at all. And Save reads MAX(seq) before it inserts, which
-// starts its transaction as a reader that cannot upgrade once another
-// writer has committed, a conflict busy_timeout does not cover. Without
-// this, concurrent saves fail with SQLITE_BUSY rather than waiting, and a
-// daemon running several agents at once loses most of its checkpoints.
+// for a throwaway store. The connection settings, including the one
+// connection Save's sequence assignment depends on, come from
+// sqlitestore.Open and are explained there.
 func OpenSQLite(path string) (*SQLiteCheckpointer, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := sqlitestore.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("opening %s: %w", path, err)
-	}
-	db.SetMaxOpenConns(1)
-
-	pragmas := []string{
-		"PRAGMA journal_mode = WAL",
-		"PRAGMA busy_timeout = 5000",
-		"PRAGMA foreign_keys = ON",
-		"PRAGMA synchronous = NORMAL",
-	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("%s: %w", p, err)
-		}
+		return nil, err
 	}
 
 	if _, err := db.Exec(schemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("creating schema: %w", err)
 	}
-	if err := migrateColumns(db); err != nil {
+	if err := sqlitestore.MigrateColumns(db, "checkpoints", addedColumns); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrating schema: %w", err)
 	}
@@ -83,63 +59,24 @@ func OpenSQLite(path string) (*SQLiteCheckpointer, error) {
 // Close releases the underlying database.
 func (s *SQLiteCheckpointer) Close() error { return s.db.Close() }
 
-// migrateColumns adds columns a later version of the schema introduced, so
-// a database written before join support still opens. CREATE TABLE IF NOT
-// EXISTS does nothing to a table that already exists, so a new column
-// needs its own step, guarded on whether it is already there.
-func migrateColumns(db *sql.DB) error {
-	have, err := existingColumns(db, "checkpoints")
-	if err != nil {
-		return err
-	}
-	// answer defaults to the JSON literal null rather than {}, since it
-	// stores a *Answer: {} would decode into a non-nil, zero-valued
-	// Answer instead of leaving the field unset.
-	//
-	// park_payload defaults to the empty string for the same reason one
-	// step further along. It holds a Runner's opaque JSON verbatim rather
-	// than an encoding of it, and even null is content: unmarshalling it
-	// yields a json.RawMessage holding the four bytes "null", which is not
-	// the absent payload a checkpoint that never parked has.
-	columns := []struct{ name, dflt string }{
-		{"settled", "'{}'"},
-		{"fired", "'{}'"},
-		{"abandoned", "'{}'"},
-		{"answer", "'null'"},
-		{"park_payload", "''"},
-	}
-	for _, c := range columns {
-		if have[c.name] {
-			continue
-		}
-		if _, err := db.Exec(fmt.Sprintf(
-			`ALTER TABLE checkpoints ADD COLUMN %s TEXT NOT NULL DEFAULT %s`, c.name, c.dflt)); err != nil {
-			return fmt.Errorf("adding column %q: %w", c.name, err)
-		}
-	}
-	return nil
-}
-
-func existingColumns(db *sql.DB, table string) (map[string]bool, error) {
-	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	have := map[string]bool{}
-	for rows.Next() {
-		var (
-			cid, notNull, pk int
-			name, ctype      string
-			dflt             any
-		)
-		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
-			return nil, err
-		}
-		have[name] = true
-	}
-	return have, rows.Err()
+// addedColumns are the columns join support introduced, so a database
+// written before it still opens.
+//
+// answer defaults to the JSON literal null rather than {}, since it stores
+// a *Answer: {} would decode into a non-nil, zero-valued Answer instead of
+// leaving the field unset.
+//
+// park_payload defaults to the empty string for the same reason one step
+// further along. It holds a Runner's opaque JSON verbatim rather than an
+// encoding of it, and even null is content: unmarshalling it yields a
+// json.RawMessage holding the four bytes "null", which is not the absent
+// payload a checkpoint that never parked has.
+var addedColumns = []sqlitestore.Column{
+	{Name: "settled", Decl: "TEXT NOT NULL DEFAULT '{}'"},
+	{Name: "fired", Decl: "TEXT NOT NULL DEFAULT '{}'"},
+	{Name: "abandoned", Decl: "TEXT NOT NULL DEFAULT '{}'"},
+	{Name: "answer", Decl: "TEXT NOT NULL DEFAULT 'null'"},
+	{Name: "park_payload", Decl: "TEXT NOT NULL DEFAULT ''"},
 }
 
 const schemaSQL = `
