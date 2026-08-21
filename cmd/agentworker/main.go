@@ -1,7 +1,12 @@
 // Command agentworker is the CLI entrypoint described in cmd/agentworker/README.md.
 //
-// Only "agent validate" is implemented so far. Every other command prints a
-// clear "not implemented yet" message instead of pretending to work.
+// Only "agent validate" and "agent run" are implemented so far. Every other
+// command prints a clear "not implemented yet" message instead of
+// pretending to work.
+//
+// Exit codes are shared across the subcommands: 0 succeeded, 1 the command
+// ran and the answer was no, 2 the command line was wrong, and 3 the run
+// stopped to wait for a person (see exitParked).
 package main
 
 import (
@@ -47,7 +52,9 @@ func runAgent(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "validate":
 		return runAgentValidate(args[1:], stdout, stderr)
-	case "list", "run":
+	case "run":
+		return runAgentRun(args[1:], stdout, stderr)
+	case "list":
 		fmt.Fprintf(stderr, "agentworker agent %s: not implemented yet\n", args[0])
 		return 1
 	default:
@@ -60,9 +67,9 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `usage: agentworker <command> [arguments]
 
 Commands:
-  agent validate <path>   validate an agent definition
+  agent validate <path>    validate an agent definition
+  agent run <path>         run an agent definition to completion or to a pause
   agent list               not implemented yet
-  agent run                not implemented yet
   init                     not implemented yet
   chat                     not implemented yet
   up                       not implemented yet

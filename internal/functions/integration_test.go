@@ -77,7 +77,7 @@ edges:
     blocked: finish
 `
 
-func newReleaseGateExecutor(t *testing.T) (*engine.Executor, *engine.MemoryCheckpointer) {
+func newReleaseGateExecutor(t *testing.T) *engine.Executor {
 	t.Helper()
 	g, err := engine.Load([]byte(releaseGateDef), nil)
 	if err != nil {
@@ -88,28 +88,16 @@ func newReleaseGateExecutor(t *testing.T) (*engine.Executor, *engine.MemoryCheck
 	}
 
 	reg := engine.NewRegistry().Register(engine.KindFunction, NewRunner(Builtins()))
-	cp := engine.NewMemoryCheckpointer()
-	return &engine.Executor{Graph: g, Runner: reg, Checkpointer: cp}, cp
+	return &engine.Executor{Graph: g, Runner: reg, Checkpointer: engine.NewMemoryCheckpointer()}
 }
 
-// seed writes the starting checkpoint a real tool node would have produced,
-// then hands the thread to the executor as if resuming a run already in
-// progress. This is how external input reaches a graph of nothing but
-// function nodes, which by design can only read state, never fetch it.
-func seed(ctx context.Context, t *testing.T, cp *engine.MemoryCheckpointer, threadID string, channels []engine.Channel, values engine.Writes) {
+// seed starts the thread with the values a real tool node would have
+// fetched. Executor.Start is how external input reaches a graph of nothing
+// but function nodes, which by design can only read state, never fetch it.
+func seed(ctx context.Context, t *testing.T, e *engine.Executor, threadID string, values engine.Writes) {
 	t.Helper()
-	state := engine.NewState(channels)
-	if err := state.Merge(channels, map[string]engine.Writes{"seed": values}); err != nil {
-		t.Fatalf("seeding state: %v", err)
-	}
-	if _, err := cp.Save(ctx, &engine.Checkpoint{
-		ThreadID: threadID,
-		Status:   engine.StatusRunning,
-		State:    state,
-		Next:     []string{"verify"},
-		Attempts: map[string]int{},
-	}); err != nil {
-		t.Fatalf("saving seed checkpoint: %v", err)
+	if _, err := e.Start(ctx, threadID, values); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
 }
 
@@ -117,8 +105,8 @@ func TestReleaseGateRunsEndToEnd(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("clean release reaches ready with an empty brief", func(t *testing.T) {
-		e, cp := newReleaseGateExecutor(t)
-		seed(ctx, t, cp, "clean", e.Graph.Channels, engine.Writes{
+		e := newReleaseGateExecutor(t)
+		seed(ctx, t, e, "clean", engine.Writes{
 			"artifacts": []any{
 				map[string]any{"name": "agentworker-linux-amd64.tar.gz", "signed": true},
 				map[string]any{"name": "agentworker-darwin-arm64.tar.gz", "signed": true},
@@ -144,8 +132,8 @@ func TestReleaseGateRunsEndToEnd(t *testing.T) {
 	})
 
 	t.Run("unsigned artifact blocks the gate and the brief names it", func(t *testing.T) {
-		e, cp := newReleaseGateExecutor(t)
-		seed(ctx, t, cp, "unsigned", e.Graph.Channels, engine.Writes{
+		e := newReleaseGateExecutor(t)
+		seed(ctx, t, e, "unsigned", engine.Writes{
 			"artifacts": []any{
 				map[string]any{"name": "agentworker-linux-amd64.tar.gz", "signed": true},
 				map[string]any{"name": "agentworker-darwin-arm64.tar.gz", "signed": false},
@@ -228,28 +216,13 @@ func TestGarbageCountTakesTheErrorRouteRatherThanOpeningTheGate(t *testing.T) {
 		t.Fatalf("Validate: %v", err)
 	}
 
-	cp := engine.NewMemoryCheckpointer()
 	e := &engine.Executor{
 		Graph:        g,
 		Runner:       engine.NewRegistry().Register(engine.KindFunction, NewRunner(Builtins())),
-		Checkpointer: cp,
+		Checkpointer: engine.NewMemoryCheckpointer(),
 	}
 
-	state := engine.NewState(g.Channels)
-	if err := state.Merge(g.Channels, map[string]engine.Writes{
-		"seed": {"checks_passed": 1e300, "required": 3},
-	}); err != nil {
-		t.Fatalf("seeding state: %v", err)
-	}
-	if _, err := cp.Save(ctx, &engine.Checkpoint{
-		ThreadID: "garbage",
-		Status:   engine.StatusRunning,
-		State:    state,
-		Next:     []string{"gate"},
-		Attempts: map[string]int{},
-	}); err != nil {
-		t.Fatalf("saving seed checkpoint: %v", err)
-	}
+	seed(ctx, t, e, "garbage", engine.Writes{"checks_passed": 1e300, "required": 3})
 
 	final, err := e.Run(ctx, "garbage")
 	if err != nil {

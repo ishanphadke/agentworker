@@ -177,6 +177,62 @@ func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error
 	}
 }
 
+// ErrThreadExists is returned by Start for a thread that already has
+// checkpoints, so a caller can tell "this id is taken" from a store that
+// failed and offer to resume rather than reporting a broken database.
+var ErrThreadExists = errors.New("thread already has checkpoints")
+
+// startWriter is the node id Start attributes its initial values to when
+// it merges them. Merge keys writes by node so a conflict can name who
+// collided, and a run's input has no node behind it: nothing writes
+// alongside it, so the name only ever appears in the message a bad value
+// produces.
+const startWriter = "start"
+
+// Start opens a new thread with initial as its starting channel values and
+// saves the first checkpoint, returning it.
+//
+// This is the door external input comes through. initial is merged into a
+// fresh state through the same Merge every super-step ends with, so a
+// channel the graph does not declare, or a value a reducer cannot take,
+// is refused here exactly as it would be halfway through a run. A caller
+// that hand-built the first checkpoint instead would have to know the
+// entry node, the starting status and the empty Attempts map, and would
+// have skipped that check.
+//
+// It composes with Run rather than replacing it: Start seeds, Run
+// executes, and Run on a thread Start never touched still begins at the
+// entry node with every channel at its zero value.
+//
+// A thread that already has checkpoints is refused with ErrThreadExists,
+// because starting one twice would bury the run already there under a
+// second first step rather than replacing it, and Latest would then read
+// the newer one. That check reads the store and then writes, without a
+// transaction between them, so two processes racing on the same id can
+// still both get through. It catches the mistake a person makes, not one
+// two writers make at the same microsecond.
+func (e *Executor) Start(ctx context.Context, threadID string, initial Writes) (*Checkpoint, error) {
+	if e.Graph == nil || e.Checkpointer == nil {
+		return nil, errors.New("start needs a graph and a checkpointer")
+	}
+	if threadID == "" {
+		return nil, errors.New("start needs a thread id")
+	}
+
+	switch _, err := e.Checkpointer.Latest(ctx, threadID); {
+	case err == nil:
+		return nil, fmt.Errorf("%w: %q", ErrThreadExists, threadID)
+	case !errors.Is(err, ErrNoCheckpoint):
+		return nil, err
+	}
+
+	seed, err := e.seed(threadID, initial)
+	if err != nil {
+		return nil, err
+	}
+	return e.Checkpointer.Save(ctx, seed)
+}
+
 // start returns the checkpoint a run continues from, creating the first one
 // when the thread is new.
 func (e *Executor) start(ctx context.Context, threadID string) (*Checkpoint, error) {
@@ -187,14 +243,26 @@ func (e *Executor) start(ctx context.Context, threadID string) (*Checkpoint, err
 	if !errors.Is(err, ErrNoCheckpoint) {
 		return nil, err
 	}
+	return e.seed(threadID, nil)
+}
 
+// seed builds the first checkpoint of a thread: the entry node active, and
+// every channel at its zero value with initial merged over the top.
+func (e *Executor) seed(threadID string, initial Writes) (*Checkpoint, error) {
 	if _, ok := e.Graph.Node(e.Graph.Entry); !ok {
 		return nil, fmt.Errorf("entry node %q does not exist", e.Graph.Entry)
+	}
+
+	state := NewState(e.Graph.Channels)
+	if len(initial) > 0 {
+		if err := state.Merge(e.Graph.Channels, map[string]Writes{startWriter: initial}); err != nil {
+			return nil, err
+		}
 	}
 	return &Checkpoint{
 		ThreadID: threadID,
 		Status:   StatusRunning,
-		State:    NewState(e.Graph.Channels),
+		State:    state,
 		Next:     []string{e.Graph.Entry},
 		Attempts: map[string]int{},
 	}, nil

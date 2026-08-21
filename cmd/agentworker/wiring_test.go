@@ -169,23 +169,13 @@ func TestRegistryComposesFunctionAndToolBackends(t *testing.T) {
 
 	executor := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints}
 
-	// The graph's input arrives as a starting checkpoint, the way the
-	// executor's own start would have produced one, since a run has no other
-	// door for external values.
-	state := engine.NewState(g.Channels)
-	if err := state.Merge(g.Channels, map[string]engine.Writes{
-		"seed": {"words": []any{"deploy", "the", "release"}},
+	// The graph's input arrives through Executor.Start, which merges it into
+	// a fresh state through the same reducers a mid-run write goes through
+	// and saves the checkpoint the run begins from.
+	if _, err := executor.Start(ctx, threadID, engine.Writes{
+		"words": []any{"deploy", "the", "release"},
 	}); err != nil {
-		t.Fatalf("seeding state: %v", err)
-	}
-	if _, err := checkpoints.Save(ctx, &engine.Checkpoint{
-		ThreadID: threadID,
-		Status:   engine.StatusRunning,
-		State:    state,
-		Next:     []string{g.Entry},
-		Attempts: map[string]int{},
-	}); err != nil {
-		t.Fatalf("saving the seed checkpoint: %v", err)
+		t.Fatalf("Start: %v", err)
 	}
 
 	final, err := executor.Run(ctx, threadID)
