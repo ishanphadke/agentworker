@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -41,23 +42,21 @@ func (s *Store) PutBlock(ctx context.Context, run Run, o Origin, label, content 
 		return WriteResult{}, &BlockLimitError{Label: label, Size: size, Limit: limit}
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
+	var res WriteResult
+	err := s.withWrite(ctx, run, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx,
+			"REPLACE INTO blocks (label, content) VALUES (?, ?)", label, content); err != nil {
+			return fmt.Errorf("writing block %s: %w", label, err)
+		}
+		msg := fmt.Sprintf("put block %s (thread=%s seq=%d)", label, o.Thread, o.Seq)
+		var err error
+		res, err = commitIfChanged(ctx, conn, msg)
+		return err
+	})
 	if err != nil {
 		return WriteResult{}, err
 	}
-	defer conn.Close()
-	if err := beginWrite(ctx, conn, run); err != nil {
-		return WriteResult{}, err
-	}
-	if _, err := conn.ExecContext(ctx,
-		"REPLACE INTO blocks (label, content) VALUES (?, ?)", label, content); err != nil {
-		return WriteResult{}, fmt.Errorf("writing block %s: %w", label, err)
-	}
-	msg := fmt.Sprintf("put block %s (thread=%s seq=%d)", label, o.Thread, o.Seq)
-	return commitIfChanged(ctx, conn, msg)
+	return res, nil
 }
 
 // PutRecord upserts one archival record on run's branch as a single Dolt
@@ -86,75 +85,111 @@ func (s *Store) PutRecord(ctx context.Context, run Run, o Origin, content string
 	}
 	id := recordID(o, content)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return "", WriteResult{}, err
-	}
-	defer conn.Close()
-	if err := beginWrite(ctx, conn, run); err != nil {
-		return "", WriteResult{}, err
-	}
-
-	exists, deadBy, err := recordState(ctx, conn, id)
-	if err != nil {
-		return "", WriteResult{}, err
-	}
-
-	seen := make(map[string]bool, len(supersedes))
-	for _, old := range supersedes {
-		if old == id {
-			return "", WriteResult{}, fmt.Errorf("record cannot supersede itself")
-		}
-		if seen[old] {
-			return "", WriteResult{}, fmt.Errorf("duplicate supersede target %s", old)
-		}
-		seen[old] = true
-		oldExists, by, err := recordState(ctx, conn, old)
+	var res WriteResult
+	err := s.withWrite(ctx, run, func(conn *sql.Conn) error {
+		exists, deadBy, err := recordState(ctx, conn, id)
 		if err != nil {
-			return "", WriteResult{}, err
+			return err
 		}
-		if !oldExists {
-			return "", WriteResult{}, fmt.Errorf("%w: superseding %s on %s", ErrRecordNotFound, old, run.Branch)
+		if err := checkSupersedes(ctx, conn, run, id, supersedes); err != nil {
+			return err
 		}
-		if by != "" && by != id {
-			return "", WriteResult{}, &AlreadySupersededError{ID: old, By: by}
-		}
-	}
 
-	msg := fmt.Sprintf("put record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
-	switch {
-	case !exists:
-		created := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
-		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO records (id, content, source_thread, source_seq, created_at, superseded_by)
-			 VALUES (?, ?, ?, ?, ?, NULL)`,
-			id, content, o.Thread, o.Seq, created); err != nil {
-			return "", WriteResult{}, fmt.Errorf("writing record: %w", err)
+		msg := fmt.Sprintf("put record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
+		switch {
+		case !exists:
+			created := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO records (id, content, source_thread, source_seq, created_at, superseded_by)
+				 VALUES (?, ?, ?, ?, ?, NULL)`,
+				id, content, o.Thread, o.Seq, created); err != nil {
+				return fmt.Errorf("writing record: %w", err)
+			}
+		case deadBy != "":
+			if _, err := conn.ExecContext(ctx,
+				"UPDATE records SET superseded_by = NULL WHERE id = ?", id); err != nil {
+				return fmt.Errorf("re-asserting record %s: %w", id, err)
+			}
+			msg = fmt.Sprintf("re-assert record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
 		}
-	case deadBy != "":
-		if _, err := conn.ExecContext(ctx,
-			"UPDATE records SET superseded_by = NULL WHERE id = ?", id); err != nil {
-			return "", WriteResult{}, fmt.Errorf("re-asserting record %s: %w", id, err)
+		// Setting an edge already in place changes nothing, so a complete
+		// replay falls through to commitIfChanged's no-op.
+		if len(supersedes) > 0 {
+			args := make([]any, 0, len(supersedes)+1)
+			args = append(args, id)
+			for _, old := range supersedes {
+				args = append(args, old)
+			}
+			if _, err := conn.ExecContext(ctx,
+				"UPDATE records SET superseded_by = ? WHERE id IN ("+placeholders(len(supersedes))+")",
+				args...); err != nil {
+				return fmt.Errorf("superseding %s: %w", strings.Join(supersedes, ", "), err)
+			}
 		}
-		msg = fmt.Sprintf("re-assert record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
-	}
-	// Setting an edge already in place changes nothing, so a complete
-	// replay falls through to commitIfChanged's no-op.
-	for _, old := range supersedes {
-		if _, err := conn.ExecContext(ctx,
-			"UPDATE records SET superseded_by = ? WHERE id = ?", id, old); err != nil {
-			return "", WriteResult{}, fmt.Errorf("superseding %s: %w", old, err)
-		}
-	}
 
-	res, err := commitIfChanged(ctx, conn, msg)
+		res, err = commitIfChanged(ctx, conn, msg)
+		return err
+	})
 	if err != nil {
 		return "", WriteResult{}, err
 	}
 	return id, res, nil
+}
+
+// checkSupersedes validates every supersede target for a write of id:
+// no target is id itself or repeated, every target exists, and none is
+// dead by another record's hand. The existence probe is one IN-clause
+// SELECT rather than a query per target, and the checks run per target
+// in the caller's order, so which target fails first does not vary with
+// map iteration. An unknown target fails wrapping ErrRecordNotFound and
+// a target superseded by a different record fails with an
+// *AlreadySupersededError, exactly as the per-target probes this
+// replaces did.
+func checkSupersedes(ctx context.Context, conn *sql.Conn, run Run, id string, supersedes []string) error {
+	if len(supersedes) == 0 {
+		return nil
+	}
+	args := make([]any, len(supersedes))
+	for i, old := range supersedes {
+		args[i] = old
+	}
+	rows, err := conn.QueryContext(ctx,
+		"SELECT id, superseded_by FROM records WHERE id IN ("+placeholders(len(supersedes))+")",
+		args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	state := make(map[string]string, len(supersedes))
+	for rows.Next() {
+		var old string
+		var by sql.NullString
+		if err := rows.Scan(&old, &by); err != nil {
+			return err
+		}
+		state[old] = by.String
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(supersedes))
+	for _, old := range supersedes {
+		if old == id {
+			return fmt.Errorf("record cannot supersede itself")
+		}
+		if seen[old] {
+			return fmt.Errorf("duplicate supersede target %s", old)
+		}
+		seen[old] = true
+		by, ok := state[old]
+		if !ok {
+			return fmt.Errorf("%w: superseding %s on %s", ErrRecordNotFound, old, run.Branch)
+		}
+		if by != "" && by != id {
+			return &AlreadySupersededError{ID: old, By: by}
+		}
+	}
+	return nil
 }
 
 // recordState probes the record with id on conn's selected branch. exists
@@ -173,15 +208,36 @@ func recordState(ctx context.Context, conn *sql.Conn, id string) (exists bool, b
 	return true, ns.String, nil
 }
 
-// beginWrite pins conn to run's branch and resets its working set, so a
-// crashed earlier write's uncommitted leftovers are discarded instead of
-// riding along in this write's commit.
+// withWrite runs fn on a connection pinned to run's branch after
+// beginWrite's crash hygiene. It is the chokepoint for every write on a
+// run branch, as withDB and withRef are for branch-set work and
+// single-ref reads.
+func (s *Store) withWrite(ctx context.Context, run Run, fn func(conn *sql.Conn) error) error {
+	return s.withConn(ctx, func(conn *sql.Conn) error {
+		if err := beginWrite(ctx, conn, run); err != nil {
+			return err
+		}
+		return fn(conn)
+	})
+}
+
+// beginWrite pins conn to run's branch and discards its uncommitted
+// working set, so every write starts from the branch's committed head.
 func beginWrite(ctx context.Context, conn *sql.Conn, run Run) error {
 	if err := useBranch(ctx, conn, run.Branch); err != nil {
 		return err
 	}
+	return resetHard(ctx, conn, run.Branch)
+}
+
+// resetHard discards the uncommitted working set of the branch conn is
+// pinned to, named again by ref only for the error message. This is the
+// crash-hygiene step every mutating path runs right after pinning its
+// branch: anything a crashed earlier process left staged is dropped here
+// rather than silently riding along in the next commit.
+func resetHard(ctx context.Context, conn *sql.Conn, ref string) error {
 	if _, err := conn.ExecContext(ctx, "CALL DOLT_RESET('--hard')"); err != nil {
-		return fmt.Errorf("resetting %s: %w", run.Branch, err)
+		return fmt.Errorf("resetting %s: %w", ref, err)
 	}
 	return nil
 }
