@@ -19,6 +19,7 @@ import (
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/functions"
+	"github.com/ishanphadke/agentworker/internal/memory"
 	"github.com/ishanphadke/agentworker/internal/models"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/permissions"
@@ -47,6 +48,9 @@ type runOptions struct {
 	thread   string
 	modelURL string
 	rules    string
+
+	memoryDir   string
+	memoryGroup string
 
 	set   stringList
 	deny  stringList
@@ -77,6 +81,17 @@ func runAgentRun(args []string, stdout, stderr io.Writer) int {
 	fset.StringVar(&o.thread, "thread", "", "id for this run (default: one derived from the graph's name)")
 	fset.StringVar(&o.modelURL, "model-url", "", "base URL of an OpenAI-compatible model server (default "+models.DefaultBaseURL+")")
 	fset.StringVar(&o.rules, "permissions", "", "permission rules file (default <home>/"+rulesName+", when it exists)")
+	// Memory configuration is machine-local, never in the portable YAML:
+	// which machine holds the store and which group a run belongs to is
+	// deployment rather than workflow, so both arrive as flags the way
+	// --model-url does. Both set means memory is active. With neither,
+	// the memory tools are simply not registered, and a graph naming one
+	// fails with the registry's ordinary unregistered-tool error.
+	// Registering them over a stub empty store instead, so a shared graph
+	// could be exercised without configuring one, was considered and
+	// deferred until the ingest era needs it.
+	fset.StringVar(&o.memoryDir, "memory-dir", "", "directory of the cross-run memory store, activating the memory tools (needs --memory-group)")
+	fset.StringVar(&o.memoryGroup, "memory-group", "", "memory group this run reads and writes as (needs --memory-dir)")
 	fset.Var(&o.set, "set", "starting channel value as name=value, repeatable")
 	fset.Var(&o.deny, "deny", "permission rule denying matching tool calls, repeatable")
 	fset.Var(&o.ask, "ask", "permission rule asking about matching tool calls, repeatable")
@@ -87,6 +102,10 @@ func runAgentRun(args []string, stdout, stderr io.Writer) int {
 	}
 	if fset.NArg() != 1 {
 		fset.Usage()
+		return 2
+	}
+	if (o.memoryDir == "") != (o.memoryGroup == "") {
+		fmt.Fprintln(stderr, "agent run: --memory-dir and --memory-group configure memory together: give both or neither")
 		return 2
 	}
 	o.path = fset.Arg(0)
@@ -141,7 +160,24 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	}
 	defer spans.Close()
 
-	registry, err := newRegistry(rules, spans, o.modelURL)
+	// An interrupt cancels the run rather than killing it: the executor
+	// turns a dead context into a cancelled checkpoint, so the work up to
+	// that point stays on disk to be rewound or forked from. It exists
+	// before the memory store opens so a Ctrl+C during a wait on the
+	// store's directory lock aborts the open too.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	mem, err := openMemory(ctx, o)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if mem != nil {
+		defer mem.Close()
+	}
+
+	registry, err := newRegistry(rules, spans, o.modelURL, mem)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -154,12 +190,6 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-
-	// An interrupt cancels the run rather than killing it: the executor
-	// turns a dead context into a cancelled checkpoint, so the work up to
-	// that point stays on disk to be rewound or forked from.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 
 	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints}
 
@@ -176,6 +206,10 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
 	final, err := e.Run(ctx, threadID)
+	// Post-run memory completion, merging this thread's run branches into
+	// the group on success and discarding them on failure, is
+	// agentworker-19o and lands at this seam, where the run has ended
+	// every way it can and the store is still open.
 	if err != nil {
 		// Run hands back the failed checkpoint alongside the cause, so
 		// where it stopped is reportable even though the run is over.
@@ -208,8 +242,9 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 // newRegistry builds the dispatch table over the real backends. KindAgent
 // is absent because nothing implements it yet, and a graph using one gets
 // the registry's own error naming the kind rather than a runner that
-// pretends.
-func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string) (*engine.Registry, error) {
+// pretends. mem is nil when memory is unconfigured, and nil registers no
+// memory tools.
+func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships. A real installation
 	// mounts more, which is what agentworker-2v5's daemon and the MCP work
@@ -217,6 +252,19 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 	for _, t := range []tools.Tool{tools.Uppercase, tools.Add} {
 		if err := toolReg.Register(t); err != nil {
 			return nil, fmt.Errorf("registering tools: %w", err)
+		}
+	}
+	if mem != nil {
+		// The memory tools join the same registry as the builtins, so
+		// they are permission-gated and spanned like every other tool.
+		for _, t := range []tools.Tool{
+			memory.LoadMemoryTool(mem),
+			memory.ReadMemoryTool(keywordSearcher{store: mem}),
+			memory.UpdateMemoryTool(mem),
+		} {
+			if err := toolReg.Register(t); err != nil {
+				return nil, fmt.Errorf("registering memory tools: %w", err)
+			}
 		}
 	}
 
@@ -229,6 +277,48 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 		Register(engine.KindFunction, functions.NewRunner(functions.Builtins())).
 		Register(engine.KindTool, toolRunner).
 		Register(engine.KindModel, models.NewRunner(modelURL)), nil
+}
+
+// openMemory opens the store the memory flags point at and ensures the
+// run's group exists, or returns nil with memory unconfigured. The open
+// is strictly lazy: embedded Dolt takes an exclusive lock on the
+// directory and a real startup cost, so a run that never asked for
+// memory must not pay either. CreateGroup is idempotent, which makes the
+// group flag self-serve: naming a group is what creates it.
+func openMemory(ctx context.Context, o runOptions) (*memory.Store, error) {
+	if o.memoryDir == "" {
+		return nil, nil
+	}
+	s, err := memory.Open(ctx, o.memoryDir, memory.Options{})
+	if err != nil {
+		return nil, fmt.Errorf("opening the memory store: %w", err)
+	}
+	if err := s.CreateGroup(ctx, o.memoryGroup); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("creating memory group %q: %w", o.memoryGroup, err)
+	}
+	return s, nil
+}
+
+// keywordSearcher adapts the store's keyword search to the Searcher
+// interface read_memory declares on its consuming side. Keyword-only for
+// v1: vector and hybrid search need stored embeddings, nothing embeds at
+// write time until agentworker-imo lands, and a hybrid call with no
+// query vector only degrades to this same keyword leg.
+type keywordSearcher struct {
+	store *memory.Store
+}
+
+func (k keywordSearcher) Search(ctx context.Context, group, query string, limit int) ([]memory.Record, error) {
+	hits, err := k.store.SearchKeyword(ctx, group, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	recs := make([]memory.Record, len(hits))
+	for i, h := range hits {
+		recs[i] = h.Record
+	}
+	return recs, nil
 }
 
 // openHome returns the directory the databases live in, creating it if it
@@ -282,6 +372,14 @@ type rulesFile struct {
 // matching nothing is an ask, and an ask parks the run. A first run of an
 // unfamiliar graph stops and says what it wanted to do rather than doing
 // it.
+//
+// With memory configured, memory.DefaultRules for the run's group is
+// layered in last, so an unattended run never parks on the default ask
+// for its own group's memory access. Last within each category keeps a
+// rule the user wrote as the reported cause on a tie, and precedence
+// between categories is the permission engine's own (deny beats ask
+// beats allow, whatever the order of arrival), so a user's deny wins
+// over the bundled allows the same way it wins over any other allow.
 func ruleSet(home string, o runOptions) (permissions.RuleSet, error) {
 	f, err := readRules(home, o.rules)
 	if err != nil {
@@ -294,6 +392,15 @@ func ruleSet(home string, o runOptions) (permissions.RuleSet, error) {
 	)
 	if err != nil {
 		return permissions.RuleSet{}, fmt.Errorf("permission rules: %w", err)
+	}
+	if o.memoryDir != "" {
+		def, err := memory.DefaultRules(o.memoryGroup)
+		if err != nil {
+			return permissions.RuleSet{}, fmt.Errorf("memory group %q: %w", o.memoryGroup, err)
+		}
+		rs.Deny = append(rs.Deny, def.Deny...)
+		rs.Ask = append(rs.Ask, def.Ask...)
+		rs.Allow = append(rs.Allow, def.Allow...)
 	}
 	return rs, nil
 }
