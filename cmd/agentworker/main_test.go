@@ -69,10 +69,10 @@ func TestRunDispatch(t *testing.T) {
 			wantStderr: "agentworker agent list: not implemented yet",
 		},
 		{
-			name:       "agent run not implemented",
+			name:       "agent run with no path",
 			args:       []string{"agent", "run"},
-			wantCode:   1,
-			wantStderr: "agentworker agent run: not implemented yet",
+			wantCode:   2,
+			wantStderr: "usage: agentworker agent run",
 		},
 		{
 			name:       "agent validate with no path",

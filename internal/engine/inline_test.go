@@ -57,7 +57,8 @@ nodes:
     model: fast
     prompt: Write something.
     routes: [done]
-    output_schema: { type: object }
+    output_schema: { type: object, properties: { text: { type: string } } }
+    outputs: { text: draft }
   validate:
     kind: subgraph
     source: validator.yaml
@@ -138,6 +139,58 @@ func TestInlineAppliesChannelMapping(t *testing.T) {
 	}
 	if got := check.Function.Args["input"]; got != "draft" {
 		t.Errorf("arg input = %q, want the parent channel %q", got, "draft")
+	}
+}
+
+// A model node's inputs and outputs name channels exactly as a function
+// node's args do, so the same mapping has to reach them. Left unrenamed,
+// the pasted node would read and write the subgraph's inner names, which
+// the parent does not declare, and every use of a subgraph holding a model
+// node would fail to load.
+func TestInlineAppliesChannelMappingToAModelNode(t *testing.T) {
+	const grader = `
+version: v1
+name: grader
+entry: grade
+state:
+  text: string
+  verdict: string
+nodes:
+  grade:
+    kind: model
+    model: fast
+    prompt: Grade it.
+    inputs: { text: text }
+    output_schema: { type: object, properties: { verdict: { type: string } } }
+    outputs: { verdict: verdict }
+`
+	const parent = `
+version: v1
+name: parent
+entry: review
+state:
+  article: string
+  grade: string
+nodes:
+  review:
+    kind: subgraph
+    source: grader.yaml
+    inputs: { text: article }
+    outputs: { verdict: grade }
+`
+	g, err := Load([]byte(parent), mapResolver{"grader.yaml": grader})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	n, ok := g.Node("review.grade")
+	if !ok {
+		t.Fatal("inlined node missing")
+	}
+	if got := n.Model.Inputs["text"]; got != "article" {
+		t.Errorf("input text = %q, want the parent channel %q", got, "article")
+	}
+	if got := n.Model.Outputs["verdict"]; got != "grade" {
+		t.Errorf("output verdict = %q, want the parent channel %q", got, "grade")
 	}
 }
 

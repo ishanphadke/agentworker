@@ -37,37 +37,52 @@ nodes:
       messages: threads
     routes: [ready]
 
+  # All three write their own "summary" property into the one summaries
+  # channel, which is what the append reducer is for. Nothing in the
+  # schema has to know that: outputs is where the fan-in is said.
   summarize_urgent:
     kind: model
     model: fast
+    inputs:
+      threads: threads
     prompt: Summarize the threads that look time sensitive.
     output_schema:
       type: object
       properties:
         summary: { type: string }
       required: [summary]
+    outputs:
+      summary: summaries
     routes: [summarized]
 
   summarize_projects:
     kind: model
     model: fast
+    inputs:
+      threads: threads
     prompt: Summarize the threads tied to ongoing projects.
     output_schema:
       type: object
       properties:
         summary: { type: string }
       required: [summary]
+    outputs:
+      summary: summaries
     routes: [summarized]
 
   summarize_rest:
     kind: model
     model: fast
+    inputs:
+      threads: threads
     prompt: Summarize everything else briefly.
     output_schema:
       type: object
       properties:
         summary: { type: string }
       required: [summary]
+    outputs:
+      summary: summaries
     routes: [summarized]
 
   collate:
@@ -84,6 +99,8 @@ nodes:
   extract_actions:
     kind: model
     model: smart
+    inputs:
+      summaries: summaries
     prompt: |
       Pull out anything that needs a reply or a decision, with who owes it.
     output_schema:
@@ -93,17 +110,24 @@ nodes:
           type: array
           items: { type: string }
       required: [items]
+    outputs:
+      items: action_items
     routes: [extracted]
 
   compose:
     kind: model
     model: smart
+    inputs:
+      summaries: summaries
+      actions: action_items
     prompt: Write the digest, leading with anything that needs a reply.
     output_schema:
       type: object
       properties:
         digest: { type: string }
       required: [digest]
+    outputs:
+      digest: digest
     routes: [composed]
 
   deliver:

@@ -170,9 +170,19 @@
           "kind": true, "routes": true, "retry": true,
           "model": { "type": "string", "description": "Model alias resolved by internal/models." },
           "prompt": { "type": "string" },
+          "inputs": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Keyed by the model's name for a value, valued by the channel it comes from. Sent as a separate message, never interpolated into prompt."
+          },
           "output_schema": {
             "type": "object",
             "description": "Required when the node declares routes, because a route label has to come from a declared enum to be checked against the edges at load."
+          },
+          "outputs": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Keyed by schema property, valued by the channel it is written to. The only source of writes, so a node declaring an output_schema must declare this too. Two properties may not name one channel."
           }
         },
         "additionalProperties": false

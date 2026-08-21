@@ -20,6 +20,8 @@ nodes:
   classify:
     kind: model
     model: fast
+    inputs:
+      alert: alert
     prompt: |
       Rate this alert. Page only for something actively breaking users.
     output_schema:
@@ -29,6 +31,8 @@ nodes:
           type: string
           enum: [page, investigate, log]
       required: [severity]
+    outputs:
+      severity: severity
     routes: [page, investigate, log]
 
   # Open ended, so an agent rather than a fixed chain.
@@ -62,12 +66,17 @@ nodes:
   propose_fix:
     kind: model
     model: smart
+    inputs:
+      alert: alert
+      timeline: timeline
     prompt: Write the remediation steps, most reversible first.
     output_schema:
       type: object
       properties:
         remediation: { type: string }
       required: [remediation]
+    outputs:
+      remediation: remediation
     routes: [proposed]
 
   approve_fix:

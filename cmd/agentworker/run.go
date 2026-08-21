@@ -1,0 +1,510 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/goccy/go-yaml"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/functions"
+	"github.com/ishanphadke/agentworker/internal/models"
+	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/tools"
+)
+
+// exitParked is what "agent run" exits with when the run stopped to wait
+// for a person. A parked run is neither a success nor a failure: the graph
+// did what it was asked and is waiting, and a script that treats it as
+// either gets the wrong answer. 0 and 1 are already spoken for and 2 is
+// this CLI's usage error, so the third outcome needs a third code.
+const exitParked = 3
+
+// homeName is the directory under the user's home that holds the
+// databases, matching the one README.md says "agentworker init" creates.
+const homeName = ".agentworker"
+
+// rulesName is the permission rules file read out of the home directory
+// when --permissions names none.
+const rulesName = "permissions.yaml"
+
+// runOptions is everything "agent run" takes from the command line.
+type runOptions struct {
+	path     string
+	home     string
+	thread   string
+	modelURL string
+	rules    string
+
+	set   stringList
+	deny  stringList
+	ask   stringList
+	allow stringList
+}
+
+// stringList collects a repeatable flag in the order it was given.
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ", ") }
+
+func (l *stringList) Set(v string) error {
+	*l = append(*l, v)
+	return nil
+}
+
+func runAgentRun(args []string, stdout, stderr io.Writer) int {
+	var o runOptions
+
+	fset := flag.NewFlagSet("agent run", flag.ContinueOnError)
+	fset.SetOutput(stderr)
+	fset.Usage = func() {
+		fmt.Fprintln(stderr, "usage: agentworker agent run [flags] <path-to-yaml>")
+		fset.PrintDefaults()
+	}
+	fset.StringVar(&o.home, "home", "", "directory holding the checkpoint and span databases (default ~/"+homeName+")")
+	fset.StringVar(&o.thread, "thread", "", "id for this run (default: one derived from the graph's name)")
+	fset.StringVar(&o.modelURL, "model-url", "", "base URL of an OpenAI-compatible model server (default "+models.DefaultBaseURL+")")
+	fset.StringVar(&o.rules, "permissions", "", "permission rules file (default <home>/"+rulesName+", when it exists)")
+	fset.Var(&o.set, "set", "starting channel value as name=value, repeatable")
+	fset.Var(&o.deny, "deny", "permission rule denying matching tool calls, repeatable")
+	fset.Var(&o.ask, "ask", "permission rule asking about matching tool calls, repeatable")
+	fset.Var(&o.allow, "allow", "permission rule allowing matching tool calls, repeatable")
+
+	if err := fset.Parse(args); err != nil {
+		return 2
+	}
+	if fset.NArg() != 1 {
+		fset.Usage()
+		return 2
+	}
+	o.path = fset.Arg(0)
+
+	return runDefinition(o, stdout, stderr)
+}
+
+// runDefinition is the composition root: it loads the definition, builds
+// the registry over the real backends, opens the stores, starts a thread
+// with the values the command line supplied, and reports where the run got
+// to.
+//
+// Everything it can refuse, it refuses before the first node runs. A bad
+// --set, a permission file that does not parse, a thread id already in use:
+// each of those costs nothing to catch here and costs a half-finished run
+// to catch later.
+func runDefinition(o runOptions, stdout, stderr io.Writer) int {
+	g, ok := loadDefinition(o.path, stderr)
+	if !ok {
+		return 1
+	}
+
+	initial, err := initialWrites(g, o.set)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	home, err := openHome(o.home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	rules, err := ruleSet(home, o)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	checkpoints, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	if err != nil {
+		fmt.Fprintf(stderr, "opening the checkpoint store: %v\n", err)
+		return 1
+	}
+	defer checkpoints.Close()
+
+	spans, err := observability.OpenSQLiteRecorder(filepath.Join(home, "spans.db"))
+	if err != nil {
+		fmt.Fprintf(stderr, "opening the span store: %v\n", err)
+		return 1
+	}
+	defer spans.Close()
+
+	registry, err := newRegistry(rules, spans, o.modelURL)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	threadID := o.thread
+	if threadID == "" {
+		if threadID, err = newThreadID(g.Name); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+	}
+
+	// An interrupt cancels the run rather than killing it: the executor
+	// turns a dead context into a cancelled checkpoint, so the work up to
+	// that point stays on disk to be rewound or forked from.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints}
+
+	if _, err := e.Start(ctx, threadID, initial); err != nil {
+		if errors.Is(err, engine.ErrThreadExists) {
+			fmt.Fprintf(stderr, "thread %q already ran in %s, and starting it again would bury it: pass a different --thread\n", threadID, home)
+			return 1
+		}
+		fmt.Fprintf(stderr, "%s: could not start the run: %v\n", o.path, err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "running %q as thread %s\n", g.Name, threadID)
+	fmt.Fprintf(stdout, "state in %s\n", home)
+
+	final, err := e.Run(ctx, threadID)
+	if err != nil {
+		// Run hands back the failed checkpoint alongside the cause, so
+		// where it stopped is reportable even though the run is over.
+		if final != nil && final.Node != "" {
+			fmt.Fprintf(stderr, "thread %s failed at node %q\n", threadID, final.Node)
+		} else {
+			fmt.Fprintf(stderr, "thread %s failed\n", threadID)
+		}
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	switch final.Status {
+	case engine.StatusSucceeded:
+		fmt.Fprintf(stdout, "thread %s succeeded at checkpoint %d\n", threadID, final.Seq)
+		writeState(stdout, g, final.State)
+		return 0
+
+	case engine.StatusAwaitingApproval:
+		reportParked(stdout, g, final)
+		return exitParked
+
+	default:
+		fmt.Fprintf(stderr, "thread %s ended %s at checkpoint %d\n", threadID, final.Status, final.Seq)
+		writeState(stderr, g, final.State)
+		return 1
+	}
+}
+
+// newRegistry builds the dispatch table over the real backends. KindAgent
+// is absent because nothing implements it yet, and a graph using one gets
+// the registry's own error naming the kind rather than a runner that
+// pretends.
+func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string) (*engine.Registry, error) {
+	toolReg := tools.NewRegistry()
+	// The two illustrative tools internal/tools ships. A real installation
+	// mounts more, which is what agentworker-2v5's daemon and the MCP work
+	// are for; neither changes the shape of this wiring.
+	for _, t := range []tools.Tool{tools.Uppercase, tools.Add} {
+		if err := toolReg.Register(t); err != nil {
+			return nil, fmt.Errorf("registering tools: %w", err)
+		}
+	}
+
+	toolRunner, err := tools.NewToolRunner(toolReg, rules, rec)
+	if err != nil {
+		return nil, err
+	}
+
+	return engine.NewRegistry().
+		Register(engine.KindFunction, functions.NewRunner(functions.Builtins())).
+		Register(engine.KindTool, toolRunner).
+		Register(engine.KindModel, models.NewRunner(modelURL)), nil
+}
+
+// openHome returns the directory the databases live in, creating it if it
+// is not there.
+//
+// The default is ~/.agentworker, which README.md already names as the
+// installation directory. Two alternatives were on the table and both are
+// worse. Beside the definition scatters a database into whatever directory
+// a user keeps their YAML in, which is usually a repository, and the first
+// thing they would notice is a .db file in git status. Keyed to the
+// definition's path makes one agent's history depend on where the file
+// happens to sit, so moving the file loses every thread it ever ran.
+//
+// 0o700 because checkpoints hold whatever passed through the run's
+// channels, which is the user's data and nobody else's business.
+func openHome(dir string) (string, error) {
+	if dir == "" {
+		h, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("finding your home directory to put %s in: %w", homeName, err)
+		}
+		dir = filepath.Join(h, homeName)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("creating %s: %w", dir, err)
+	}
+	return dir, nil
+}
+
+// rulesFile mirrors the deny/ask/allow grouping agents/README.md documents,
+// which is the grouping permissions.ParseRuleSet takes.
+type rulesFile struct {
+	Deny  []string `yaml:"deny"`
+	Ask   []string `yaml:"ask"`
+	Allow []string `yaml:"allow"`
+}
+
+// ruleSet builds the rules in force for this run from a file plus the
+// --deny, --ask and --allow flags.
+//
+// Both, rather than one or the other. A file is where a rule that should
+// outlive one invocation belongs, and typing the same --allow on every run
+// is how a user ends up wrapping the command in a script nobody audits.
+// Flags are for the run in front of you, which is most of what a one-shot
+// command does. Within a group the file's rules come first, so a file rule
+// is the one reported as the cause on a tie; which group a rule is in is
+// what decides the verdict, and deny beats ask beats allow whatever order
+// they arrived in.
+//
+// No rules at all is the deliberate default and it fails closed: a call
+// matching nothing is an ask, and an ask parks the run. A first run of an
+// unfamiliar graph stops and says what it wanted to do rather than doing
+// it.
+func ruleSet(home string, o runOptions) (permissions.RuleSet, error) {
+	f, err := readRules(home, o.rules)
+	if err != nil {
+		return permissions.RuleSet{}, err
+	}
+	rs, err := permissions.ParseRuleSet(
+		append(f.Deny, o.deny...),
+		append(f.Ask, o.ask...),
+		append(f.Allow, o.allow...),
+	)
+	if err != nil {
+		return permissions.RuleSet{}, fmt.Errorf("permission rules: %w", err)
+	}
+	return rs, nil
+}
+
+// readRules loads the rules file. A path the user named has to exist,
+// because they asked for it and silently running with no rules would be
+// the one mistake worth catching. The default path not existing is the
+// ordinary state of a machine nobody has configured yet.
+func readRules(home, path string) (rulesFile, error) {
+	named := path != ""
+	if !named {
+		path = filepath.Join(home, rulesName)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !named && errors.Is(err, fs.ErrNotExist) {
+			return rulesFile{}, nil
+		}
+		return rulesFile{}, fmt.Errorf("permission rules %s: %w", path, err)
+	}
+
+	var f rulesFile
+	if err := yaml.UnmarshalWithOptions(data, &f, yaml.Strict()); err != nil {
+		return rulesFile{}, fmt.Errorf("permission rules %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// initialWrites turns the --set flags into the values Executor.Start seeds
+// the thread with, reading each one as the type its channel declares. The
+// declared type is the only thing that can tell "3" the integer from "3"
+// the string, and guessing would make a graph's behaviour depend on what
+// its input happened to look like.
+//
+// A name the graph does not declare is passed through as the text it was
+// given rather than guessed at, so Start's merge refuses it with the same
+// message a node writing an undeclared channel gets. That message is
+// worded in one place, and this is not it.
+func initialWrites(g *engine.Graph, sets []string) (engine.Writes, error) {
+	if len(sets) == 0 {
+		return nil, nil
+	}
+
+	out := make(engine.Writes, len(sets))
+	for _, s := range sets {
+		name, raw, found := strings.Cut(s, "=")
+		if !found || name == "" {
+			return nil, fmt.Errorf("--set %s: want name=value", s)
+		}
+		if _, already := out[name]; already {
+			return nil, fmt.Errorf("--set %s: channel %q is already set, and a step carries one write per channel: give the whole value once", s, name)
+		}
+
+		c, declared := g.Channel(name)
+		if !declared {
+			out[name] = raw
+			continue
+		}
+		v, err := channelValue(*c, raw)
+		if err != nil {
+			return nil, fmt.Errorf("--set %s: %w", s, err)
+		}
+		out[name] = v
+	}
+	return out, nil
+}
+
+// channelValue reads one --set value as the type its channel declares.
+// Array and object take JSON, which is the only notation that can express
+// them and the one the state itself is stored in.
+func channelValue(c engine.Channel, raw string) (any, error) {
+	switch c.Type {
+	case engine.TypeString:
+		return raw, nil
+
+	case engine.TypeInteger:
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return nil, fmt.Errorf("channel %q holds an integer, and %q is not one", c.Name, raw)
+		}
+		return n, nil
+
+	case engine.TypeNumber:
+		n, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return nil, fmt.Errorf("channel %q holds a number, and %q is not one", c.Name, raw)
+		}
+		return n, nil
+
+	case engine.TypeBoolean:
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, fmt.Errorf("channel %q holds a boolean, and %q is not one", c.Name, raw)
+		}
+		return b, nil
+
+	case engine.TypeArray:
+		var v []any
+		if err := json.Unmarshal([]byte(raw), &v); err != nil {
+			return nil, fmt.Errorf("channel %q holds an array, and %q is not JSON for one: %w", c.Name, raw, err)
+		}
+		return v, nil
+
+	case engine.TypeObject:
+		var v map[string]any
+		if err := json.Unmarshal([]byte(raw), &v); err != nil {
+			return nil, fmt.Errorf("channel %q holds an object, and %q is not JSON for one: %w", c.Name, raw, err)
+		}
+		return v, nil
+	}
+	return nil, fmt.Errorf("channel %q has type %s, which this build cannot read off a command line", c.Name, c.Type)
+}
+
+// newThreadID makes an id a person can read off the terminal and type back
+// in: the graph's name, so threads sort by the agent that made them, and
+// four random bytes, so two runs of the same graph in the same second do
+// not collide.
+func newThreadID(name string) (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generating a thread id: %w", err)
+	}
+	return fmt.Sprintf("%s-%x", slug(name), b), nil
+}
+
+// slug reduces a graph name to what reads well in a thread id and in a
+// shell. A name is free text in the definition, so it may hold anything.
+func slug(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + ('a' - 'A'))
+		default:
+			b.WriteByte('-')
+		}
+	}
+	if b.Len() == 0 {
+		return "run"
+	}
+	return b.String()
+}
+
+// writeState reports every channel the graph declares, in the order the
+// definition declares them, so the report reads like the state block the
+// user wrote. Values are JSON so an empty string is visibly a string and
+// an empty array is visibly an array.
+func writeState(w io.Writer, g *engine.Graph, s *engine.State) {
+	if s == nil || len(g.Channels) == 0 {
+		return
+	}
+
+	width := 0
+	for _, c := range g.Channels {
+		if len(c.Name) > width {
+			width = len(c.Name)
+		}
+	}
+	for _, c := range g.Channels {
+		v, _ := s.Get(c.Name)
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			fmt.Fprintf(w, "  %-*s = %v\n", width, c.Name, v)
+			continue
+		}
+		fmt.Fprintf(w, "  %-*s = %s\n", width, c.Name, encoded)
+	}
+}
+
+// reportParked says what the run is waiting for and, with it, everything an
+// answer needs: Approve is keyed on (thread, the Seq the question was
+// rendered from) and takes a route, so a report missing any of the three
+// leaves a run nobody can unblock.
+//
+// Where the choices come from depends on why the run parked. A human node
+// is a pause its author placed, and its routes are the answers they wrote
+// down. Any other kind parked from inside its Runner, and the routes on the
+// node are what it will emit once it finishes rather than what a person
+// picks between: for a tool node that is internal/tools' own approve or
+// deny.
+func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
+	fmt.Fprintf(w, "thread %s is waiting for a person\n", cp.ThreadID)
+
+	kind := "unknown"
+	prompt := ""
+	var choices []string
+
+	if n, found := g.Node(cp.Node); found {
+		kind = n.Kind.String()
+		choices = n.Routes
+		switch {
+		case n.Kind == engine.KindHuman && n.Human != nil:
+			prompt = strings.TrimSpace(n.Human.Prompt)
+		case n.Kind == engine.KindTool && n.Tool != nil:
+			kind = fmt.Sprintf("tool %s", n.Tool.Tool)
+			choices = []string{tools.RouteApprove, tools.RouteDeny}
+		}
+	}
+
+	fmt.Fprintf(w, "  node       %s (%s)\n", cp.Node, kind)
+	fmt.Fprintf(w, "  checkpoint %d\n", cp.Seq)
+	if len(choices) > 0 {
+		fmt.Fprintf(w, "  answer     %s\n", strings.Join(choices, " | "))
+	}
+	if prompt != "" {
+		for _, line := range strings.Split(prompt, "\n") {
+			fmt.Fprintf(w, "  | %s\n", line)
+		}
+	}
+	fmt.Fprintln(w, "answering a parked thread is not implemented yet; the thread and checkpoint above are what it will take.")
+}

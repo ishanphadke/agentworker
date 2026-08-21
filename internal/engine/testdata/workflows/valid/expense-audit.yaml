@@ -59,6 +59,10 @@ nodes:
   explain_mismatch:
     kind: model
     model: fast
+    inputs:
+      computed: computed_total
+      claimed: claimed_total
+      violations: violations
     prompt: |
       Explain, in one paragraph a claimant will understand, where the
       totals diverge.
@@ -67,6 +71,8 @@ nodes:
       properties:
         outcome: { type: string }
       required: [outcome]
+    outputs:
+      outcome: outcome
     routes: [explained]
 
   approver:

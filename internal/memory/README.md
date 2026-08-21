@@ -38,4 +38,4 @@ Embeddings come from the model layer (an `embed` alias, typically an Ollama embe
 
 ## Building
 
-The embedded Dolt engine depends on `go-icu-regex`, which links the system ICU libraries through cgo. On machines without ICU development headers, build with `-tags gms_pure_go` to select go-mysql-server's pure-Go regexp fallback (MySQL `REGEXP` semantics degrade to Go's `regexp`, which nothing in this package uses).
+The embedded Dolt engine depends on `go-icu-regex`, which links the system ICU libraries through cgo and has no bundled fallback. A `replace` directive in `go.mod` points it at `third_party/go-icu-regex`, which is go-mysql-server's own pure-Go implementation of the same API, so `go build` works without ICU headers and without a build tag. MySQL `REGEXP` semantics degrade to Go's `regexp`, which nothing here uses.

@@ -15,9 +15,14 @@ state:
   verdict: string
 
 nodes:
+  # inputs and outputs name this subgraph's own channels. Inlining
+  # rewrites whichever of them the parent maps, the same way it already
+  # rewrites a function or tool node's args.
   extract:
     kind: model
     model: fast
+    inputs:
+      text: text
     prompt: |
       List every checkable factual claim in the text. Do not evaluate them.
     output_schema:
@@ -27,6 +32,8 @@ nodes:
           type: array
           items: { type: string }
       required: [claims]
+    outputs:
+      claims: claims
     routes: [found, none]
 
   research:
@@ -46,12 +53,17 @@ nodes:
   summarize:
     kind: model
     model: smart
+    inputs:
+      claims: claims
+      evidence: evidence
     prompt: Summarize which claims hold up and which do not.
     output_schema:
       type: object
       properties:
         verdict: { type: string }
       required: [verdict]
+    outputs:
+      verdict: verdict
     routes: [done]
 
   nothing_to_check:

@@ -31,6 +31,8 @@ nodes:
   write:
     kind: model
     model: smart
+    inputs:
+      call: call_for_proposals
     prompt: |
       Write the proposal against the call. Address every stated criterion.
     output_schema:
@@ -38,12 +40,20 @@ nodes:
       properties:
         draft: { type: string }
       required: [draft]
+    outputs:
+      draft: draft
     routes: [drafted]
 
   # Separate node, explicit rubric, no access to the writer's reasoning.
+  #
+  # The two properties are named for what the model produces, not for
+  # where they land: "scores" goes to rubric_scores and "critique" to the
+  # channel that happens to share its name. Only outputs decides.
   critique:
     kind: model
     model: smart
+    inputs:
+      draft: draft
     prompt: |
       Score the draft against each rubric criterion from 1 to 5 and say
       what a 5 would have required. Do not rewrite anything.
@@ -55,6 +65,9 @@ nodes:
           items: { type: number }
         critique: { type: string }
       required: [scores, critique]
+    outputs:
+      scores: rubric_scores
+      critique: critique
     routes: [scored]
 
   decide:
@@ -68,12 +81,17 @@ nodes:
   revise:
     kind: model
     model: smart
+    inputs:
+      draft: draft
+      critique: critique
     prompt: Revise the draft to address the critique.
     output_schema:
       type: object
       properties:
         draft: { type: string }
       required: [draft]
+    outputs:
+      draft: draft
     routes: [drafted]
 
   final_read:

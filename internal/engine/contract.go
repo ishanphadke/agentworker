@@ -1,0 +1,200 @@
+package engine
+
+import (
+	"fmt"
+	"sort"
+)
+
+// WriteKind says whether a write is the value a channel should hold or an
+// amount to fold into the value already there.
+//
+// Nothing in the write itself carries the difference. A node returning
+// {"attempts": 1} means "one more" under an add reducer and "exactly one"
+// under replace, and the number cannot say which was meant. Declaring the
+// kind is what turns that into something checkable, instead of a counter
+// that pins at 1 and a retry loop that only ends at DefaultMaxSteps.
+type WriteKind int
+
+const (
+	// WriteAbsolute is a value that stands on its own: it means the same
+	// thing whatever the channel already holds, so any reducer can take
+	// it. The failures one check found are absolute even under an append
+	// reducer, since accumulating them is the channel's decision and the
+	// write does not assume it.
+	WriteAbsolute WriteKind = iota
+
+	// WriteDelta is an amount to combine with what is already there, so
+	// it means nothing on its own. Only the add reducer can apply one.
+	WriteDelta
+)
+
+func (k WriteKind) String() string {
+	switch k {
+	case WriteAbsolute:
+		return "absolute"
+	case WriteDelta:
+		return "delta"
+	default:
+		return fmt.Sprintf("WriteKind(%d)", int(k))
+	}
+}
+
+// Contract is what a Runner can say about a node before it runs: the
+// arguments the implementation reads, and the channels it writes.
+//
+// It is optional and checked by type assertion, the way Resumer is, since
+// a Runner that cannot describe itself is still a Runner. Registry
+// implements it by delegating to the backend registered for the node's
+// kind, which is why both methods take a *Node rather than being
+// properties of the type.
+//
+// A Contract with no implementation for a node returns nil from both
+// methods. That is distinct from an implementation that reads no arguments
+// or writes nothing, which returns an empty non-nil value, and
+// ValidateContracts reports the two differently: the first is a capability
+// that does not exist yet, and the second is one that does.
+//
+// The honest limit: this covers only what a runner states about itself. A
+// runner that misdeclares, or one whose writes depend on the values it is
+// given, is past what any declaration can catch. Pregel and LangGraph stop
+// in the same place.
+type Contract interface {
+	RequiredArgs(n *Node) []string
+	Writes(n *Node) map[string]WriteKind
+}
+
+// Severity separates a problem the author can fix from one they may not be
+// able to yet.
+type Severity int
+
+const (
+	// Warning is something ValidateContracts could not check rather than
+	// something it found wrong, such as an fn no registered runner
+	// implements. The built-in library is deliberately smaller than what
+	// the definitions reference, so this is a roadmap item and not a
+	// mistake.
+	Warning Severity = iota
+
+	// Error is a capability that does exist being used wrongly. That is a
+	// mistake in the definition, and it will fail the run.
+	Error
+)
+
+func (s Severity) String() string {
+	switch s {
+	case Warning:
+		return "warning"
+	case Error:
+		return "error"
+	default:
+		return fmt.Sprintf("Severity(%d)", int(s))
+	}
+}
+
+// Diagnostic is one thing ValidateContracts found, named against the node
+// it concerns so a caller can point at it.
+type Diagnostic struct {
+	Severity Severity
+	Node     string
+	Message  string
+}
+
+func (d Diagnostic) String() string {
+	return fmt.Sprintf("%s: node %q %s", d.Severity, d.Node, d.Message)
+}
+
+// ValidateContracts reports what a graph will do wrong against these
+// specific runners.
+//
+// It is deliberately stricter than Validate and deliberately separate from
+// it. Validate answers "can this graph be built?" and needs no runners,
+// which is what lets Load call it. This answers "will it run against
+// these?" and cannot be asked until they exist, so Load does not call it
+// and anything that has wired its runners should call both.
+//
+// Diagnostics rather than an error, because warnings and errors are two
+// outcomes and one pass should report every problem: a graph naming three
+// builtins that do not exist yet and calling a fourth wrongly should say
+// so once, and only the last of those should stop anything.
+func ValidateContracts(g *Graph, r Runner) []Diagnostic {
+	c, ok := r.(Contract)
+	if !ok || g == nil {
+		return nil
+	}
+
+	var out []Diagnostic
+	add := func(s Severity, id, format string, args ...any) {
+		out = append(out, Diagnostic{Severity: s, Node: id, Message: fmt.Sprintf(format, args...)})
+	}
+
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+
+		required, writes := c.RequiredArgs(n), c.Writes(n)
+		if required == nil && writes == nil {
+			// Only a function node says this out loud. Nothing in this
+			// build declares a contract for a model, tool or agent node,
+			// so warning on each of those would report the state of the
+			// runners rather than anything about the graph, and would
+			// bury the fn warnings an author can act on.
+			if n.Kind == KindFunction {
+				add(Warning, n.ID, "calls %q, which no registered runner implements, so how it is called cannot be checked", nodeCapability(n))
+			}
+			continue
+		}
+
+		args := nodeArgs(n)
+		for _, arg := range required {
+			if _, mapped := args[arg]; !mapped {
+				add(Error, n.ID, "does not map arg %q, which %s reads", arg, nodeCapability(n))
+			}
+		}
+
+		for _, name := range sortedWriteKinds(writes) {
+			ch, declared := g.Channel(name)
+			if !declared {
+				add(Error, n.ID, "writes channel %q, which the graph does not declare", name)
+				continue
+			}
+			if writes[name] == WriteDelta && ch.Reducer != ReducerAdd {
+				add(Error, n.ID, "writes a delta into channel %q, whose %s reducer cannot apply one: only add can", name, ch.Reducer)
+			}
+		}
+	}
+	return out
+}
+
+// nodeArgs returns the arguments a node maps onto channels, for the kinds
+// that take any. A kind with no args map maps nothing.
+func nodeArgs(n *Node) map[string]string {
+	switch {
+	case n.Function != nil:
+		return n.Function.Args
+	case n.Tool != nil:
+		return n.Tool.Args
+	}
+	return nil
+}
+
+// nodeCapability names what a node calls, so a diagnostic can say which
+// implementation reads the argument that is missing.
+func nodeCapability(n *Node) string {
+	switch {
+	case n.Function != nil:
+		return n.Function.Fn
+	case n.Tool != nil:
+		return n.Tool.Tool
+	case n.Model != nil:
+		return n.Model.Model
+	}
+	return n.Kind.String()
+}
+
+func sortedWriteKinds(m map[string]WriteKind) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

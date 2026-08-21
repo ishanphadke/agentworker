@@ -10,3 +10,19 @@ Responsibilities:
 - **`agentworker agent list/run/validate`** — manage agent definitions in `agents/`.
 
 This package does wiring only: flag parsing, config loading, and constructing the objects defined in `internal/`. No business logic lives here.
+
+## `agent run`
+
+```
+agentworker agent run [flags] <path-to-yaml>
+```
+
+Loads the definition, builds a registry over the real backends (`internal/functions` for `function` nodes, `internal/tools` for `tool` nodes, `internal/models` for `model` nodes), starts a thread with the values `--set` supplies, and runs it to a terminal state or to a pause.
+
+- **State lives in `~/.agentworker/`**, as `checkpoints.db` and `spans.db`, and `--home` moves it. Nothing is written beside the definition: a database in the directory a user keeps their YAML in is a database in their repository, and keying storage to the definition's path would mean moving the file loses every thread it ever ran. Each run says where its state went.
+- **Starting values** come from repeatable `--set name=value`, read as the type the channel declares. `array` and `object` take JSON. They go through the same reducers and the same channel check a mid-run write does, so an undeclared channel is refused before the first node runs.
+- **Permission rules** come from `<home>/permissions.yaml` (or `--permissions <path>`) with the `deny:`/`ask:`/`allow:` grouping `agents/README.md` documents, plus repeatable `--deny`, `--ask`, and `--allow` for the run in front of you. The default is no rules at all, which fails closed: a call matching nothing is an ask, and an ask parks the run.
+- **Model nodes** are supported, not required. `--model-url` points at any OpenAI-compatible server; unset means `http://localhost:11434/v1`.
+- **A parked run exits** rather than waiting, reporting the thread, the node, the checkpoint an answer is given against, and the choices. Answering one is not implemented yet.
+
+Exit codes: `0` the run succeeded, `1` it failed or could not start, `2` the command line was wrong, `3` it is waiting for a person.
