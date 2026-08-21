@@ -11,12 +11,27 @@ import (
 )
 
 // Run is a handle on one run branch. It is a plain value so it can be
-// rebuilt after a restart by calling Fork again with the same group and
-// thread, which reuses the existing branch.
+// rebuilt after a restart: Fork with the same group and thread reuses the
+// existing branch, and Merge and Discard derive the branch name from the
+// group and thread when Branch is empty, so a hand-built Run{Group,
+// Thread} names the same branch Fork created.
 type Run struct {
 	Group  string
 	Thread string
 	Branch string
+}
+
+// resolveRunBranch names the branch run refers to, deriving it when the
+// handle was rebuilt without one. runBranchName is deterministic, so the
+// derived name is exactly what Fork created for that group and thread.
+func resolveRunBranch(run Run) (string, error) {
+	if run.Branch != "" {
+		return run.Branch, nil
+	}
+	if run.Group == "" || run.Thread == "" {
+		return "", fmt.Errorf("run handle needs a branch, or a group and thread to derive it")
+	}
+	return runBranchName(run.Group, run.Thread), nil
 }
 
 // CreateGroup creates the long-lived branch that is the memory group
@@ -101,8 +116,17 @@ func (s *Store) Fork(ctx context.Context, group, thread string) (Run, error) {
 // is deleted afterwards. A collision with what the group accumulated
 // since the fork returns a *MergeConflictError naming the conflicting
 // keys, with the group untouched and the run branch kept for a retry or
-// Discard.
+// Discard. Merging a run whose branch is already gone is a no-op.
 func (s *Store) Merge(ctx context.Context, run Run) error {
+	if run.Group == "" {
+		return fmt.Errorf("merge needs the run's group")
+	}
+	branch, err := resolveRunBranch(run)
+	if err != nil {
+		return err
+	}
+	run.Branch = branch
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -111,6 +135,22 @@ func (s *Store) Merge(ctx context.Context, run Run) error {
 		return err
 	}
 	defer conn.Close()
+	if err := useDB(ctx, conn); err != nil {
+		return err
+	}
+	// The merge commit, the index rebuild, and the branch delete below are
+	// separate statements, so a crash can land between them and a
+	// completion root then replays the whole Merge. An absent run branch
+	// means the run was merged already or never forked, and either way
+	// there is nothing left to carry, so the replay no-ops here exactly
+	// like Discard does for the same state.
+	exists, err := branchExists(ctx, conn, branch)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
 	if err := useBranch(ctx, conn, run.Group); err != nil {
 		return err
 	}
@@ -118,48 +158,56 @@ func (s *Store) Merge(ctx context.Context, run Run) error {
 		return fmt.Errorf("resetting group %s: %w", run.Group, err)
 	}
 
-	conflicts, err := mergeOnce(ctx, conn, run.Branch)
+	fastForward, conflicts, err := mergeOnce(ctx, conn, branch)
 	if err != nil {
-		return fmt.Errorf("merging %s into %s: %w", run.Branch, run.Group, err)
+		return fmt.Errorf("merging %s into %s: %w", branch, run.Group, err)
 	}
 	if conflicts > 0 {
 		return harvestConflicts(ctx, conn, run)
 	}
-	if err := rebuildFulltext(ctx, conn); err != nil {
-		return err
+	// A fast-forward adopts the run's root wholesale, fulltext pseudo
+	// tables included, and the run's own DML kept those current since the
+	// fork, so there is nothing stale to rebuild. That shortcut is safe
+	// only because three-way merges always rebuild below, which is what
+	// keeps every group's index clean at the moment a run forks from it.
+	if !fastForward {
+		if err := rebuildFulltext(ctx, conn); err != nil {
+			return err
+		}
 	}
-	if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH('-d', ?)", run.Branch); err != nil {
-		return fmt.Errorf("deleting merged branch %s: %w", run.Branch, err)
+	if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH('-d', ?)", branch); err != nil {
+		return fmt.Errorf("deleting merged branch %s: %w", branch, err)
 	}
 	return nil
 }
 
-// mergeOnce runs DOLT_MERGE and reports how many tables conflicted. Under
-// autocommit a conflicted merge is rolled back by the engine before it
-// returns, so a nonzero count means the branch state is already clean and
-// the conflict details must be re-derived by harvestConflicts.
-func mergeOnce(ctx context.Context, conn *sql.Conn, branch string) (int, error) {
+// mergeOnce runs DOLT_MERGE and reports whether it fast-forwarded and how
+// many tables conflicted. Under autocommit a conflicted merge is rolled
+// back by the engine before it returns, so a nonzero count means the
+// branch state is already clean and the conflict details must be
+// re-derived by harvestConflicts.
+func mergeOnce(ctx context.Context, conn *sql.Conn, branch string) (bool, int, error) {
 	rows, err := conn.QueryContext(ctx, "CALL DOLT_MERGE(?)", branch)
 	if err != nil {
-		return 0, err
+		return false, 0, err
 	}
 	defer rows.Close()
 	var hash, message string
 	var fastForward, conflicts int
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
-			return 0, err
+			return false, 0, err
 		}
-		return 0, fmt.Errorf("merge returned no result")
+		return false, 0, fmt.Errorf("merge returned no result")
 	}
 	if err := rows.Scan(&hash, &fastForward, &conflicts, &message); err != nil {
-		return 0, err
+		return false, 0, err
 	}
 	rows.Close()
 	if conflicts > 0 {
-		return conflicts, nil
+		return false, conflicts, nil
 	}
-	return 0, rows.Err()
+	return fastForward == 1, 0, rows.Err()
 }
 
 // harvestConflicts reruns the conflicted merge with autocommit off so the
@@ -216,6 +264,11 @@ func harvestConflicts(ctx context.Context, conn *sql.Conn, run Run) error {
 // a failed or abandoned run's beliefs vanish. Discarding a run whose
 // branch is already gone is a no-op.
 func (s *Store) Discard(ctx context.Context, run Run) error {
+	branch, err := resolveRunBranch(run)
+	if err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -227,17 +280,95 @@ func (s *Store) Discard(ctx context.Context, run Run) error {
 	if err := useDB(ctx, conn); err != nil {
 		return err
 	}
-	exists, err := branchExists(ctx, conn, run.Branch)
+	exists, err := branchExists(ctx, conn, branch)
 	if err != nil {
 		return err
 	}
 	if !exists {
 		return nil
 	}
-	if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH('-D', ?)", run.Branch); err != nil {
-		return fmt.Errorf("discarding %s: %w", run.Branch, err)
+	if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH('-D', ?)", branch); err != nil {
+		return fmt.Errorf("discarding %s: %w", branch, err)
 	}
 	return nil
+}
+
+// RunsForThread lists thread's live run branches across all groups, which
+// is the sweep a completion root needs: exactly the branches write-time
+// forked for the thread, gone once merged or discarded. A branch name
+// encodes the thread only as a hash prefix plus a lossy slug, so the raw
+// id is not recoverable from the name. Matching therefore recomputes the
+// hash for the given thread, and the returned Runs carry the caller's
+// thread. The group and branch are read back from the name exactly.
+func (s *Store) RunsForThread(ctx context.Context, thread string) ([]Run, error) {
+	if thread == "" {
+		return nil, fmt.Errorf("listing runs needs a thread id")
+	}
+	return s.listRuns(ctx, thread)
+}
+
+// Runs lists every live run branch in the store, ordered by branch name.
+// The thread id is not recoverable from a branch name, so Thread is left
+// empty here; the handles still work with Merge and Discard because
+// Branch is set. RunsForThread fills Thread for a known thread.
+func (s *Store) Runs(ctx context.Context) ([]Run, error) {
+	return s.listRuns(ctx, "")
+}
+
+// listRuns reads dolt_branches under runs/ and reconstructs Run values.
+// With a thread it keeps only that thread's branches and stamps them with
+// it. With "" it keeps every run branch and leaves Thread empty.
+func (s *Store) listRuns(ctx context.Context, thread string) ([]Run, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if err := useDB(ctx, conn); err != nil {
+		return nil, err
+	}
+	names, err := queryStrings(ctx, conn,
+		"SELECT name FROM dolt_branches WHERE name LIKE 'runs/%' ORDER BY name")
+	if err != nil {
+		return nil, fmt.Errorf("listing run branches: %w", err)
+	}
+	var want string
+	if thread != "" {
+		want = threadHash(thread)
+	}
+	var runs []Run
+	for _, name := range names {
+		group, hash, ok := parseRunBranch(name)
+		if !ok {
+			continue
+		}
+		if want != "" && hash != want {
+			continue
+		}
+		runs = append(runs, Run{Group: group, Thread: thread, Branch: name})
+	}
+	return runs, nil
+}
+
+// parseRunBranch splits a run branch name into the group and thread hash
+// runBranchName embedded, reporting false for a branch under runs/ the
+// store did not name.
+func parseRunBranch(name string) (group, hash string, ok bool) {
+	rest, found := strings.CutPrefix(name, "runs/")
+	if !found {
+		return "", "", false
+	}
+	group, leaf, found := strings.Cut(rest, "/")
+	if !found || group == "" || strings.Contains(leaf, "/") {
+		return "", "", false
+	}
+	if len(leaf) < 16 || (len(leaf) > 16 && leaf[16] != '-') {
+		return "", "", false
+	}
+	return group, leaf[:16], true
 }
 
 // runBranchName derives the branch for a thread's run deterministically,
@@ -245,8 +376,7 @@ func (s *Store) Discard(ctx context.Context, run Run) error {
 // component leads with a hash of the full id and keeps a sanitized slug
 // only for human readability.
 func runBranchName(group, thread string) string {
-	sum := sha256.Sum256([]byte(thread))
-	name := "runs/" + group + "/" + hex.EncodeToString(sum[:8])
+	name := "runs/" + group + "/" + threadHash(thread)
 	slug := sanitizeSlug(thread)
 	if slug != "" {
 		name += "-" + slug
@@ -254,13 +384,29 @@ func runBranchName(group, thread string) string {
 	return name
 }
 
+// threadHash is the fixed-width component that makes a thread's branch
+// name unique and lets RunsForThread find it again.
+func threadHash(thread string) string {
+	sum := sha256.Sum256([]byte(thread))
+	return hex.EncodeToString(sum[:8])
+}
+
+// sanitizeSlug reduces a free-form thread id to characters legal anywhere
+// in a Dolt branch name. Dolt applies git's ref grammar, which rejects
+// "..", "@{", components ending in ".lock", trailing dots, and more, so
+// the alphabet here excludes "." entirely rather than tracking those
+// rules positionally. The remaining rules cannot fire: the slug sits
+// after the hash and a "-", never at a component boundary, and the
+// alphabet has no "/", "@", "{", or control characters. Collapsing a
+// hostile id to little or nothing loses no identity, because the slug is
+// cosmetic and uniqueness comes from the hash prefix.
 func sanitizeSlug(thread string) string {
 	var b strings.Builder
 	for _, r := range thread {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
 			b.WriteRune(r)
-		case r == '.' || r == '_' || r == '-':
+		case r == '_' || r == '-':
 			b.WriteRune(r)
 		}
 		if b.Len() >= 32 {

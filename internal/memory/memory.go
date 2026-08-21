@@ -64,6 +64,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -237,6 +238,16 @@ var (
 
 func validateGroup(group string) error {
 	if !groupRE.MatchString(group) {
+		return fmt.Errorf("invalid group name %q", group)
+	}
+	// A group is a Dolt branch, and Dolt applies git's ref grammar. The
+	// charset above already excludes most of what that grammar rejects
+	// ("@{", "//", control characters, a leading "-" or ".", a trailing
+	// "/"), but it admits dot placements git forbids, so those are checked
+	// here.
+	if strings.Contains(group, "..") ||
+		strings.HasSuffix(group, ".") ||
+		strings.HasSuffix(group, ".lock") {
 		return fmt.Errorf("invalid group name %q", group)
 	}
 	if group == "main" || group == "runs" {
