@@ -474,6 +474,228 @@ func TestSearchVectorUnconfigured(t *testing.T) {
 	}
 }
 
+// Invariant: the identity mismatch guard holds even after a crash that
+// died between stamping a branch and stamping the default branch. The
+// old migration stamped branches in name order, so a crash could leave a
+// group stamped while main still read as unconfigured, and vectors could
+// then be written through the stamped group's forks. A later ensure with
+// a different identity must refuse with the typed mismatch instead of
+// silently dropping the embedding column and every stored vector, and
+// re-ensuring the stamped identity must still heal. Watched failing on
+// the unfixed code, where the second ensure returned nil and wiped the
+// stored vector.
+func TestEnsureEmbeddingCrashWindowGuard(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	if err := s.CreateGroup(ctx, "g"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reconstruct the crash state directly: stamp the group exactly as
+	// one loop iteration of the migration would, leaving main untouched.
+	first := EmbeddingIndex{Model: "embed-v1", Dimension: 2}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := useBranch(ctx, conn, "g"); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"ALTER TABLE records ADD COLUMN embedding vector(2) NULL",
+		"REPLACE INTO embedding_index (id, model, dimension) VALUES (1, 'embed-v1', 2)",
+	} {
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := commitIfChanged(ctx, conn, "embedding index embed-v1/2"); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if _, ok, err := s.GetEmbeddingIndex(ctx); err != nil || ok {
+		t.Fatalf("main must still read as unconfigured, ok=%v err=%v", ok, err)
+	}
+
+	// A run forked off the stamped group inherits the identity, so
+	// embedding writes succeed while main is unstamped.
+	run, err := s.Fork(ctx, "g", "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := s.PutRecord(ctx, run, Origin{Thread: "t1", Seq: 1}, "a fact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutRecordEmbedding(ctx, run, Origin{Thread: "t1", Seq: 1}, id, []float32{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.SearchVector(ctx, run.Branch, []float32{1, 0}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("the stored vector must be searchable before the second ensure, got %+v", hits)
+	}
+
+	// The crash window: ensuring a changed identity reads main as
+	// unconfigured, and without the branch scan it would remigrate and
+	// wipe the group's vectors without an error.
+	second := EmbeddingIndex{Model: "embed-v2", Dimension: 3}
+	err = s.EnsureEmbeddingIndex(ctx, second)
+	var mismatch *EmbeddingIndexMismatchError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("ensure across the crash window must refuse typed, got %v", err)
+	}
+	if mismatch.Stored != first || mismatch.Proposed != second {
+		t.Fatalf("wrong mismatch contents: %+v", mismatch)
+	}
+	hits, err = s.SearchVector(ctx, run.Branch, []float32{1, 0}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].ID != id {
+		t.Fatalf("the refused ensure wiped stored vectors: %+v", hits)
+	}
+
+	// Re-ensuring the stamped identity is the heal path: it must still
+	// finish the migration and leave the vector intact.
+	if err := s.EnsureEmbeddingIndex(ctx, first); err != nil {
+		t.Fatalf("re-ensuring the stamped identity must heal, got %v", err)
+	}
+	got, ok, err := s.GetEmbeddingIndex(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || got != first {
+		t.Fatalf("heal must stamp main with the stamped identity, got %+v ok=%v", got, ok)
+	}
+	hits, err = s.SearchVector(ctx, run.Branch, []float32{1, 0}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].ID != id {
+		t.Fatalf("heal wiped stored vectors: %+v", hits)
+	}
+}
+
+// Invariant: an empty query vector degrades hybrid search to
+// keyword-only exactly like a nil one. Callers that decode an empty JSON
+// array get a non-nil zero-length slice, which must not be treated as a
+// zero-dimensional vector. Watched failing on the unfixed code, where
+// both empty spellings returned an *EmbeddingDimensionError with Got=0.
+func TestSearchHybridEmptyVectorDegrades(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	run := testRun(t, s, "g", "t1")
+	if err := s.EnsureEmbeddingIndex(ctx, EmbeddingIndex{Model: "test-embed", Dimension: 2}); err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := s.PutRecord(ctx, run, Origin{Thread: "t1", Seq: 1}, "the sky is blue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutRecordEmbedding(ctx, run, Origin{Thread: "t1", Seq: 1}, id, []float32{0, 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, vec := range map[string][]float32{
+		"nil":   nil,
+		"make":  make([]float32, 0),
+		"empty": {},
+	} {
+		recs, err := s.SearchHybrid(ctx, run.Branch, "blue sky", vec, 5)
+		if err != nil {
+			t.Fatalf("%s vector must degrade to keyword-only, got error %v", name, err)
+		}
+		if len(recs) != 1 || recs[0].ID != id {
+			t.Fatalf("%s vector degraded wrong: %+v", name, recs)
+		}
+	}
+}
+
+// The two-step keyword path, ids and relevance first and full rows for
+// the winners second, must be observationally identical to the single
+// query it replaced: same multi-term deduplication, same score ordering
+// with the id tie-break, same full record contents, and a small limit
+// returning a prefix of the unlimited ranking. Written before the
+// restructure and watched passing against the single-query code, then
+// kept unchanged.
+func TestSearchKeywordTwoStepEquivalence(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	run := testRun(t, s, "research", "t1")
+
+	contents := []string{
+		"alpha beta gamma delta",
+		"alpha beta gamma",
+		"alpha beta",
+		"alpha only here",
+		"nothing relevant at all",
+	}
+	byID := make(map[string]string, len(contents))
+	for i, c := range contents {
+		id, _, err := s.PutRecord(ctx, run, Origin{Thread: "t1", Seq: i + 1}, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byID[id] = c
+	}
+	staleID, _, err := s.PutRecord(ctx, run, Origin{Thread: "t1", Seq: 10}, "alpha beta gamma stale")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.PutRecord(ctx, run, Origin{Thread: "t1", Seq: 11}, "replacement without those words", staleID); err != nil {
+		t.Fatal(err)
+	}
+
+	all, err := s.SearchKeyword(ctx, run.Branch, "alpha beta gamma", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 4 {
+		t.Fatalf("want the four live matching records deduplicated, got %+v", all)
+	}
+	seen := make(map[string]bool)
+	for i, h := range all {
+		if h.ID == staleID {
+			t.Fatalf("superseded record leaked into the ranking: %+v", all)
+		}
+		if seen[h.ID] {
+			t.Fatalf("duplicate hit %s: %+v", h.ID, all)
+		}
+		seen[h.ID] = true
+		if want, ok := byID[h.ID]; !ok || h.Content != want {
+			t.Fatalf("hit %s carries wrong content %q", h.ID, h.Content)
+		}
+		if h.Score <= 0 {
+			t.Fatalf("hit %s lost its relevance score: %+v", h.ID, h)
+		}
+		if h.Thread != "t1" || h.Seq < 1 || h.CreatedAt.IsZero() {
+			t.Fatalf("hit %s lost provenance: %+v", h.ID, h)
+		}
+		if i > 0 {
+			prev := all[i-1]
+			if h.Score > prev.Score || (h.Score == prev.Score && h.ID < prev.ID) {
+				t.Fatalf("ranking order broken at %d: %+v", i, all)
+			}
+		}
+	}
+
+	top, err := s.SearchKeyword(ctx, run.Branch, "alpha beta gamma", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(top) != 2 {
+		t.Fatalf("limit must cap the hits, got %+v", top)
+	}
+	for i, h := range top {
+		if h.ID != all[i].ID || h.Score != all[i].Score || h.Content != all[i].Content {
+			t.Fatalf("limited result must be a prefix of the full ranking: %+v vs %+v", top, all)
+		}
+	}
+}
+
 // Hybrid search fuses both paths and degrades to keyword-only without a
 // query vector.
 func TestSearchHybrid(t *testing.T) {
