@@ -12,15 +12,74 @@ import (
 	"github.com/ishanphadke/agentworker/internal/engine"
 )
 
+// minimalValidGraph calls a real builtin with every argument it reads,
+// which is what makes it clean all the way through: it loads, and it also
+// passes contract validation against the runners that would run it. A
+// graph naming an fn nobody implements is valid too, but it is warned
+// about, and unknownFnGraph is the case for that.
 const minimalValidGraph = `
 version: v1
 name: mini
 entry: step
 
+state:
+  computed: number
+  claimed: number
+
 nodes:
   step:
     kind: function
-    fn: noop
+    fn: compare_totals
+    args:
+      computed: computed
+      claimed: claimed
+`
+
+// unknownFnGraph names a builtin no runner implements, which is the
+// ordinary state of a definition written ahead of the library.
+const unknownFnGraph = `
+version: v1
+name: aspirational
+entry: step
+
+nodes:
+  step:
+    kind: function
+    fn: not_written_yet
+`
+
+// contractErrorGraph calls a real builtin two ways it cannot be called:
+// gate leaves out an argument all_checks_passed reads, and bump writes a
+// delta into a channel whose replace reducer would pin it at that delta
+// instead of advancing it. Both load clean and both fail the run.
+const contractErrorGraph = `
+version: v1
+name: miscalled
+entry: gate
+
+state:
+  checks_passed: { type: integer, reducer: add }
+  attempts: integer
+  limit: integer
+
+nodes:
+  gate:
+    kind: function
+    fn: all_checks_passed
+    args:
+      passed: checks_passed
+    routes: [ready, blocked]
+  bump:
+    kind: function
+    fn: increment_attempts
+    args:
+      attempts: attempts
+      limit: limit
+
+edges:
+  gate:
+    ready: bump
+    blocked: bump
 `
 
 // twoFlawGraph mirrors internal/engine/testdata/workflows/invalid/route-without-edge.yaml:
@@ -102,6 +161,57 @@ func TestValidateFileValid(t *testing.T) {
 	got := stdout.String()
 	if !strings.Contains(got, `"mini"`) || !strings.Contains(got, "1 node") {
 		t.Errorf("stdout = %q, want it to name the graph and its node count", got)
+	}
+}
+
+// An fn no runner implements is a roadmap item rather than a mistake, so
+// it is reported and the file still validates. Exiting 1 on one would make
+// the command useless in CI until the library catches up with the
+// definitions, which is the wrong way round.
+func TestValidateFileWarnsButSucceedsOnAnUnimplementedFn(t *testing.T) {
+	dir := t.TempDir()
+	path := writeFile(t, dir, "aspirational.yaml", unknownFnGraph)
+
+	var stdout, stderr bytes.Buffer
+	code := validateFile(path, &stdout, &stderr)
+
+	if code != 0 {
+		t.Fatalf("code = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "is valid") {
+		t.Errorf("stdout = %q, want the file still reported as valid", stdout.String())
+	}
+	got := stderr.String()
+	if !strings.Contains(got, "warning") || !strings.Contains(got, "not_written_yet") {
+		t.Errorf("stderr = %q, want a warning naming the unimplemented fn", got)
+	}
+	if strings.Contains(got, "error") {
+		t.Errorf("stderr = %q, want no error for an fn that merely does not exist yet", got)
+	}
+}
+
+// Calling a builtin that does exist the wrong way is a mistake in the
+// definition and fails the run, so it stops the command. Both flaws should
+// surface at once: a graph with several is exactly when reporting only the
+// first is worst.
+func TestValidateFileFailsOnAMiscalledBuiltin(t *testing.T) {
+	dir := t.TempDir()
+	path := writeFile(t, dir, "miscalled.yaml", contractErrorGraph)
+
+	var stdout, stderr bytes.Buffer
+	code := validateFile(path, &stdout, &stderr)
+
+	if code != 1 {
+		t.Fatalf("code = %d, want 1 (stderr=%q)", code, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want nothing on a file that fails", stdout.String())
+	}
+	got := stderr.String()
+	for _, want := range []string{"failed contract validation", `"gate"`, "required", `"bump"`, "delta", "attempts"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stderr = %q, want it to mention %q", got, want)
+		}
 	}
 }
 
@@ -212,13 +322,20 @@ nodes:
 }
 
 // The point of this command is to agree with what the runtime will do, so
-// the thing worth pinning is not any one message but that it accepts
-// exactly the definitions engine.Load accepts. It once ran Load's three
-// stages itself to tell them apart in its output, which meant a fourth
-// stage, or a reordering, would have left it quietly passing definitions
-// the executor rejects. It goes through Load now, and this walks the whole
-// fixture corpus to keep it that way.
-func TestValidateAgreesWithLoadOnEveryFixture(t *testing.T) {
+// the thing worth pinning is not any one message but its relationship to
+// engine.Load. It once ran Load's three stages itself to tell them apart
+// in its output, which meant a fourth stage, or a reordering, would have
+// left it quietly passing definitions the executor rejects. It goes
+// through Load now, and this walks the whole fixture corpus to keep it
+// that way.
+//
+// The relationship used to be equality. It is containment now:
+// engine.ValidateContracts runs here too and Load cannot run it, having no
+// runners to run it against, so validate may reject a definition Load
+// accepts. The half that still holds is the half this test exists for.
+// Accepting something Load rejects would mean the command had stopped
+// asking Load, which is the drift that put this test here.
+func TestValidateAcceptsOnlyWhatLoadAccepts(t *testing.T) {
 	root, err := filepath.Abs("../../internal/engine/testdata/workflows")
 	if err != nil {
 		t.Fatalf("resolving the fixture root: %v", err)
@@ -244,9 +361,6 @@ func TestValidateAgreesWithLoadOnEveryFixture(t *testing.T) {
 				_, loadErr := engine.Load(data, fsResolver{root: dir})
 				code := validateFile(path, io.Discard, io.Discard)
 
-				if loadErr == nil && code != 0 {
-					t.Errorf("Load accepted this definition but validate exited %d", code)
-				}
 				if loadErr != nil && code == 0 {
 					t.Errorf("Load rejected this definition (%v) but validate reported it valid", loadErr)
 				}

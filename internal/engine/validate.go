@@ -15,6 +15,10 @@ import (
 //
 // Every problem is reported, joined into one error, so a user fixing a
 // definition sees the whole list.
+//
+// It stays pure: no runners, because everyone who loads a graph runs this
+// and most of them have none. What a graph asks of the runners that will
+// execute it is a stricter question and a separate pass, ValidateContracts.
 func Validate(g *Graph) error {
 	var errs []error
 	add := func(format string, args ...any) {

@@ -17,6 +17,10 @@ state:
   solutions: { type: array, reducer: append }
   failures: { type: array, reducer: append }
   attempts: { type: integer, reducer: add }
+  # increment_attempts writes a delta, which is why attempts adds rather
+  # than replaces, and it cannot see how many times its own node has run,
+  # which is why the ceiling arrives as input.
+  max_attempts: integer
   worksheet: string
 
 nodes:
@@ -86,6 +90,9 @@ nodes:
   count_attempt:
     kind: function
     fn: increment_attempts
+    args:
+      attempts: attempts
+      limit: max_attempts
     routes: [retry, give_up]
 
   rewrite_wrong:

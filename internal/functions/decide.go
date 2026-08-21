@@ -74,6 +74,11 @@ func pickCheapest(args map[string]any) (engine.Writes, string, error) {
 // whether there is room for another try. attempts and limit are both
 // explicit arguments: the builtin has no way to see how many times its own
 // node has run, since a function reads only the channels it is given.
+//
+// The write is a delta, so the counter channel has to use the add reducer.
+// Under replace it would pin at 1 and the loop would only ever end at
+// engine.DefaultMaxSteps. Builtins() declares that, and
+// engine.ValidateContracts is what catches the pairing.
 func incrementAttempts(args map[string]any) (engine.Writes, string, error) {
 	attempts, err := argInt(args, "attempts")
 	if err != nil {

@@ -2,6 +2,8 @@ package functions
 
 import (
 	"reflect"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
@@ -17,11 +19,21 @@ type builtinCase struct {
 	wantErr bool
 }
 
-func runBuiltinCases(t *testing.T, fn Func, cases []builtinCase) {
+// runBuiltinCases drives a builtin through the registry rather than by
+// calling the function directly, so every case also proves the name a
+// graph writes still reaches this implementation, and checks each expected
+// write against the contract the entry declares. The case tables already
+// cover both routes of most builtins, which makes them the cheapest place
+// to catch a Writes declaration drifting from the code.
+func runBuiltinCases(t *testing.T, name string, cases []builtinCase) {
 	t.Helper()
+	b, ok := Builtins()[name]
+	if !ok {
+		t.Fatalf("Builtins() has no entry for %q", name)
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			w, route, err := fn(tc.args)
+			w, route, err := b.Call(tc.args)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("want an error, got writes=%v route=%q", w, route)
@@ -37,12 +49,17 @@ func runBuiltinCases(t *testing.T, fn Func, cases []builtinCase) {
 			if !reflect.DeepEqual(w, tc.wantW) {
 				t.Errorf("writes = %#v, want %#v", w, tc.wantW)
 			}
+			for channel := range tc.wantW {
+				if _, declared := b.Writes[channel]; !declared {
+					t.Errorf("wrote channel %q, which %q does not declare in Writes", channel, name)
+				}
+			}
 		})
 	}
 }
 
 func TestPrepareSections(t *testing.T) {
-	runBuiltinCases(t, prepareSections, []builtinCase{
+	runBuiltinCases(t, "prepare_sections", []builtinCase{
 		{
 			name:  "splits on blank lines",
 			args:  map[string]any{"text": "Intro paragraph.\n\nSecond section.\n\nThird section."},
@@ -62,7 +79,7 @@ func TestPrepareSections(t *testing.T) {
 }
 
 func TestAssembleBrief(t *testing.T) {
-	runBuiltinCases(t, assembleBrief, []builtinCase{
+	runBuiltinCases(t, "assemble_brief", []builtinCase{
 		{
 			name:  "joins parts with a blank line",
 			args:  map[string]any{"parts": []any{"first", "second"}},
@@ -86,7 +103,7 @@ func TestAssembleBrief(t *testing.T) {
 }
 
 func TestSplitClauses(t *testing.T) {
-	runBuiltinCases(t, splitClauses, []builtinCase{
+	runBuiltinCases(t, "split_clauses", []builtinCase{
 		{
 			name:  "one clause per line",
 			args:  map[string]any{"text": "1. Term one.\n2. Term two.\n\n3. Term three."},
@@ -104,7 +121,7 @@ func TestSplitClauses(t *testing.T) {
 }
 
 func TestCompareTotals(t *testing.T) {
-	runBuiltinCases(t, compareTotals, []builtinCase{
+	runBuiltinCases(t, "compare_totals", []builtinCase{
 		{name: "exact match", args: map[string]any{"computed": 100.0, "claimed": 100.0}, wantR: "matches"},
 		{name: "within epsilon", args: map[string]any{"computed": 100.0, "claimed": 100.005}, wantR: "matches"},
 		{name: "mismatch", args: map[string]any{"computed": 100.0, "claimed": 150.0}, wantR: "mismatch"},
@@ -114,7 +131,7 @@ func TestCompareTotals(t *testing.T) {
 }
 
 func TestCheckExpensePolicy(t *testing.T) {
-	runBuiltinCases(t, checkExpensePolicy, []builtinCase{
+	runBuiltinCases(t, "check_expense_policy", []builtinCase{
 		{
 			name:  "all within limit",
 			args:  map[string]any{"items": []any{map[string]any{"amount": 50.0}, map[string]any{"amount": 200.0}}},
@@ -133,7 +150,7 @@ func TestCheckExpensePolicy(t *testing.T) {
 }
 
 func TestCompareAnswers(t *testing.T) {
-	runBuiltinCases(t, compareAnswers, []builtinCase{
+	runBuiltinCases(t, "compare_answers", []builtinCase{
 		{
 			name: "all correct",
 			args: map[string]any{
@@ -163,7 +180,7 @@ func TestCompareAnswers(t *testing.T) {
 }
 
 func TestVerifySignatures(t *testing.T) {
-	runBuiltinCases(t, verifySignatures, []builtinCase{
+	runBuiltinCases(t, "verify_signatures", []builtinCase{
 		{
 			name: "all signed",
 			args: map[string]any{"files": []any{
@@ -187,7 +204,7 @@ func TestVerifySignatures(t *testing.T) {
 }
 
 func TestChangelogHasEntry(t *testing.T) {
-	runBuiltinCases(t, changelogHasEntry, []builtinCase{
+	runBuiltinCases(t, "changelog_has_entry", []builtinCase{
 		{
 			name:  "entry present",
 			args:  map[string]any{"changelog": "## v1.2.0\n- fixed bugs\n\n## v1.1.0\n- initial", "release": "v1.2.0"},
@@ -204,7 +221,7 @@ func TestChangelogHasEntry(t *testing.T) {
 }
 
 func TestAllChecksPassed(t *testing.T) {
-	runBuiltinCases(t, allChecksPassed, []builtinCase{
+	runBuiltinCases(t, "all_checks_passed", []builtinCase{
 		{name: "passed equals required", args: map[string]any{"passed": 3, "required": 3}, wantR: "ready"},
 		{name: "passed exceeds required", args: map[string]any{"passed": 4, "required": 3}, wantR: "ready"},
 		{name: "passed short of required", args: map[string]any{"passed": 2, "required": 3}, wantR: "blocked"},
@@ -213,7 +230,7 @@ func TestAllChecksPassed(t *testing.T) {
 }
 
 func TestMajorityVote(t *testing.T) {
-	runBuiltinCases(t, majorityVote, []builtinCase{
+	runBuiltinCases(t, "majority_vote", []builtinCase{
 		{
 			name:  "clear majority",
 			args:  map[string]any{"ballots": []any{"billing", "billing", "onboarding"}},
@@ -236,7 +253,7 @@ func TestMajorityVote(t *testing.T) {
 }
 
 func TestPickCheapest(t *testing.T) {
-	runBuiltinCases(t, pickCheapest, []builtinCase{
+	runBuiltinCases(t, "pick_cheapest", []builtinCase{
 		{
 			name: "middle quote is cheapest",
 			args: map[string]any{"quotes": []any{
@@ -252,7 +269,7 @@ func TestPickCheapest(t *testing.T) {
 }
 
 func TestIncrementAttempts(t *testing.T) {
-	runBuiltinCases(t, incrementAttempts, []builtinCase{
+	runBuiltinCases(t, "increment_attempts", []builtinCase{
 		{
 			name:  "under the limit retries",
 			args:  map[string]any{"attempts": 0, "limit": 3},
@@ -269,7 +286,7 @@ func TestIncrementAttempts(t *testing.T) {
 }
 
 func TestRecordEmptyWindow(t *testing.T) {
-	w, route, err := recordEmptyWindow(nil)
+	w, route, err := Builtins()["record_empty_window"].Call(nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -302,4 +319,92 @@ func TestBuiltinsRegistersEveryFunctionByItsOwnName(t *testing.T) {
 			t.Errorf("Builtins() is missing %q", n)
 		}
 	}
+}
+
+// contractProbes is one complete, valid call into every builtin, keyed by
+// the name it is registered under. It exists so the Args a builtin
+// declares can be checked against the args its code actually reads, which
+// is the drift a contract kept beside an implementation is always one edit
+// away from.
+var contractProbes = map[string]map[string]any{
+	"prepare_sections":     {"text": "First section.\n\nSecond section."},
+	"assemble_brief":       {"parts": []any{"first", "second"}},
+	"split_clauses":        {"text": "1. Term one.\n2. Term two."},
+	"compare_totals":       {"computed": 100.0, "claimed": 100.0},
+	"check_expense_policy": {"items": []any{map[string]any{"amount": 50.0}}},
+	"compare_answers": {
+		"proposed": []any{map[string]any{"answer": "4"}},
+		"computed": []any{"4"},
+	},
+	"verify_signatures":   {"files": []any{map[string]any{"name": "a.tar.gz", "signed": true}}},
+	"changelog_has_entry": {"changelog": "## v1.2.0", "release": "v1.2.0"},
+	"all_checks_passed":   {"passed": 3, "required": 3},
+	"majority_vote":       {"ballots": []any{"billing", "billing"}},
+	"pick_cheapest":       {"quotes": []any{map[string]any{"vendor": "acme", "price": 42.0}}},
+	"increment_attempts":  {"attempts": 0, "limit": 3},
+	"record_empty_window": {},
+}
+
+// TestBuiltinArgsMatchWhatTheCodeReads is the drift guard on the Args half
+// of every contract, and it catches both directions.
+//
+// Calling a builtin with exactly its declared args must not fail for a
+// missing one, which is what fails if the code reads an argument the entry
+// forgot to declare. Dropping any one declared arg must then fail naming
+// it, which is what fails if the entry declares an argument the code never
+// reads. Between them a graph author is told the truth about what a node
+// has to map.
+func TestBuiltinArgsMatchWhatTheCodeReads(t *testing.T) {
+	lib := Builtins()
+	if len(contractProbes) != len(lib) {
+		t.Fatalf("%d probes for %d builtins, so one was added without a probe to check its args", len(contractProbes), len(lib))
+	}
+
+	for name, b := range lib {
+		probe, ok := contractProbes[name]
+		if !ok {
+			t.Errorf("no probe for %q", name)
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			declared := map[string]bool{}
+			for _, a := range b.Args {
+				declared[a] = true
+			}
+			if len(declared) != len(probe) {
+				t.Fatalf("probe supplies %v but Args declares %v", sortedProbeKeys(probe), b.Args)
+			}
+			for a := range probe {
+				if !declared[a] {
+					t.Fatalf("probe supplies %q, which Args does not declare", a)
+				}
+			}
+
+			if _, _, err := b.Call(probe); err != nil && strings.Contains(err.Error(), "missing arg") {
+				t.Errorf("calling with every declared arg still reports %v, so Args omits one the code reads", err)
+			}
+
+			for _, a := range b.Args {
+				reduced := map[string]any{}
+				for k, v := range probe {
+					if k != a {
+						reduced[k] = v
+					}
+				}
+				_, _, err := b.Call(reduced)
+				if err == nil || !strings.Contains(err.Error(), a) {
+					t.Errorf("dropping arg %q gave %v, want an error naming it: Args declares an argument the code never reads", a, err)
+				}
+			}
+		})
+	}
+}
+
+func sortedProbeKeys(m map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

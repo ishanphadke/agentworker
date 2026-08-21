@@ -21,6 +21,10 @@ state:
   artifacts: { type: array, reducer: append }
   failures: { type: array, reducer: append }
   checks_passed: { type: integer, reducer: add }
+  # How many checks a release needs is a property of this graph rather than
+  # of the builtin that reads it, so it arrives as input beside version and
+  # changelog. Three, for the three checks fetch_build fans out to.
+  required_checks: integer
   changelog: string
 
 nodes:
@@ -52,6 +56,7 @@ nodes:
     kind: function
     fn: changelog_has_entry
     args:
+      changelog: changelog
       release: version
     routes: [present, missing]
 
@@ -60,6 +65,7 @@ nodes:
     fn: all_checks_passed
     args:
       passed: checks_passed
+      required: required_checks
     routes: [ready, blocked]
     # All three checks have to weigh in before a release ships, and they
     # do not all take the same number of retries, so gate waits for the
