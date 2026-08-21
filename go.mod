@@ -170,3 +170,9 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+// go-icu-regex links system ICU through cgo with no bundled fallback, which
+// breaks a plain "go build" on any machine without ICU headers. third_party
+// holds go-mysql-server's own pure-Go implementation of the same API. See the
+// package comment there for what this gives up and why it costs nothing here.
+replace github.com/dolthub/go-icu-regex => ./third_party/go-icu-regex
