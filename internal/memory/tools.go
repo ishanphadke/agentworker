@@ -53,8 +53,26 @@ import (
 //   - ChannelResults (array): one object per matching record, keys "id",
 //     "content", "thread", "seq", "created_at" (RFC 3339).
 //   - ChannelWrite (object): the write receipt, keys "group", "tier",
-//     "label" (empty for a record), "id" (empty for a block), "commit"
-//     (empty when the write was a no-op), "noop" (bool).
+//     "label" (empty for a record), "id" (empty for a block), "commit",
+//     "noop" (bool). "commit" names a Dolt commit whose state carries the
+//     write: the commit this call created, or, when "noop" is true, the
+//     run branch's head, whose committed state already held an identical
+//     write (see UpdateMemoryTool).
+//
+// One writer per channel per super-step. Declared with a bare type these
+// channels get the replace reducer, and replace refuses two writers in
+// one step: the engine surfaces the collision as a step-level merge
+// error, which bypasses per-node error routes and fails the whole run.
+// For update_memory that failure comes after the colliding calls' Dolt
+// commits already landed on the run branch, where the composition root's
+// discard-on-failure then erases them. A graph that fans several nodes
+// of one memory tool into one super-step must instead declare that
+// tool's channels with the append reducer, for the write tool
+// "memory_write: { type: array, reducer: append }". That is the
+// supported fan-out pattern: the channel then carries an array with one
+// payload per call, in node-id order. For ChannelResults, itself an
+// array, append concatenates the calls' results into one flat array
+// rather than nesting them.
 //
 // Everything here is data in #58's sense: nothing a memory tool returns
 // is ever placed as instructions. The app-wide system prompt is
@@ -94,9 +112,15 @@ type Searcher interface {
 
 // LoadMemoryTool returns the load_memory tool over s: the deterministic
 // bootstrap that returns a group's intro/ blocks and an index of what
-// the group knows, as data on ChannelBlocks and ChannelIndex. Its
-// Surface is the group name, so a scoped rule like "load_memory(g)"
-// gates exactly one group's bootstrap.
+// the group knows, as data on ChannelBlocks and ChannelIndex. Both come
+// from one Snapshot read, so the index cannot mix two group heads when a
+// merge lands mid-bootstrap. Its Surface is the group name, so a scoped
+// rule like "load_memory(g)" gates exactly one group's bootstrap.
+//
+// One load_memory node per super-step: a second collides on the
+// replace-reduced ChannelBlocks and ChannelIndex and fails the run at
+// the merge barrier. The channel docs above carry the failure mode and
+// the append-reducer fan-out pattern.
 func LoadMemoryTool(s *Store) tools.Tool {
 	return tools.Tool{
 		Name:        toolLoadMemory,
@@ -116,11 +140,7 @@ func LoadMemoryTool(s *Store) tools.Tool {
 			if err := validateGroup(group); err != nil {
 				return nil, err
 			}
-			blocks, err := s.Blocks(ctx, group)
-			if err != nil {
-				return nil, err
-			}
-			records, err := s.liveRecordCount(ctx, group)
+			blocks, records, err := s.Snapshot(ctx, group)
 			if err != nil {
 				return nil, err
 			}
@@ -147,6 +167,10 @@ func LoadMemoryTool(s *Store) tools.Tool {
 // Surface is the query text per #68's table, so rules can gate what is
 // asked but not which group answers; see DefaultRules for what that
 // means for scoping.
+//
+// One read_memory node per super-step unless the graph declares
+// ChannelResults with the append reducer. The channel docs above carry
+// the failure mode and the fan-out pattern.
 func ReadMemoryTool(search Searcher) tools.Tool {
 	return tools.Tool{
 		Name:        toolReadMemory,
@@ -206,6 +230,23 @@ func ReadMemoryTool(search Searcher) tools.Tool {
 // root merges the run. A block write over its label's character limit
 // fails with a *BlockLimitError, returned unwrapped so the caller can
 // compact and retry.
+//
+// One update_memory node per super-step unless the graph declares
+// ChannelWrite with the append reducer: receipts colliding on a replace
+// channel fail the run at the merge barrier after every colliding call's
+// Dolt commit already landed. The channel docs above carry the failure
+// mode and the supported fan-out pattern.
+//
+// A no-op write reports the branch state that makes it a no-op. The
+// store reports NoOp only when the run branch's committed state already
+// carries an identical write, which is what an engine step re-run
+// produces when its earlier attempt committed and was then discarded, a
+// sibling node parking mid-step being the common cause. The receipt then
+// carries noop:true and the run branch's head commit, because commit:""
+// would deny a write the branch demonstrably holds. The head is read
+// after the write call returns, so under concurrent writers it may name
+// a later commit on the branch: a commit whose state carries the write,
+// not necessarily the one that introduced it.
 func UpdateMemoryTool(s *Store) tools.Tool {
 	return tools.Tool{
 		Name:        toolUpdateMemory,
@@ -241,6 +282,13 @@ func UpdateMemoryTool(s *Store) tools.Tool {
 			if err != nil {
 				return nil, err
 			}
+			// One switch owns each tier: its arm both validates the
+			// tier's shape and binds the store call that executes it, so
+			// a future tier cannot validate one shape and execute
+			// another. Validation stays ahead of the thread check and the
+			// fork, so a malformed call remains a cheap deterministic
+			// error rather than a branch.
+			var write func(ctx context.Context, run Run, o Origin) (string, WriteResult, error)
 			switch tier {
 			case tierBlock:
 				if label == "" {
@@ -249,9 +297,16 @@ func UpdateMemoryTool(s *Store) tools.Tool {
 				if len(supersedes) > 0 {
 					return nil, fmt.Errorf("supersedes applies to records, not blocks: a block is replaced by writing its label")
 				}
+				write = func(ctx context.Context, run Run, o Origin) (string, WriteResult, error) {
+					res, err := s.PutBlock(ctx, run, o, label, content)
+					return "", res, err
+				}
 			case tierRecord:
 				if label != "" {
 					return nil, fmt.Errorf("a record write has no label")
+				}
+				write = func(ctx context.Context, run Run, o Origin) (string, WriteResult, error) {
+					return s.PutRecord(ctx, run, o, content, supersedes...)
 				}
 			default:
 				return nil, fmt.Errorf("unknown tier %q, want %q or %q", tier, tierBlock, tierRecord)
@@ -265,17 +320,21 @@ func UpdateMemoryTool(s *Store) tools.Tool {
 			if err != nil {
 				return nil, err
 			}
-			origin := Origin{Thread: thread}
 
-			var id string
-			var res WriteResult
-			if tier == tierBlock {
-				res, err = s.PutBlock(ctx, run, origin, label, content)
-			} else {
-				id, res, err = s.PutRecord(ctx, run, origin, content, supersedes...)
-			}
+			id, res, err := write(ctx, run, Origin{Thread: thread})
 			if err != nil {
 				return nil, err
+			}
+			commit := res.Commit
+			if res.NoOp {
+				// The branch's committed state already carries this
+				// write, so the receipt names the head that carries it
+				// rather than an empty commit that reads as "nothing
+				// landed"; see the doc on UpdateMemoryTool.
+				commit, err = s.headCommit(ctx, run.Branch)
+				if err != nil {
+					return nil, err
+				}
 			}
 			return engine.Writes{
 				ChannelWrite: map[string]any{
@@ -283,7 +342,7 @@ func UpdateMemoryTool(s *Store) tools.Tool {
 					"tier":   tier,
 					"label":  label,
 					"id":     id,
-					"commit": res.Commit,
+					"commit": commit,
 					"noop":   res.NoOp,
 				},
 			}, nil
@@ -291,27 +350,27 @@ func UpdateMemoryTool(s *Store) tools.Tool {
 	}
 }
 
-// liveRecordCount counts the records on ref that have not been
-// superseded. It lives here rather than in reads.go because only
-// load_memory's index needs it.
-func (s *Store) liveRecordCount(ctx context.Context, ref string) (int, error) {
+// headCommit returns the commit hash at ref's head. It lives here rather
+// than in reads.go because only update_memory's no-op receipt needs it;
+// see the doc on UpdateMemoryTool for what the head means there.
+func (s *Store) headCommit(ctx context.Context, ref string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
 	defer conn.Close()
 	if err := useBranch(ctx, conn, ref); err != nil {
-		return 0, err
+		return "", err
 	}
-	var n int
+	var hash string
 	if err := conn.QueryRowContext(ctx,
-		"SELECT count(*) FROM records AS OF 'HEAD' WHERE superseded_by IS NULL").Scan(&n); err != nil {
-		return 0, fmt.Errorf("counting records on %s: %w", ref, err)
+		"SELECT commit_hash FROM dolt_log LIMIT 1").Scan(&hash); err != nil {
+		return "", fmt.Errorf("reading head of %s: %w", ref, err)
 	}
-	return n, nil
+	return hash, nil
 }
 
 // stringArg reads args[key] as a string, treating a missing or non-string
