@@ -191,14 +191,8 @@ func (s *Store) init(ctx context.Context) error {
 		}
 	}
 
-	var pending int
-	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM dolt_status").Scan(&pending); err != nil {
-		return fmt.Errorf("checking schema status: %w", err)
-	}
-	if pending > 0 {
-		if _, err := conn.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', 'memory schema')"); err != nil {
-			return fmt.Errorf("committing schema: %w", err)
-		}
+	if _, err := commitIfChanged(ctx, conn, "memory schema"); err != nil {
+		return fmt.Errorf("committing schema: %w", err)
 	}
 	return nil
 }
