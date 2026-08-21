@@ -58,6 +58,12 @@ edges:
 // function in functions.Builtins() is workflow-specific (compare_totals,
 // majority_vote), so none of them produces a plain string for a tool to
 // consume. NewRunner takes a map precisely so a caller can extend it.
+var joinWordsBuiltin = functions.Builtin{
+	Args:   []string{"parts"},
+	Writes: map[string]engine.WriteKind{"subject": engine.WriteAbsolute},
+	Call:   joinWords,
+}
+
 func joinWords(args map[string]any) (engine.Writes, string, error) {
 	parts, ok := args["parts"].([]any)
 	if !ok {
@@ -155,7 +161,7 @@ func TestRegistryComposesFunctionAndToolBackends(t *testing.T) {
 	}
 
 	builtins := functions.Builtins()
-	builtins["join_words"] = joinWords
+	builtins["join_words"] = joinWordsBuiltin
 
 	registry := engine.NewRegistry().
 		Register(engine.KindFunction, functions.NewRunner(builtins)).

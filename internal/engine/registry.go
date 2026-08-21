@@ -86,6 +86,46 @@ func (r *Registry) Resume(ctx context.Context, n *Node, s *State, a Answer) (Res
 	return resumer.Resume(ctx, n, s, a)
 }
 
+// RequiredArgs implements Contract by dispatching to the backend
+// registered for n.Kind, the same delegation Resume does and for the same
+// reason: what a node reads is known to the one backend that runs it, and
+// a Registry can only repeat what that backend says.
+//
+// A Registry satisfies Contract whatever its backends do, exactly as it
+// satisfies Resumer whatever they do, so silence here means the backend
+// had nothing to say rather than that the Registry did not ask.
+func (r *Registry) RequiredArgs(n *Node) []string {
+	c, ok := r.contract(n)
+	if !ok {
+		return nil
+	}
+	return c.RequiredArgs(n)
+}
+
+// Writes implements Contract, dispatching the way RequiredArgs does.
+func (r *Registry) Writes(n *Node) map[string]WriteKind {
+	c, ok := r.contract(n)
+	if !ok {
+		return nil
+	}
+	return c.Writes(n)
+}
+
+// contract returns the backend for n.Kind when it declares one.
+//
+// A kind with no backend, a human node, and a backend that is not a
+// Contract all come back as nothing to say rather than as an error.
+// Describing a node is optional, and ValidateContracts is the one place
+// that decides what silence means.
+func (r *Registry) contract(n *Node) (Contract, bool) {
+	backend, err := r.backend(n)
+	if err != nil {
+		return nil, false
+	}
+	c, ok := backend.(Contract)
+	return c, ok
+}
+
 // backend returns the Runner registered for n.Kind.
 //
 // KindHuman never reaches a Runner in a real run: the executor parks on a
