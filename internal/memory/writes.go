@@ -60,15 +60,26 @@ func (s *Store) PutBlock(ctx context.Context, run Run, o Origin, label, content 
 	return commitIfChanged(ctx, conn, msg)
 }
 
-// PutRecord appends one archival record on run's branch as a single Dolt
+// PutRecord upserts one archival record on run's branch as a single Dolt
 // commit and returns its id. The id is derived from the idempotency key
 // (thread, seq, content), so replaying an identical write finds its row
-// already present and no-ops without committing.
+// already present and no-ops without committing. A replay still applies
+// its supersedes list, so a write whose row landed without its edges
+// completes rather than silently dropping them.
 //
-// Each id in supersedes must name an existing live record. Those records
-// are marked superseded by the new one in the same commit. They are never
-// deleted: supersession is the only way a record dies, and the edge keeps
-// every consolidation auditable and reversible.
+// Each id in supersedes must name an existing record that is either live
+// or already superseded by this same record, which is a replay landing
+// its edge again. An unknown target fails wrapping ErrRecordNotFound. A
+// target superseded by a different record fails with an
+// *AlreadySupersededError. Valid targets are marked superseded by the new
+// record in the same commit. They are never deleted: supersession is the
+// only way a record dies, and the edge keeps every consolidation
+// auditable and reversible.
+//
+// Re-asserting content whose own record has been superseded revives that
+// record: superseded_by is cleared in a real commit marked re-assert, so
+// the belief returns to retrieval under its stable id and the reversal
+// stays auditable in history.
 func (s *Store) PutRecord(ctx context.Context, run Run, o Origin, content string, supersedes ...string) (string, WriteResult, error) {
 	if content == "" {
 		return "", WriteResult{}, fmt.Errorf("record content is empty")
@@ -87,16 +98,9 @@ func (s *Store) PutRecord(ctx context.Context, run Run, o Origin, content string
 		return "", WriteResult{}, err
 	}
 
-	// The replay check comes before validating supersedes: on a replay the
-	// targets are already superseded by this very record, which the
-	// validation below would reject.
-	var n int
-	if err := conn.QueryRowContext(ctx,
-		"SELECT count(*) FROM records WHERE id = ?", id).Scan(&n); err != nil {
+	exists, deadBy, err := recordState(ctx, conn, id)
+	if err != nil {
 		return "", WriteResult{}, err
-	}
-	if n > 0 {
-		return id, WriteResult{NoOp: true}, nil
 	}
 
 	seen := make(map[string]bool, len(supersedes))
@@ -108,27 +112,37 @@ func (s *Store) PutRecord(ctx context.Context, run Run, o Origin, content string
 			return "", WriteResult{}, fmt.Errorf("duplicate supersede target %s", old)
 		}
 		seen[old] = true
-		var by sql.NullString
-		err := conn.QueryRowContext(ctx,
-			"SELECT superseded_by FROM records WHERE id = ?", old).Scan(&by)
-		if err == sql.ErrNoRows {
-			return "", WriteResult{}, fmt.Errorf("superseding unknown record %s", old)
-		}
+		oldExists, by, err := recordState(ctx, conn, old)
 		if err != nil {
 			return "", WriteResult{}, err
 		}
-		if by.Valid {
-			return "", WriteResult{}, fmt.Errorf("record %s is already superseded by %s", old, by.String)
+		if !oldExists {
+			return "", WriteResult{}, fmt.Errorf("%w: superseding %s on %s", ErrRecordNotFound, old, run.Branch)
+		}
+		if by != "" && by != id {
+			return "", WriteResult{}, &AlreadySupersededError{ID: old, By: by}
 		}
 	}
 
-	created := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
-	if _, err := conn.ExecContext(ctx,
-		`INSERT INTO records (id, content, source_thread, source_seq, created_at, superseded_by)
-		 VALUES (?, ?, ?, ?, ?, NULL)`,
-		id, content, o.Thread, o.Seq, created); err != nil {
-		return "", WriteResult{}, fmt.Errorf("writing record: %w", err)
+	msg := fmt.Sprintf("put record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
+	switch {
+	case !exists:
+		created := time.Now().UTC().Format("2006-01-02 15:04:05.000000")
+		if _, err := conn.ExecContext(ctx,
+			`INSERT INTO records (id, content, source_thread, source_seq, created_at, superseded_by)
+			 VALUES (?, ?, ?, ?, ?, NULL)`,
+			id, content, o.Thread, o.Seq, created); err != nil {
+			return "", WriteResult{}, fmt.Errorf("writing record: %w", err)
+		}
+	case deadBy != "":
+		if _, err := conn.ExecContext(ctx,
+			"UPDATE records SET superseded_by = NULL WHERE id = ?", id); err != nil {
+			return "", WriteResult{}, fmt.Errorf("re-asserting record %s: %w", id, err)
+		}
+		msg = fmt.Sprintf("re-assert record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
 	}
+	// Setting an edge already in place changes nothing, so a complete
+	// replay falls through to commitIfChanged's no-op.
 	for _, old := range supersedes {
 		if _, err := conn.ExecContext(ctx,
 			"UPDATE records SET superseded_by = ? WHERE id = ?", id, old); err != nil {
@@ -136,12 +150,27 @@ func (s *Store) PutRecord(ctx context.Context, run Run, o Origin, content string
 		}
 	}
 
-	msg := fmt.Sprintf("put record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
 	res, err := commitIfChanged(ctx, conn, msg)
 	if err != nil {
 		return "", WriteResult{}, err
 	}
 	return id, res, nil
+}
+
+// recordState probes the record with id on conn's selected branch. exists
+// reports whether the row is present. by names the record superseding it
+// and is empty while it is live.
+func recordState(ctx context.Context, conn *sql.Conn, id string) (exists bool, by string, err error) {
+	var ns sql.NullString
+	err = conn.QueryRowContext(ctx,
+		"SELECT superseded_by FROM records WHERE id = ?", id).Scan(&ns)
+	if err == sql.ErrNoRows {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	return true, ns.String, nil
 }
 
 // beginWrite pins conn to run's branch and resets its working set, so a

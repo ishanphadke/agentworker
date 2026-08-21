@@ -23,6 +23,18 @@ func (e *BlockLimitError) Error() string {
 	return fmt.Sprintf("memory: block %q write of %d chars exceeds limit of %d", e.Label, e.Size, e.Limit)
 }
 
+// AlreadySupersededError reports a supersede target that is already dead,
+// naming the record that superseded it. A record dies at most once: a
+// second superseder is rejected rather than rewriting the edge.
+type AlreadySupersededError struct {
+	ID string
+	By string
+}
+
+func (e *AlreadySupersededError) Error() string {
+	return fmt.Sprintf("memory: record %s is already superseded by %s", e.ID, e.By)
+}
+
 // ConflictKey names one row two branches edited incompatibly. Table is
 // "blocks" or "records". Key is the block label or the record id.
 type ConflictKey struct {
