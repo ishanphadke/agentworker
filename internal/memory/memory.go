@@ -30,6 +30,11 @@
 //     it. Supersession is structural: superseded_by points at the
 //     replacement, retrieval excludes superseded rows by query, and there
 //     is no delete API. Superseding is the only way a record dies.
+//     records carries a FULLTEXT index on content for keyword search, and
+//     embedding_index holds the identity of the vector tier. The embedding
+//     column itself is added by EnsureEmbeddingIndex, because its VECTOR
+//     type needs the dimension and the dimension is part of that identity.
+//     See search.go for both.
 //
 // superseded_by carries no FOREIGN KEY constraint. PutRecord writes the
 // replacement and the edge in one commit, so the edge cannot dangle, and a
@@ -170,6 +175,13 @@ func (s *Store) init(ctx context.Context) error {
 			source_seq int NOT NULL,
 			created_at datetime(6) NOT NULL,
 			superseded_by varchar(64),
+			PRIMARY KEY (id),
+			FULLTEXT KEY records_content_ft (content)
+		)`,
+		`CREATE TABLE IF NOT EXISTS embedding_index (
+			id tinyint NOT NULL,
+			model varchar(255) NOT NULL,
+			dimension int NOT NULL,
 			PRIMARY KEY (id)
 		)`,
 	}

@@ -125,6 +125,9 @@ func (s *Store) Merge(ctx context.Context, run Run) error {
 	if conflicts > 0 {
 		return harvestConflicts(ctx, conn, run)
 	}
+	if err := rebuildFulltext(ctx, conn); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH('-d', ?)", run.Branch); err != nil {
 		return fmt.Errorf("deleting merged branch %s: %w", run.Branch, err)
 	}
