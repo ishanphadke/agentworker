@@ -321,6 +321,8 @@ nodes:
       properties:
         summary: { type: string }
       required: [summary]
+    outputs:
+      summary: summary
 `
 
 // TestAgentRunDispatchesModelNodes proves KindModel is wired to a real
