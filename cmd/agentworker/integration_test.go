@@ -48,15 +48,15 @@ func TestBinaryAgainstRealSamples(t *testing.T) {
 	t.Run("running the shipped sample", func(t *testing.T) {
 		cmd := exec.Command(bin, "agent", "run",
 			"--home", t.TempDir(),
-			"--allow", "uppercase(ship it*)",
-			"--set", `parts=["ship it","tests pass"]`,
-			filepath.Join(repoRoot, "agents/shout.yaml"))
+			"--allow", "uppercase(hello*)",
+			"--set", `who=["hello, world"]`,
+			filepath.Join(repoRoot, "agents/hello-world.yaml"))
 		out, err := cmd.CombinedOutput()
 
 		if err != nil {
 			t.Fatalf("agent run exited with error: %v\noutput:\n%s", err, out)
 		}
-		if !strings.Contains(string(out), `"SHIP IT\n\nTESTS PASS"`) {
+		if !strings.Contains(string(out), `"HELLO, WORLD"`) {
 			t.Errorf("output = %q, want the tool node's write", out)
 		}
 	})
@@ -64,8 +64,8 @@ func TestBinaryAgainstRealSamples(t *testing.T) {
 	t.Run("the shipped sample parks with nothing allowed", func(t *testing.T) {
 		cmd := exec.Command(bin, "agent", "run",
 			"--home", t.TempDir(),
-			"--set", `parts=["ship it"]`,
-			filepath.Join(repoRoot, "agents/shout.yaml"))
+			"--set", `who=["hello, world"]`,
+			filepath.Join(repoRoot, "agents/hello-world.yaml"))
 		out, err := cmd.CombinedOutput()
 
 		exitErr, ok := err.(*exec.ExitError)
