@@ -170,10 +170,23 @@ type ToolNode struct {
 // OutputSchema is required when the node declares routes, because a route
 // label has to come from a declared enum for load-time validation to check
 // it against the edges.
+//
+// Inputs and Outputs use the mapping SubgraphNode and ToolNode.Args
+// already use: the key is the node's own name for the value and the value
+// is the graph's channel. Inputs names the channels the call may read,
+// Outputs says where each schema property's value belongs.
+//
+// Outputs is the only source of writes. A property it does not name is not
+// written, including the one carrying the route label, which selects an
+// edge whether or not it is also stored. A node with an OutputSchema must
+// declare Outputs, so a schema whose values go nowhere is a load error
+// rather than a run that succeeds having written nothing.
 type ModelNode struct {
 	Model        string
 	Prompt       string
+	Inputs       map[string]string
 	OutputSchema map[string]any
+	Outputs      map[string]string
 }
 
 // AgentNode runs the full loop until the model decides it is done or the

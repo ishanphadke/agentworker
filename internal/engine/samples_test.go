@@ -207,6 +207,66 @@ func TestValidSamplesCoverEveryNodeKind(t *testing.T) {
 	}
 }
 
+// Every model node in every valid sample has to say where its output goes
+// and what it reads, and both have to name channels the graph declares.
+//
+// Validate enforces this, so this walks the corpus rather than a single
+// definition: nine model nodes across four samples once named a channel
+// their graph did not declare, and every one of them parsed and validated
+// cleanly before dying at State.Merge partway through the first run, with
+// the model call already paid for. Loading is what catches that now, and
+// this is what notices if it stops.
+func TestValidSamplesDeclareTheirModelIO(t *testing.T) {
+	resolver := dirResolver{root: samplesRoot}
+
+	var checked int
+	for _, path := range samplePaths(t, "valid") {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("reading: %v", err)
+			}
+			g, err := Load(data, resolver)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+
+			declared := map[string]bool{}
+			for _, c := range g.Channels {
+				declared[c.Name] = true
+			}
+
+			for _, n := range g.Nodes {
+				if n.Kind != KindModel {
+					continue
+				}
+				checked++
+				if n.Model.OutputSchema != nil && len(n.Model.Outputs) == 0 {
+					t.Errorf("node %q declares an output_schema with nowhere to put what it produces", n.ID)
+				}
+				props, _ := n.Model.OutputSchema["properties"].(map[string]any)
+				for _, prop := range sortedMapKeys(n.Model.Outputs) {
+					channel := n.Model.Outputs[prop]
+					if !declared[channel] {
+						t.Errorf("node %q writes %q to channel %q, which the graph does not declare", n.ID, prop, channel)
+					}
+					if _, ok := props[prop]; !ok {
+						t.Errorf("node %q writes property %q, which its output_schema does not declare", n.ID, prop)
+					}
+				}
+				for _, name := range sortedMapKeys(n.Model.Inputs) {
+					if channel := n.Model.Inputs[name]; !declared[channel] {
+						t.Errorf("node %q reads %q from channel %q, which the graph does not declare", n.ID, name, channel)
+					}
+				}
+			}
+		})
+	}
+	if checked == 0 {
+		t.Fatal("walked no model nodes, so this proves nothing")
+	}
+}
+
 // A sample nobody can run is not much of a sample. Driving each one with
 // stub nodes proves the graphs are connected, not merely well formed.
 func TestValidSamplesReachATerminalState(t *testing.T) {

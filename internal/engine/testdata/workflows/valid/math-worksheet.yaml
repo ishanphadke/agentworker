@@ -12,6 +12,7 @@ entry: outline
 state:
   topic: string
   grade_level: string
+  sections: { type: array }
   problems: { type: array, reducer: append }
   solutions: { type: array, reducer: append }
   failures: { type: array, reducer: append }
@@ -22,6 +23,9 @@ nodes:
   outline:
     kind: model
     model: fast
+    inputs:
+      topic: topic
+      grade_level: grade_level
     prompt: |
       Plan a worksheet for the topic and grade level. Decide how many
       problems and of what kinds.
@@ -32,11 +36,15 @@ nodes:
           type: array
           items: { type: string }
       required: [sections]
+    outputs:
+      sections: sections
     routes: [planned]
 
   write_problems:
     kind: model
     model: smart
+    inputs:
+      sections: sections
     prompt: |
       Write the problems and your proposed answers. Express each answer in a
       form a computer algebra system can parse.
@@ -52,6 +60,8 @@ nodes:
               expression: { type: string }
               answer: { type: string }
       required: [problems]
+    outputs:
+      problems: problems
     routes: [drafted]
 
   # Symbolic verification, not a second opinion from a model.
@@ -81,6 +91,8 @@ nodes:
   rewrite_wrong:
     kind: model
     model: smart
+    inputs:
+      failures: failures
     prompt: |
       These problems had answers the solver disagreed with. Rewrite them.
     output_schema:
@@ -90,6 +102,8 @@ nodes:
           type: array
           items: { type: string }
       required: [problems]
+    outputs:
+      problems: problems
     routes: [drafted]
 
   typeset:

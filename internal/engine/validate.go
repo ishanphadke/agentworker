@@ -68,7 +68,7 @@ func Validate(g *Graph) error {
 	}
 
 	for _, n := range g.Nodes {
-		validateNode(n, &errs)
+		validateNode(n, channels, &errs)
 	}
 
 	edges := map[string]bool{}
@@ -105,7 +105,7 @@ func Validate(g *Graph) error {
 	return nil
 }
 
-func validateNode(n Node, errs *[]error) {
+func validateNode(n Node, channels map[string]bool, errs *[]error) {
 	add := func(format string, args ...any) {
 		*errs = append(*errs, fmt.Errorf(format, args...))
 	}
@@ -163,6 +163,7 @@ func validateNode(n Node, errs *[]error) {
 		if len(n.Routes) > 0 && n.Model.OutputSchema == nil {
 			add("node %q declares routes but no output_schema, so its labels cannot be checked", n.ID)
 		}
+		validateModelIO(n, channels, errs)
 	case KindAgent:
 		if n.Agent.Model == "" {
 			add("node %q names no model", n.ID)
@@ -179,6 +180,79 @@ func validateNode(n Node, errs *[]error) {
 			add("node %q names no source to inline", n.ID)
 		}
 	}
+}
+
+// validateModelIO checks a model node's inputs and outputs against the
+// graph, which is everything needed to know a call's values have somewhere
+// to come from and somewhere to go before the call is paid for.
+//
+// A write that names an undeclared channel is otherwise discovered by
+// State.Merge partway through the first run, with the model call already
+// spent. The rest is the same class of problem one step earlier: a
+// property no channel holds, a channel no property fills, or two
+// properties aimed at one channel, where the writes map is keyed by
+// channel and Go's randomized iteration order would decide which value
+// survives.
+func validateModelIO(n Node, channels map[string]bool, errs *[]error) {
+	add := func(format string, args ...any) {
+		*errs = append(*errs, fmt.Errorf(format, args...))
+	}
+
+	for _, name := range sortedMapKeys(n.Model.Inputs) {
+		if channel := n.Model.Inputs[name]; !channels[channel] {
+			add("node %q reads input %q from channel %q, which the graph does not declare", n.ID, name, channel)
+		}
+	}
+
+	// A schema whose values are mapped nowhere would leave the node
+	// writing nothing and the run reporting success, which hides the
+	// mistake better than the crash this replaces. Omitting outputs is
+	// what that mistake looks like, so it is the case this rejects.
+	//
+	// An empty outputs says something different and is allowed: a node
+	// that only chooses a branch stores nothing on purpose, which is what
+	// the route property being independent of writes makes possible. The
+	// two are distinguishable because an absent mapping parses to a nil
+	// map and an empty one does not, so an author says which they mean.
+	if n.Model.OutputSchema != nil && n.Model.Outputs == nil {
+		add("node %q declares an output_schema but no outputs, so nothing it produces would be stored: map a property to a channel, or write outputs: {} for a node that only routes", n.ID)
+		return
+	}
+	if len(n.Model.Outputs) == 0 {
+		return
+	}
+	if n.Model.OutputSchema == nil {
+		add("node %q declares outputs but no output_schema, so there are no properties to map", n.ID)
+		return
+	}
+
+	props, _ := n.Model.OutputSchema["properties"].(map[string]any)
+	// claimed records which property already targets a channel, so a
+	// collision names both sides.
+	claimed := map[string]string{}
+	for _, prop := range sortedMapKeys(n.Model.Outputs) {
+		channel := n.Model.Outputs[prop]
+		if _, declared := props[prop]; !declared {
+			add("node %q maps output %q, which its output_schema does not declare as a property", n.ID, prop)
+		}
+		if !channels[channel] {
+			add("node %q writes output %q to channel %q, which the graph does not declare", n.ID, prop, channel)
+		}
+		if first, taken := claimed[channel]; taken {
+			add("node %q maps outputs %q and %q to the same channel %q, and one would silently overwrite the other", n.ID, first, prop, channel)
+			continue
+		}
+		claimed[channel] = prop
+	}
+}
+
+func sortedMapKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // validateRoutes checks the contract between a node's declared labels and

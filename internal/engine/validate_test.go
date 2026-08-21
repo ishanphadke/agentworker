@@ -30,7 +30,8 @@ nodes:
     model: fast
     prompt: Route this.
     routes: [simple, hard]
-    output_schema: { type: object }
+    output_schema: { type: object, properties: { score: { type: number } } }
+    outputs: { score: scores }
   simple_answer:
     kind: model
     model: fast
@@ -86,6 +87,36 @@ func TestValidate(t *testing.T) {
 			"model with routes but no output schema",
 			"version: v1\nname: x\nentry: n\nnodes:\n  n: { kind: model, model: fast, prompt: p, routes: [a] }\n  m: { kind: function, fn: f }\nedges:\n  n:\n    a: m\n",
 			"declares routes but no output_schema",
+		},
+		{
+			"model with an output schema but no outputs",
+			"version: v1\nname: x\nentry: n\nstate:\n  c: string\nnodes:\n  n: { kind: model, model: fast, prompt: p, output_schema: { type: object, properties: { a: { type: string } } } }\n",
+			"declares an output_schema but no outputs",
+		},
+		{
+			"model with outputs but no output schema",
+			"version: v1\nname: x\nentry: n\nstate:\n  c: string\nnodes:\n  n: { kind: model, model: fast, prompt: p, outputs: { a: c } }\n",
+			"declares outputs but no output_schema",
+		},
+		{
+			"model output names a channel the graph does not declare",
+			"version: v1\nname: x\nentry: n\nnodes:\n  n: { kind: model, model: fast, prompt: p, output_schema: { type: object, properties: { a: { type: string } } }, outputs: { a: ghost } }\n",
+			`writes output "a" to channel "ghost", which the graph does not declare`,
+		},
+		{
+			"model output names a property the schema does not declare",
+			"version: v1\nname: x\nentry: n\nstate:\n  c: string\nnodes:\n  n: { kind: model, model: fast, prompt: p, output_schema: { type: object, properties: { a: { type: string } } }, outputs: { b: c } }\n",
+			`maps output "b", which its output_schema does not declare as a property`,
+		},
+		{
+			"two model outputs share one channel",
+			"version: v1\nname: x\nentry: n\nstate:\n  c: { type: array, reducer: append }\nnodes:\n  n: { kind: model, model: fast, prompt: p, output_schema: { type: object, properties: { a: { type: string }, b: { type: string } } }, outputs: { a: c, b: c } }\n",
+			`maps outputs "a" and "b" to the same channel "c"`,
+		},
+		{
+			"model input names a channel the graph does not declare",
+			"version: v1\nname: x\nentry: n\nnodes:\n  n: { kind: model, model: fast, prompt: p, inputs: { a: ghost } }\n",
+			`reads input "a" from channel "ghost", which the graph does not declare`,
 		},
 		{
 			"append reducer on a non-array",
@@ -741,5 +772,43 @@ nodes:
 	}
 	if !strings.Contains(err.Error(), "subgraph node") {
 		t.Errorf("error should explain why, got: %v", err)
+	}
+}
+
+// A model node that only chooses a branch stores nothing on purpose. The
+// route property is independent of writes, so requiring a mapping here
+// would force an author to declare a channel they do not want in order to
+// express a decision they do. An omitted outputs is still the mistake the
+// rule exists to catch, and the two are told apart by an absent mapping
+// parsing to a nil map where an empty one does not.
+func TestValidateAcceptsAModelNodeThatOnlyRoutes(t *testing.T) {
+	const def = `
+version: v1
+name: routing_only
+entry: triage
+state:
+  ticket: string
+nodes:
+  triage:
+    kind: model
+    model: fast
+    prompt: Which queue?
+    inputs: { ticket: ticket }
+    output_schema:
+      type: object
+      properties:
+        queue: { type: string, enum: [billing, technical] }
+      required: [queue]
+    outputs: {}
+    routes: [billing, technical]
+  billing:   { kind: function, fn: noop }
+  technical: { kind: function, fn: noop }
+edges:
+  triage:
+    billing: billing
+    technical: technical
+`
+	if _, err := Load([]byte(def), nil); err != nil {
+		t.Fatalf("a model node that only routes was rejected: %v", err)
 	}
 }

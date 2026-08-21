@@ -25,6 +25,8 @@ nodes:
   grade:
     kind: model
     model: fast
+    inputs:
+      findings: findings
     prompt: |
       Rate each style violation as blocking or advisory. Blocking means the
       text cannot run as written.
@@ -35,6 +37,8 @@ nodes:
           type: string
           enum: [blocking, advisory]
       required: [severity]
+    outputs:
+      severity: severity
     routes: [passed, blocked]
 
   passed:

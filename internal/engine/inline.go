@@ -272,8 +272,8 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 }
 
 // renameNodeChannels rewrites channel references a node carries so they
-// point at the parent's channels. Only function and tool args name
-// channels today, so those are what get rewritten.
+// point at the parent's channels. Function and tool args, and a model
+// node's inputs and outputs, are what name channels today.
 func renameNodeChannels(n Node, rename map[string]string) Node {
 	if len(rename) == 0 {
 		return n
@@ -286,6 +286,17 @@ func renameNodeChannels(n Node, rename map[string]string) Node {
 	case KindTool:
 		if n.Tool != nil && n.Tool.Args != nil {
 			n.Tool = &ToolNode{Tool: n.Tool.Tool, Args: renameArgs(n.Tool.Args, rename)}
+		}
+	case KindModel:
+		if n.Model != nil && (n.Model.Inputs != nil || n.Model.Outputs != nil) {
+			m := *n.Model
+			if m.Inputs != nil {
+				m.Inputs = renameArgs(m.Inputs, rename)
+			}
+			if m.Outputs != nil {
+				m.Outputs = renameArgs(m.Outputs, rename)
+			}
+			n.Model = &m
 		}
 	}
 	return n

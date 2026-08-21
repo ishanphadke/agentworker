@@ -30,6 +30,8 @@ nodes:
       properties:
         summary: { type: string }
       required: [summary]
+    outputs:
+      summary: parts
     routes: [done]
 
   summarize_b:
@@ -41,6 +43,8 @@ nodes:
       properties:
         summary: { type: string }
       required: [summary]
+    outputs:
+      summary: parts
     routes: [done]
 
   summarize_c:
@@ -52,6 +56,8 @@ nodes:
       properties:
         summary: { type: string }
       required: [summary]
+    outputs:
+      summary: parts
     routes: [done]
 
   # Nothing here says whether compose waits for all three summaries or
