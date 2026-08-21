@@ -23,19 +23,28 @@ Two mechanisms were available, and the choice shapes the whole loop:
 
 **Both mechanisms work on both models. Native `tools` is better, and should
 be what `agentworker-blj` builds.** Ollama 0.32.14, temperature 0, 24 trials
-per model per mechanism, 12 scenarios each run twice. A third of the corpus
+per model per mechanism, 12 scenarios each run twice, three models. A third of the corpus
 needs *no* tool, because restraint is half of tool use and is usually the
 half that goes unmeasured.
 
 | model | mechanism | asked correctly | held back correctly |
 |---|---|---|---|
-| `llama3.2:3b` | **tools** | **18/18 (100%)** | 2/6 (33%) |
-| `llama3.2:3b` | schema | 14/18 (78%) | 2/6 (33%) |
-| `bench-glm-4.7-flash` | **tools** | 14/18 (78%) | **6/6 (100%)** |
-| `bench-glm-4.7-flash` | schema | 15/18 (83%) | **6/6 (100%)** |
+| `llama3.2:3b` (2 GB) | **tools** | **18/18 (100%)** | 2/6 (33%) |
+| `llama3.2:3b` (2 GB) | schema | 14/18 (78%) | 2/6 (33%) |
+| `bench-glm-4.7-flash` (18 GB) | **tools** | 14/18 (78%) | **6/6 (100%)** |
+| `bench-glm-4.7-flash` (18 GB) | schema | 15/18 (83%) | **6/6 (100%)** |
+| `bench-gemma-4-31b` (17 GB) | **tools** | **18/18 (100%)** | **6/6 (100%)** |
+| `bench-gemma-4-31b` (17 GB) | **schema** | **18/18 (100%)** | **6/6 (100%)** |
 
-Not one `mechanism_unsupported`, `malformed_response`, or `http_error` in 96
+Not one `mechanism_unsupported`, `malformed_response`, or `http_error` in 144
 trials. Neither mechanism is a compatibility risk on these models.
+
+**Gemma is the only model that got everything right, and it did so under
+both mechanisms**: 48 of 48, with no category other than the two successes.
+It is the existence proof that this corpus is answerable rather than
+unfairly hard, which matters for reading the other two rows. Median latency
+3.7s under `tools` and 3.9s under `schema`, so the mechanism costs nothing
+in speed either.
 
 ## Why `tools` wins, and it is not the headline number
 
@@ -79,10 +88,22 @@ agent node makes has to go through the same permission evaluation and
 tracing a tool node's call does, which is what `agentworker-c6v` exists to
 make possible.
 
-The larger model has the opposite failure: perfect restraint, and it
+`bench-glm-4.7-flash` has the opposite failure: perfect restraint, and it
 declines to call `add` for "I need the sum of 8 and 9", answering the
 arithmetic itself. That is defensible behaviour rather than a bug, and worth
 knowing before anyone tunes against it.
+
+**What Gemma's clean sweep does and does not settle.** It shows a capable
+local model can be trusted with both halves, so an agent node is viable on
+hardware someone owns. It does not weaken the case for `tools`: the argument
+there is that native calling enforces per-tool arguments structurally, and a
+model good enough not to need that enforcement does not make the enforcement
+worthless. It is the models that need it that decide the design.
+
+It also sharpens the deployment advice. The gap between `llama3.2:3b` and
+Gemma is not a few percent, it is the difference between a loop that
+sometimes emails a stranger about a trivia question and one that does not.
+Model choice for an agent node is a safety decision, not a quality one.
 
 ## Limits, stated plainly
 
@@ -90,13 +111,13 @@ knowing before anyone tunes against it.
   continuing, which is the other half of a loop.
 - Three tools with one or two required arguments each. Larger tool lists are
   where selection usually degrades, and that is unmeasured.
-- Two models on one backend. Says nothing about cloud providers.
+- Three models on one backend. Says nothing about cloud providers.
 - No parallel tool calls, and no test of a model requesting several at once.
 
 ## Reproducing
 
 ```
-go run ./spike/tool-calling -models llama3.2:3b,bench-glm-4.7-flash -trials 24
+go run ./spike/tool-calling -models llama3.2:3b,bench-glm-4.7-flash,bench-gemma-4-31b -trials 24
 ```
 
 The numbers that matter are "asked correctly" and the restraint line beside

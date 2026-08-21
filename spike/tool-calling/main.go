@@ -190,8 +190,11 @@ func main() {
 	summarize(all)
 }
 
-func run(client *http.Client, baseURL, model, mech string, sc scenario) trial {
-	t := trial{Model: model, Mechanism: mech, User: sc.user, WantTool: sc.wantTool}
+// The return is named so the deferred timing lands on the value the caller
+// actually gets. With an unnamed return the copy happens first and every
+// duration records as zero.
+func run(client *http.Client, baseURL, model, mech string, sc scenario) (t trial) {
+	t = trial{Model: model, Mechanism: mech, User: sc.user, WantTool: sc.wantTool}
 	start := time.Now()
 	defer func() { t.Millis = time.Since(start).Milliseconds() }()
 
