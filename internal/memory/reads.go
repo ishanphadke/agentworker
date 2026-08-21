@@ -91,6 +91,54 @@ func (s *Store) Records(ctx context.Context, ref string) ([]Record, error) {
 	return out, rows.Err()
 }
 
+// Snapshot returns ref's blocks and its live record count as one
+// consistent pair: both reads run on one pinned connection under one hold
+// of the store lock, so a merge landing between them cannot yield a pair
+// that matches no committed head. load_memory builds its index from this
+// rather than pairing Blocks with a separate count, which would read the
+// branch twice and could tear.
+func (s *Store) Snapshot(ctx context.Context, ref string) ([]Block, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer conn.Close()
+	if err := useBranch(ctx, conn, ref); err != nil {
+		return nil, 0, err
+	}
+
+	rows, err := conn.QueryContext(ctx,
+		"SELECT label, content FROM blocks AS OF 'HEAD' ORDER BY label")
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var blocks []Block
+	for rows.Next() {
+		var b Block
+		if err := rows.Scan(&b.Label, &b.Content); err != nil {
+			return nil, 0, err
+		}
+		blocks = append(blocks, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	// Closed before the next query rather than left to the defer, because
+	// the two share one pinned connection.
+	rows.Close()
+
+	var records int
+	if err := conn.QueryRowContext(ctx,
+		"SELECT count(*) FROM records AS OF 'HEAD' WHERE superseded_by IS NULL").Scan(&records); err != nil {
+		return nil, 0, fmt.Errorf("counting records on %s: %w", ref, err)
+	}
+	return blocks, records, nil
+}
+
 // GetRecord returns the record with id on ref whether or not it has been
 // superseded, so a supersession chain can be audited. A missing id
 // reports ErrRecordNotFound.
