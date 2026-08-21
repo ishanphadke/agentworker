@@ -142,6 +142,14 @@ func (s *Store) GetEmbeddingIndex(ctx context.Context) (EmbeddingIndex, bool, er
 // unmigrated and otherwise no-ops. Ensuring a different identity fails
 // with a *EmbeddingIndexMismatchError, because changing the identity is
 // ReindexEmbeddings, not a config edit.
+//
+// The guard cannot rely on the default branch alone. A crashed migration
+// can leave some branch stamped while the default branch still reads as
+// unconfigured, and forks of the stamped branch accept embedding writes
+// in that state. So Ensure also scans every branch and refuses with the
+// mismatch error when any of them carries a different identity, because
+// proceeding would remigrate that branch and silently discard its
+// stored vectors.
 func (s *Store) EnsureEmbeddingIndex(ctx context.Context, idx EmbeddingIndex) error {
 	if err := validateEmbeddingIndex(idx); err != nil {
 		return err
@@ -163,6 +171,22 @@ func (s *Store) EnsureEmbeddingIndex(ctx context.Context, idx EmbeddingIndex) er
 	}
 	if ok && stored != idx {
 		return &EmbeddingIndexMismatchError{Stored: stored, Proposed: idx}
+	}
+	branches, err := queryStrings(ctx, conn, "SELECT name FROM dolt_branches ORDER BY name")
+	if err != nil {
+		return err
+	}
+	for _, br := range branches {
+		if err := useBranch(ctx, conn, br); err != nil {
+			return err
+		}
+		got, ok, err := readEmbeddingIndex(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if ok && got != idx {
+			return &EmbeddingIndexMismatchError{Stored: got, Proposed: idx}
+		}
 	}
 	msg := fmt.Sprintf("embedding index %s/%d", idx.Model, idx.Dimension)
 	return migrateEmbeddings(ctx, conn, idx, false, msg)
@@ -238,22 +262,7 @@ func (s *Store) PutRecordEmbedding(ctx context.Context, run Run, o Origin, id st
 // SearchKeyword returns the live records on ref whose content matches
 // query by FULLTEXT relevance, best first. Superseded records are
 // excluded, same as Records. A query matching nothing returns no hits.
-//
-// Deduplication and the limit happen in Go rather than in SQL. A
-// multi-term MATCH through the embedded driver returns one row per
-// matched term, and the natural fix, GROUP BY with MAX over the
-// relevance, trips a data race inside the engine: the parallel GROUP BY
-// executor evaluates the shared MatchAgainst expression state from
-// several goroutines at once (caught under -race, in the pseudo-index
-// TupleBuilder). The duplicate rows are bounded by the term count, so
-// collapsing them client-side costs nothing at this scale.
 func (s *Store) SearchKeyword(ctx context.Context, ref, query string, limit int) ([]KeywordHit, error) {
-	if query == "" {
-		return nil, fmt.Errorf("keyword query is empty")
-	}
-	if limit < 1 {
-		return nil, fmt.Errorf("search limit must be positive, got %d", limit)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -265,9 +274,36 @@ func (s *Store) SearchKeyword(ctx context.Context, ref, query string, limit int)
 	if err := useBranch(ctx, conn, ref); err != nil {
 		return nil, err
 	}
+	return searchKeywordOn(ctx, conn, ref, query, limit)
+}
+
+// searchKeywordOn is SearchKeyword on a conn already pinned to ref, for
+// callers that hold the store lock.
+//
+// The search runs in two steps. The MATCH query selects only ids and
+// relevance, so a common term never drags every matching row's content
+// across the driver, and a second query fetches the full columns for
+// just the ranked winners. Both steps read AS OF 'HEAD' on the same
+// pinned conn under the store lock, so they see one snapshot and the
+// second step cannot resurrect a row the first step excluded.
+//
+// Deduplication and the limit happen in Go rather than in SQL. A
+// multi-term MATCH through the embedded driver returns one row per
+// matched term, and the natural fix, GROUP BY with MAX over the
+// relevance, trips a data race inside the engine: the parallel GROUP BY
+// executor evaluates the shared MatchAgainst expression state from
+// several goroutines at once (caught under -race, in the pseudo-index
+// TupleBuilder). The duplicate rows are bounded by the term count, so
+// collapsing them client-side costs nothing at this scale.
+func searchKeywordOn(ctx context.Context, conn *sql.Conn, ref, query string, limit int) ([]KeywordHit, error) {
+	if query == "" {
+		return nil, fmt.Errorf("keyword query is empty")
+	}
+	if limit < 1 {
+		return nil, fmt.Errorf("search limit must be positive, got %d", limit)
+	}
 	rows, err := conn.QueryContext(ctx,
-		`SELECT id, content, source_thread, source_seq, created_at,
-			MATCH(content) AGAINST (?) AS score
+		`SELECT id, MATCH(content) AGAINST (?) AS score
 		FROM records AS OF 'HEAD'
 		WHERE MATCH(content) AGAINST (?) AND superseded_by IS NULL`,
 		query, query)
@@ -278,18 +314,19 @@ func (s *Store) SearchKeyword(ctx context.Context, ref, query string, limit int)
 	var out []KeywordHit
 	rank := make(map[string]int)
 	for rows.Next() {
-		var h KeywordHit
-		if err := scanHit(rows, &h.Record, &h.Score); err != nil {
+		var id string
+		var score float64
+		if err := rows.Scan(&id, &score); err != nil {
 			return nil, err
 		}
-		if i, ok := rank[h.ID]; ok {
-			if h.Score > out[i].Score {
-				out[i].Score = h.Score
+		if i, ok := rank[id]; ok {
+			if score > out[i].Score {
+				out[i].Score = score
 			}
 			continue
 		}
-		rank[h.ID] = len(out)
-		out = append(out, h)
+		rank[id] = len(out)
+		out = append(out, KeywordHit{Record: Record{ID: id}, Score: score})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -303,7 +340,51 @@ func (s *Store) SearchKeyword(ctx context.Context, ref, query string, limit int)
 	if len(out) > limit {
 		out = out[:limit]
 	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	if err := fillHitRecords(ctx, conn, ref, out); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+// fillHitRecords fetches the full record columns for the ranked hits in
+// one id-list query and fills each hit in place, preserving the ranked
+// order the caller established.
+func fillHitRecords(ctx context.Context, conn *sql.Conn, ref string, hits []KeywordHit) error {
+	at := make(map[string]int, len(hits))
+	args := make([]any, len(hits))
+	for i, h := range hits {
+		at[h.ID] = i
+		args[i] = h.ID
+	}
+	q := `SELECT id, content, source_thread, source_seq, created_at, superseded_by
+		FROM records AS OF 'HEAD'
+		WHERE id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(hits)), ",") + `)`
+	rows, err := conn.QueryContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("fetching keyword hits on %s: %w", ref, err)
+	}
+	defer rows.Close()
+	found := 0
+	for rows.Next() {
+		r, err := scanRecord(rows.Scan)
+		if err != nil {
+			return err
+		}
+		if i, ok := at[r.ID]; ok {
+			hits[i].Record = r
+			found++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if found != len(hits) {
+		return fmt.Errorf("keyword search on %s: %d of %d ranked hits missing on refetch", ref, len(hits)-found, len(hits))
+	}
+	return nil
 }
 
 // SearchVector returns the live records on ref nearest to queryVec by
@@ -312,9 +393,6 @@ func (s *Store) SearchKeyword(ctx context.Context, ref, query string, limit int)
 // same model the embedding index records; its length must match the
 // recorded dimension.
 func (s *Store) SearchVector(ctx context.Context, ref string, queryVec []float32, limit int) ([]VectorHit, error) {
-	if limit < 1 {
-		return nil, fmt.Errorf("search limit must be positive, got %d", limit)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -325,6 +403,15 @@ func (s *Store) SearchVector(ctx context.Context, ref string, queryVec []float32
 	defer conn.Close()
 	if err := useBranch(ctx, conn, ref); err != nil {
 		return nil, err
+	}
+	return searchVectorOn(ctx, conn, ref, queryVec, limit)
+}
+
+// searchVectorOn is SearchVector on a conn already pinned to ref, for
+// callers that hold the store lock.
+func searchVectorOn(ctx context.Context, conn *sql.Conn, ref string, queryVec []float32, limit int) ([]VectorHit, error) {
+	if limit < 1 {
+		return nil, fmt.Errorf("search limit must be positive, got %d", limit)
 	}
 	idx, ok, err := readEmbeddingIndex(ctx, conn)
 	if err != nil {
@@ -361,24 +448,36 @@ func (s *Store) SearchVector(ctx context.Context, ref string, queryVec []float32
 // rrfK is the standard reciprocal rank fusion damping constant.
 const rrfK = 60
 
-// SearchHybrid combines SearchKeyword and SearchVector by reciprocal
-// rank fusion and returns the fused top records. A nil queryVec degrades
-// to keyword-only, for callers without an embedder. The two searches run
-// back to back rather than in one snapshot, which at this scale is
-// acceptable: fusion tolerates a record surfacing in only one list.
+// SearchHybrid combines keyword and vector search by reciprocal rank
+// fusion and returns the fused top records. A queryVec with no elements,
+// whether nil or an empty slice such as a decoded empty JSON array,
+// degrades to keyword-only, for callers without an embedder. Both legs
+// run on one pinned connection under one store lock acquisition, reading
+// the same committed HEAD, so a write cannot land between them.
 func (s *Store) SearchHybrid(ctx context.Context, ref, query string, queryVec []float32, limit int) ([]Record, error) {
-	kw, err := s.SearchKeyword(ctx, ref, query, limit)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if queryVec == nil {
+	defer conn.Close()
+	if err := useBranch(ctx, conn, ref); err != nil {
+		return nil, err
+	}
+	kw, err := searchKeywordOn(ctx, conn, ref, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(queryVec) == 0 {
 		out := make([]Record, len(kw))
 		for i, h := range kw {
 			out[i] = h.Record
 		}
 		return out, nil
 	}
-	vec, err := s.SearchVector(ctx, ref, queryVec, limit)
+	vec, err := searchVectorOn(ctx, conn, ref, queryVec, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -448,6 +547,11 @@ func readEmbeddingIndex(ctx context.Context, conn *sql.Conn) (EmbeddingIndex, bo
 	return idx, true, nil
 }
 
+// defaultBranch is the branch the database is created with, which every
+// group forks from. It holds the authoritative embedding identity that
+// EnsureEmbeddingIndex reads first.
+const defaultBranch = "main"
+
 // migrateEmbeddings applies the identity and the embedding column to
 // every branch, one commit per branch, so groups and run branches forked
 // before the vector tier was configured are searchable too. Identical
@@ -455,13 +559,30 @@ func readEmbeddingIndex(ctx context.Context, conn *sql.Conn) (EmbeddingIndex, bo
 // existing column first, discarding stored vectors; without wipe an
 // existing column of the right type is left alone, which is what makes
 // re-ensuring heal a crashed migration instead of destroying data.
+//
+// The default branch migrates first, in its own commit. It holds the
+// identity EnsureEmbeddingIndex's guard reads, so a crash partway
+// through the loop must leave it stamped before any other branch has
+// been touched. The next Ensure then either heals the same identity or
+// hits the mismatch guard, never a silently adoptable blank.
 func migrateEmbeddings(ctx context.Context, conn *sql.Conn, idx EmbeddingIndex, wipe bool, msg string) error {
 	branches, err := queryStrings(ctx, conn, "SELECT name FROM dolt_branches ORDER BY name")
 	if err != nil {
 		return err
 	}
-	want := fmt.Sprintf("VECTOR(%d)", idx.Dimension)
+	ordered := make([]string, 0, len(branches))
 	for _, br := range branches {
+		if br == defaultBranch {
+			ordered = append(ordered, br)
+		}
+	}
+	for _, br := range branches {
+		if br != defaultBranch {
+			ordered = append(ordered, br)
+		}
+	}
+	want := fmt.Sprintf("VECTOR(%d)", idx.Dimension)
+	for _, br := range ordered {
 		if err := useBranch(ctx, conn, br); err != nil {
 			return err
 		}
