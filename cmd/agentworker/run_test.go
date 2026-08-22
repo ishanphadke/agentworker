@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
 )
 
 // shoutDef is the graph the run tests drive: a function node whose write is
@@ -382,5 +386,94 @@ func TestAgentRunUsage(t *testing.T) {
 				t.Errorf("stderr = %q, want the usage line", stderr.String())
 			}
 		})
+	}
+}
+
+// parkThread writes the checkpoint an earlier invocation would have left
+// behind when it parked: a thread waiting on node, stamped at parkedAt.
+// It goes through the same store agent run opens, so the sweep sees
+// exactly what a real parked run leaves on disk.
+func parkThread(t *testing.T, home, thread, node string, parkedAt time.Time) {
+	t.Helper()
+	cp, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("opening the checkpoint store: %v", err)
+	}
+	defer cp.Close()
+	_, err = cp.Save(context.Background(), &engine.Checkpoint{
+		ThreadID:  thread,
+		Status:    engine.StatusAwaitingApproval,
+		Node:      node,
+		CreatedAt: parkedAt,
+	})
+	if err != nil {
+		t.Fatalf("parking thread %s: %v", thread, err)
+	}
+}
+
+// threadStatus reads back where a thread stands after a run, from the
+// same store.
+func threadStatus(t *testing.T, home, thread string) engine.RunStatus {
+	t.Helper()
+	cp, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("opening the checkpoint store: %v", err)
+	}
+	defer cp.Close()
+	latest, err := cp.Latest(context.Background(), thread)
+	if err != nil {
+		t.Fatalf("reading thread %s: %v", thread, err)
+	}
+	return latest.Status
+}
+
+// TestAgentRunExpiresStaleParkedThreadsOnStartup is agentworker-bo2's
+// interim: nothing else runs the approval sweep yet, so agent run runs it
+// against its own store before each run, and a thread parked longer than
+// engine.DefaultApprovalExpiry is abandoned instead of waiting forever.
+// A thread parked an hour ago is left alone, and a run that expires
+// nothing says nothing about it.
+func TestAgentRunExpiresStaleParkedThreadsOnStartup(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "shout.yaml", shoutDef)
+
+	parkThread(t, home, "stale", "shout", time.Now().Add(-4*24*time.Hour))
+	parkThread(t, home, "fresh", "shout", time.Now().Add(-time.Hour))
+
+	code, stdout, stderr := runCLI(t, home,
+		"--thread", "later",
+		"--allow", "uppercase",
+		"--set", `parts=["ok"]`,
+		path)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+
+	if got := threadStatus(t, home, "stale"); got != engine.StatusApprovalAbandoned {
+		t.Errorf("thread parked four days ago is %v after agent run started, want approval_abandoned", got)
+	}
+	if got := threadStatus(t, home, "fresh"); got != engine.StatusAwaitingApproval {
+		t.Errorf("thread parked an hour ago is %v after agent run started, want it left awaiting_approval", got)
+	}
+	// What the sweep changed is reported, since a thread that was waiting
+	// for a person and no longer is deserves a line.
+	if !strings.Contains(stderr, "stale") {
+		t.Errorf("stderr does not name the thread the sweep abandoned:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "fresh") {
+		t.Errorf("stderr names a thread the sweep left alone:\n%s", stderr)
+	}
+
+	// Nothing left to expire, so the next run has nothing to say about it.
+	code, _, stderr = runCLI(t, home,
+		"--thread", "later-still",
+		"--allow", "uppercase",
+		"--set", `parts=["ok"]`,
+		path)
+	if code != 0 {
+		t.Fatalf("second run exit code = %d, want 0\nstderr:\n%s", code, stderr)
+	}
+	if stderr != "" {
+		t.Errorf("a run that expired nothing wrote to stderr:\n%s", stderr)
 	}
 }
