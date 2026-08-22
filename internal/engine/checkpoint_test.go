@@ -308,6 +308,16 @@ func TestStoredCheckpointsAreIsolatedFromCallers(t *testing.T) {
 	}
 }
 
+// ParkSurface rides on the checkpoint the way ParkPayload does, and a store
+// only ever hands out clones, so a clone that dropped it would show an
+// inbox a park with nothing to say about what it is asking.
+func TestCloneCarriesParkSurface(t *testing.T) {
+	c := &Checkpoint{ThreadID: "t1", Status: StatusAwaitingApproval, Node: "guarded", ParkSurface: "rm -rf build/"}
+	if got := c.Clone().ParkSurface; got != "rm -rf build/" {
+		t.Errorf("Clone().ParkSurface = %q, want %q", got, "rm -rf build/")
+	}
+}
+
 // The daemon runs jobs while the server reads sessions for the dashboard,
 // so the store has to tolerate that.
 func TestMemoryCheckpointerIsConcurrencySafe(t *testing.T) {

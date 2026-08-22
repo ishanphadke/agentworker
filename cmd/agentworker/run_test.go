@@ -151,6 +151,38 @@ func TestAgentRunParksOnAPermissionAsk(t *testing.T) {
 	}
 }
 
+// A parked ask says what the call would do, in the words the permission
+// rules judged it by, so the person deciding sees the call and not only the
+// node that wants to make it. A human node has a prompt instead and carries
+// no surface, so its report has no line for one.
+func TestAgentRunReportsTheSurfaceAParkedAskWouldRun(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "shout.yaml", shoutDef)
+
+	code, stdout, stderr := runCLI(t, home,
+		"--thread", "parked-1",
+		"--set", `parts=["hello, world"]`,
+		path)
+	if code != exitParked {
+		t.Fatalf("exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "  surface    hello, world\n") {
+		t.Errorf("stdout does not show the surface the ask would run:\n%s", stdout)
+	}
+
+	gate := write(t, "gate.yaml", humanDef)
+	code, stdout, stderr = runCLI(t, home,
+		"--thread", "gate-1",
+		"--set", `parts=["ok"]`,
+		gate)
+	if code != exitParked {
+		t.Fatalf("exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+	if strings.Contains(stdout, "surface") {
+		t.Errorf("stdout shows a surface line for a human node, which has none:\n%s", stdout)
+	}
+}
+
 const humanDef = `
 version: v1
 name: gate

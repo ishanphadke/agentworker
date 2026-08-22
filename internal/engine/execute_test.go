@@ -661,6 +661,69 @@ edges:
 	}
 }
 
+// What a parked call would do travels with the park. The Runner says it
+// once, on the Result, and the checkpoint a person is shown carries it
+// verbatim: the engine stores the string and never reads it, so an inbox
+// can show what is being asked without decoding a payload only the Runner
+// understands.
+func TestResultParkCarriesTheSurfaceOntoTheCheckpoint(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: guarded
+nodes:
+  guarded: { kind: tool, tool: risky }
+`
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			return ParkFor(parkedQuestion{Rule: "risky(*)"}, "rm -rf build/")
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			return Result{}, nil
+		},
+	}
+
+	ctx := context.Background()
+	e, cp := newExec(t, def, run)
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != StatusAwaitingApproval {
+		t.Fatalf("status = %v, want awaiting_approval", parked.Status)
+	}
+	if parked.ParkSurface != "rm -rf build/" {
+		t.Errorf("ParkSurface = %q, want what the Runner parked with", parked.ParkSurface)
+	}
+
+	stored, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if stored.ParkSurface != "rm -rf build/" {
+		t.Errorf("stored ParkSurface = %q, want the surface kept on the checkpoint", stored.ParkSurface)
+	}
+}
+
+// A human node has no Runner to describe a call, and its prompt is the
+// thing a person reads instead. Its park carries no surface, and that is
+// the ordinary state of such a park rather than a defect in it.
+func TestHumanParkCarriesNoSurface(t *testing.T) {
+	r := newRunner().on("draft", scripted{res: Result{Route: "routine"}})
+
+	e, _ := newExec(t, reviewGraph, r)
+	parked, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != StatusAwaitingApproval || parked.Node != "quick" {
+		t.Fatalf("parked = %v on %q, want awaiting_approval on quick", parked.Status, parked.Node)
+	}
+	if parked.ParkSurface != "" {
+		t.Errorf("ParkSurface = %q, want none for a human node", parked.ParkSurface)
+	}
+}
+
 // A park is a promise that someone can finish the call later, and only the
 // Runner that raised it can. One that cannot resume would write a
 // checkpoint waiting for a person whose answer nothing could act on, so the
@@ -717,7 +780,7 @@ nodes:
 	run := parkRunner{
 		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
 			runs++
-			return ParkFor(parkedQuestion{Rule: "risky(*)"})
+			return ParkFor(parkedQuestion{Rule: "risky(*)"}, "")
 		},
 		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
 			resumes++

@@ -103,21 +103,28 @@ type Asker interface {
 
 // ParkFor returns the Result a Runner hands back to stop the run and wait
 // for a person, carrying question as the ParkPayload the engine keeps for
-// it (see Result.ParkPayload).
+// it (see Result.ParkPayload) and surface as what the call would do, for
+// the person to read (see Result.ParkSurface).
 //
 // T is whatever the Runner needs back to finish the call and cannot rebuild
 // from the node and the state. The engine never looks inside it, and
 // AnswerPayload is how the Runner reads it again on the way back.
 //
+// surface is the other half of the same split: the one thing the Runner
+// says about the call that is for the person rather than for itself. It
+// is carried as a string the engine never interprets, so every channel
+// that renders the wait can show it without decoding a payload only the
+// Runner understands. A Runner with nothing to show passes "".
+//
 // A question that will not encode fails here rather than parking, since a
 // park saving nothing the Runner can read back would stop the run for a
 // person whose answer could not then be acted on.
-func ParkFor[T any](question T) (Result, error) {
+func ParkFor[T any](question T, surface string) (Result, error) {
 	payload, err := json.Marshal(question)
 	if err != nil {
 		return Result{}, fmt.Errorf("engine: encoding the park payload: %w", err)
 	}
-	return Result{Park: true, ParkPayload: payload}, nil
+	return Result{Park: true, ParkPayload: payload, ParkSurface: surface}, nil
 }
 
 // AnswerPayload decodes what a Runner parked with out of the answer that

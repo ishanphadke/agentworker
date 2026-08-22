@@ -719,6 +719,11 @@ func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
 	}
 
 	fmt.Fprintf(w, "  node       %s (%s)\n", cp.Node, kind)
+	// What the call would do, in the words the permission rules judged it
+	// by. A human node carries none, having a prompt instead.
+	if cp.ParkSurface != "" {
+		fmt.Fprintf(w, "  surface    %s\n", cp.ParkSurface)
+	}
 	fmt.Fprintf(w, "  checkpoint %d\n", cp.Seq)
 	if len(choices) > 0 {
 		fmt.Fprintf(w, "  answer     %s\n", strings.Join(choices, " | "))
