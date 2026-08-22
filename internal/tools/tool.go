@@ -29,8 +29,22 @@ type Tool struct {
 	Description string
 
 	// Parameters is the tool's JSON Schema, for the model layer and the
-	// future UI's component palette. ToolRunner does not interpret it.
+	// future UI's component palette. ToolRunner does not interpret it,
+	// but ToolRunner.RequiredArgs reads its "required" list, so that a
+	// tool states which parameters are optional in one place.
 	Parameters map[string]any
+
+	// Channels names the channels Handler writes, which is what lets
+	// engine.ValidateContracts check a tool node before anything runs.
+	// It is optional, the way engine.Contract itself is: a tool that
+	// declares nothing is still dispatchable, and the checks that need a
+	// declaration are the ones that cannot run for it.
+	//
+	// Only a tool whose Handler writes the same channels on every call
+	// can declare them, which is every tool in this build. One choosing
+	// channels from its arguments would have to leave this empty and
+	// stay unchecked, the limit engine.Contract's doc names.
+	Channels []string
 
 	Surface func(args map[string]any) string
 	Handler func(ctx context.Context, args map[string]any) (engine.Writes, error)
@@ -45,6 +59,11 @@ func (t Tool) validate() error {
 	}
 	if t.Handler == nil {
 		return fmt.Errorf("tool %q has no Handler", t.Name)
+	}
+	for _, c := range t.Channels {
+		if c == "" {
+			return fmt.Errorf("tool %q declares an empty channel name, which no graph can declare", t.Name)
+		}
 	}
 	return nil
 }

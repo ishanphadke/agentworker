@@ -132,12 +132,12 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 
 		required, writes := c.RequiredArgs(n), c.Writes(n)
 		if required == nil && writes == nil {
-			// Only a function node says this out loud. Nothing in this
-			// build declares a contract for a model, tool or agent node,
-			// so warning on each of those would report the state of the
-			// runners rather than anything about the graph, and would
-			// bury the fn warnings an author can act on.
-			if n.Kind == KindFunction {
+			// Only the kinds whose runners describe themselves say this
+			// out loud. Nothing in this build declares a contract for a
+			// model or agent node, so warning on those would report the
+			// state of the runners rather than anything about the graph,
+			// and would bury the warnings an author can act on.
+			if n.Kind == KindFunction || n.Kind == KindTool {
 				add(Warning, n.ID, "calls %q, which no registered runner implements, so how it is called cannot be checked", nodeCapability(n))
 			}
 			continue
@@ -161,7 +161,76 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 			}
 		}
 	}
+
+	validateSuperStepWrites(g, c, add)
 	return out
+}
+
+// validateSuperStepWrites rejects a fork that activates two declared
+// writers of one replace-reduced channel in the same super-step.
+//
+// The nodes of a super-step all observe the state as it stood when the
+// step began, and their writes meet at the barrier that ends it. A
+// replace reducer has no way to combine two, so State.Merge fails the
+// step. That failure arrives after both nodes' side effects have already
+// happened, and it belongs to the step rather than to either node, so it
+// bypasses the error routes the author wired and stops the run outright.
+// Declaring what a node writes is what turns it into something the
+// definition can be rejected for instead.
+//
+// One route's targets are one super-step here, the same reading
+// validateParallelAgents and validateHumanForks take. Nodes further down
+// two branches can land in a step together as well, but which ones
+// depends on the routes taken, and assuming a combination that never
+// happens would reject graphs that are fine.
+//
+// A shared append channel is not a finding. That is the supported way to
+// fan several writers into one channel, and rejecting it would break the
+// graphs that took the advice.
+func validateSuperStepWrites(g *Graph, c Contract, add func(Severity, string, string, ...any)) {
+	writes := map[string]map[string]WriteKind{}
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		if w := c.Writes(n); len(w) > 0 {
+			writes[n.ID] = w
+		}
+	}
+	if len(writes) < 2 {
+		return
+	}
+
+	for _, e := range g.Edges {
+		for _, label := range sortedKeys(e.Routes) {
+			// Targets are deduplicated and sorted, so the writers of a
+			// channel come out in node order and a route naming one
+			// target twice does not collide with itself.
+			targets := sortedUnique(e.Routes[label])
+			if len(targets) < 2 {
+				continue
+			}
+
+			byChannel := map[string][]string{}
+			for _, t := range targets {
+				for _, name := range sortedWriteKinds(writes[t]) {
+					byChannel[name] = append(byChannel[name], t)
+				}
+			}
+			for _, name := range sortedKeys(byChannel) {
+				nodes := byChannel[name]
+				if len(nodes) < 2 {
+					continue
+				}
+				// An undeclared channel is already reported per node
+				// above, and reporting the collision as well would say
+				// twice that a channel nothing declares is wrong.
+				ch, declared := g.Channel(name)
+				if !declared || ch.Reducer != ReducerReplace {
+					continue
+				}
+				add(Error, nodes[0], "writes channel %q in the same super-step as %v, and its replace reducer cannot combine them: route %q from %q activates them together, so declare the channel with the append reducer or sequence the nodes", name, nodes[1:], label, e.From)
+			}
+		}
+	}
 }
 
 // nodeArgs returns the arguments a node maps onto channels, for the kinds
