@@ -182,20 +182,23 @@ func nodeArgs(n *Node) map[string]string {
 		return n.Function.Args
 	case n.Tool != nil:
 		return n.Tool.Args
+	case n.Model != nil:
+		return n.Model.Inputs
 	}
 	return nil
 }
 
 // nodeCapability names what a node calls, so a diagnostic can say which
-// implementation reads the argument that is missing.
+// implementation reads the argument that is missing. A model node has no
+// case here on purpose: it calls its kind's one runner, and the model
+// name only says which server-side model that runner asks for, so the
+// kind is the honest name.
 func nodeCapability(n *Node) string {
 	switch {
 	case n.Function != nil:
 		return n.Function.Fn
 	case n.Tool != nil:
 		return n.Tool.Tool
-	case n.Model != nil:
-		return n.Model.Model
 	}
 	return n.Kind.String()
 }
