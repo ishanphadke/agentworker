@@ -726,6 +726,42 @@ func TestCheckpointerRoundTripsParkSurface(t *testing.T) {
 	})
 }
 
+// The graph's name and fingerprint have to survive the round trip as well.
+// The process that answers a park is usually not the one that wrote it,
+// and a store that lost the fingerprint would leave Approve unable to tell
+// a definition that changed from one that was never recorded.
+func TestCheckpointerRoundTripsGraphIdentity(t *testing.T) {
+	eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+		ctx := context.Background()
+		if _, err := cp.Save(ctx, &Checkpoint{
+			ThreadID:    "t1",
+			Status:      StatusAwaitingApproval,
+			Node:        "guarded",
+			State:       NewState(nil),
+			Next:        []string{"guarded"},
+			GraphName:   "review",
+			Fingerprint: "abc123",
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+
+		got, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("Latest: %v", err)
+		}
+		if got.GraphName != "review" || got.Fingerprint != "abc123" {
+			t.Errorf("Latest carries graph %q fingerprint %q, want review and abc123", got.GraphName, got.Fingerprint)
+		}
+		listed, err := cp.List(ctx, "t1")
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(listed) != 1 || listed[0].GraphName != "review" || listed[0].Fingerprint != "abc123" {
+			t.Errorf("List = %+v, want one checkpoint carrying graph review and fingerprint abc123", listed)
+		}
+	})
+}
+
 // A checkpoint that never parked has to come back with no payload at all,
 // not with the four bytes "null". A Runner reads a missing payload as a
 // bug in the engine and fails loudly, so a store that invents one turns

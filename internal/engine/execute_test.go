@@ -724,6 +724,119 @@ func TestHumanParkCarriesNoSurface(t *testing.T) {
 	}
 }
 
+// Every checkpoint the executor writes names the graph that wrote it, by
+// name and by fingerprint, whichever path wrote it: the seed Start saves,
+// a step, a human node's park, a Runner's park, both of Approve's branches
+// and the terminal one. A resume reads whichever is newest, and a park
+// built by Clone from an unstamped checkpoint would otherwise say nothing
+// about its definition.
+func TestEveryCheckpointTheExecutorWritesNamesItsGraph(t *testing.T) {
+	const def = `
+version: v1
+name: review
+entry: work
+state:
+  outcome: string
+nodes:
+  work:    { kind: function, fn: noop, routes: [done] }
+  gate:    { kind: human, prompt: "ok?", routes: [done] }
+  guarded: { kind: tool, tool: risky, routes: [done] }
+  after:   { kind: function, fn: noop }
+edges:
+  work:
+    done: gate
+  gate:
+    done: guarded
+  guarded:
+    done: after
+`
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			switch n.ID {
+			case "work":
+				return Result{Route: "done"}, nil
+			case "guarded":
+				return Result{Park: true}, nil
+			}
+			return Result{}, nil
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			return Result{Route: "done"}, nil
+		},
+	}
+
+	ctx := context.Background()
+	e, cp := newExec(t, def, run)
+	if _, err := e.Start(ctx, "t1", nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	gate, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if gate.Status != StatusAwaitingApproval || gate.Node != "gate" {
+		t.Fatalf("parked = %v on %q, want awaiting_approval on gate", gate.Status, gate.Node)
+	}
+	if _, err := e.Approve(ctx, "t1", gate.Seq, "done", nil); err != nil {
+		t.Fatalf("Approve gate: %v", err)
+	}
+	guarded, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run after the gate: %v", err)
+	}
+	if guarded.Status != StatusAwaitingApproval || guarded.Node != "guarded" {
+		t.Fatalf("parked = %v on %q, want awaiting_approval on guarded", guarded.Status, guarded.Node)
+	}
+	if _, err := e.Approve(ctx, "t1", guarded.Seq, "approve", nil); err != nil {
+		t.Fatalf("Approve guarded: %v", err)
+	}
+	final, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run after the approval: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Fatalf("status = %v, want succeeded", final.Status)
+	}
+
+	all, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(all) < 7 {
+		t.Fatalf("saved %d checkpoints, want at least the seed, a step, two parks, two answers and the end", len(all))
+	}
+	want := e.Graph.Fingerprint()
+	for _, c := range all {
+		if c.GraphName != "review" || c.Fingerprint != want {
+			t.Errorf("checkpoint %d (%v at %q) names graph %q fingerprint %q, want review and %s",
+				c.Seq, c.Status, c.Node, c.GraphName, c.Fingerprint, want)
+		}
+	}
+}
+
+// The failed checkpoint is written by its own path and names its graph too.
+func TestAFailedCheckpointNamesItsGraph(t *testing.T) {
+	const def = `
+version: v1
+name: fragile
+entry: a
+nodes:
+  a: { kind: function, fn: step }
+`
+	r := newRunner().on("a", scripted{err: errors.New("boom")})
+	e, _ := newExec(t, def, r)
+	failed, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("a node failing with no error route should fail the run")
+	}
+	if failed.Status != StatusFailed {
+		t.Fatalf("status = %v, want failed", failed.Status)
+	}
+	if failed.GraphName != "fragile" || failed.Fingerprint != e.Graph.Fingerprint() {
+		t.Errorf("the failed checkpoint names graph %q fingerprint %q, want fragile and %s", failed.GraphName, failed.Fingerprint, e.Graph.Fingerprint())
+	}
+}
+
 // A park is a promise that someone can finish the call later, and only the
 // Runner that raised it can. One that cannot resume would write a
 // checkpoint waiting for a person whose answer nothing could act on, so the

@@ -162,7 +162,7 @@ func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error
 			// adjacent, so the copied time is only microseconds stale, but
 			// that makes it right by coincidence rather than by rule.
 			cur.CreatedAt = time.Time{}
-			return e.Checkpointer.Save(ctx, cur)
+			return e.save(ctx, cur)
 		}
 
 		next, err := e.step(ctx, cur)
@@ -239,7 +239,7 @@ func (e *Executor) Start(ctx context.Context, threadID string, initial Writes) (
 	if err != nil {
 		return nil, err
 	}
-	return e.Checkpointer.Save(ctx, seed)
+	return e.save(ctx, seed)
 }
 
 // start returns the checkpoint a run continues from, creating the first one
@@ -368,7 +368,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 		out.Node = cur.Next[0]
 	}
 
-	return e.Checkpointer.Save(ctx, out)
+	return e.save(ctx, out)
 }
 
 // runNode runs one node, retrying inside the entry until it succeeds or the
@@ -713,7 +713,7 @@ func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload
 	// date the park to before the work that discovered it and report every
 	// wait for a person as instant.
 	out.CreatedAt = time.Time{}
-	return e.Checkpointer.Save(ctx, out)
+	return e.save(ctx, out)
 }
 
 func (e *Executor) hasErrorRoute(id string) bool {
@@ -736,6 +736,17 @@ type nodeError struct {
 func (e *nodeError) Error() string { return e.err.Error() }
 func (e *nodeError) Unwrap() error { return e.err }
 
+// save is the one way the executor writes a checkpoint. It stamps the
+// graph's name and fingerprint on every one, not only on a park, so any
+// checkpoint can say which definition wrote it: a resume reads the newest
+// one, whatever kind it is, and a park that inherited an unstamped
+// checkpoint through Clone would otherwise carry nothing.
+func (e *Executor) save(ctx context.Context, c *Checkpoint) (*Checkpoint, error) {
+	c.GraphName = e.Graph.Name
+	c.Fingerprint = e.Graph.Fingerprint()
+	return e.Checkpointer.Save(ctx, c)
+}
+
 // finish writes the terminal checkpoint for a run.
 func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus) (*Checkpoint, error) {
 	out := cur.Clone()
@@ -744,7 +755,7 @@ func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus
 	// A terminal checkpoint marks the end of the run, not another turn of an
 	// agent loop, so it must not be counted as one.
 	out.Depth = 0
-	return e.Checkpointer.Save(ctx, out)
+	return e.save(ctx, out)
 }
 
 // fail records a failed run and returns the error alongside the checkpoint,
@@ -766,7 +777,7 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 		out.Node = ""
 	}
 
-	saved, err := e.Checkpointer.Save(ctx, out)
+	saved, err := e.save(ctx, out)
 	if err != nil {
 		return nil, errors.Join(cause, err)
 	}
@@ -840,7 +851,7 @@ func (e *Executor) Approve(ctx context.Context, threadID string, at int, route s
 			Payload: cur.ParkPayload,
 			Waited:  now.Sub(cur.CreatedAt),
 		}
-		return e.Checkpointer.Save(ctx, out)
+		return e.save(ctx, out)
 	}
 
 	state := cur.State.Clone()
@@ -855,7 +866,7 @@ func (e *Executor) Approve(ctx context.Context, threadID string, at int, route s
 		return nil, fmt.Errorf("approving %q on thread %q: %w", cur.Node, threadID, err)
 	}
 
-	return e.Checkpointer.Save(ctx, &Checkpoint{
+	return e.save(ctx, &Checkpoint{
 		ThreadID:  threadID,
 		Status:    StatusRunning,
 		Node:      cur.Node,
