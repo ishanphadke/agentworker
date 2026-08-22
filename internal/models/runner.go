@@ -142,6 +142,14 @@ func (r *Runner) repairAttempts() int {
 // application-wide system prompt and places it in the system role. That
 // read is the runner's own, recorded as a span and gated by nothing an
 // agent can reach.
+//
+// A read that fails fails the node, before the model is called. With a
+// source configured that covers every model node, including nodes that
+// reference no memory at all, so a store that cannot be read stops the
+// whole graph rather than only its memory tools. That blast radius is
+// the intended trade: an installation-wide instruction that goes
+// missing with nobody noticing is a worse outcome than a run that
+// stops.
 func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engine.Result, error) {
 	if n.Kind != engine.KindModel || n.Model == nil {
 		return engine.Result{}, fmt.Errorf("models: node %q is not a model node", n.ID)

@@ -12,11 +12,27 @@ import (
 	"github.com/ishanphadke/agentworker/internal/permissions"
 )
 
-// Span is one record of a permission verdict for one tool call. Dispatch
-// in internal/tools emits exactly one of these per call, whatever the
-// verdict. The permission advisor is entirely retrospective, so a call
-// that never produces a Span is invisible to it forever, and no later
-// migration recovers what write time discarded.
+// Span is one record of a permission verdict. Dispatch in internal/tools
+// emits exactly one of these per tool call, whatever the verdict. The
+// permission advisor is entirely retrospective, so a call that never
+// produces a Span is invisible to it forever, and no later migration
+// recovers what write time discarded.
+//
+// Dispatch is not the only producer. The model runner
+// (internal/models/runner.go) emits one when it reads the
+// application-wide system prompt and places it in the system role. That
+// read is not a tool call: nothing dispatches it, no permissions.Decision
+// sits behind it, and no agent can call it. Its span carries the
+// synthetic tool name "system_prompt", an empty Surface, VerdictAllow,
+// and a nil Rule, since nothing was evaluated against a pattern.
+//
+// That pairing is what identifies it. VerdictAllow with a nil Rule is
+// unreachable from the tool chokepoint, because permissions.Evaluate
+// leaves Rule nil only on its default-ask fallthrough and so an allowed
+// call always names the rule that allowed it. A nil Rule alone is not
+// new: Resume already stores ask spans with one whenever that default
+// applied, so the runner adds a second producer of an already
+// representable state rather than a new state.
 type Span struct {
 	// SessionID identifies the agent run the call belongs to.
 	SessionID string

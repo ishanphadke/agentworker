@@ -29,11 +29,14 @@ package memory
 // a copy of this table. That copy is inert, since nothing reads it there
 // and no tool can write it.
 //
-// Editing is a human act, through SetSystemPrompt today and through
-// agentworker-2v5's daemon API writing the same table later. It is
-// deliberately not an agent's act: a writable prompt that loads into
-// every run is a prompt-injection persistence vector with a distribution
-// network.
+// Editing is a human act. SetSystemPrompt is the whole of that path
+// today, and it is reachable to a Go caller only: no subcommand calls
+// it and there is no daemon, so nobody running a shipped binary can put
+// a prompt in the table and the read path returns empty in practice.
+// Editing gets its operator surface with agentworker-2v5's daemon API,
+// writing this same table. It is deliberately not an agent's act: a
+// writable prompt that loads into every run is a prompt-injection
+// persistence vector with a distribution network.
 
 import (
 	"context"
