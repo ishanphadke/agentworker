@@ -88,8 +88,11 @@ func validateFile(path string, stdout, stderr io.Writer) int {
 // The two collaborators a run supplies are stubbed out because validation
 // dispatches nothing. No permission is consulted, so an empty rule set
 // changes no answer, and no call happens, so there is no span to record.
+// Memory is nil for the same reason an unconfigured run registers no
+// memory tools: validate takes no memory configuration, so it checks the
+// table such a run would dispatch against.
 func validationRegistry() (*engine.Registry, error) {
-	return newRegistry(permissions.RuleSet{}, discardRecorder{}, "")
+	return newRegistry(permissions.RuleSet{}, discardRecorder{}, "", nil)
 }
 
 // discardRecorder satisfies the Recorder a tool backend requires without a
