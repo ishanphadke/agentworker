@@ -1,0 +1,308 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/permissions"
+)
+
+// threadContext returns a context carrying threadID the way the engine
+// hands one to a Runner, by running a one-node graph and keeping the
+// context its Runner was called with. engine.ThreadID has no exported
+// setter, and the node-free path is only ever called from inside a Runner
+// anyway, so this is the context it really sees.
+func threadContext(t *testing.T, threadID string) context.Context {
+	t.Helper()
+	g, err := engine.Load([]byte(uppercaseGraph), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	var captured context.Context
+	e := &engine.Executor{
+		Graph: g,
+		Runner: engine.RunnerFunc(func(ctx context.Context, _ *engine.Node, _ *engine.State) (engine.Result, error) {
+			captured = ctx
+			return engine.Result{}, nil
+		}),
+		Checkpointer: engine.NewMemoryCheckpointer(),
+	}
+	if _, err := e.Run(context.Background(), threadID); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if id, _ := engine.ThreadID(captured); id != threadID {
+		t.Fatalf("captured thread id %q, want %q", id, threadID)
+	}
+	return captured
+}
+
+// uppercaseCall is the call an agent loop would make once the model named
+// uppercase and gave it "hello". uppercaseNode and uppercaseState are the
+// same call in node shape: a tool node reading its text argument out of
+// the text channel, over a state holding "hello" there.
+var uppercaseCall = Call{Tool: "uppercase", Args: map[string]any{"text": "hello"}}
+
+func uppercaseNode() *engine.Node {
+	return &engine.Node{ID: "work", Kind: engine.KindTool, Tool: &engine.ToolNode{Tool: "uppercase", Args: map[string]string{"text": "text"}}}
+}
+
+func uppercaseState(t *testing.T) *engine.State {
+	t.Helper()
+	channels := []engine.Channel{{Name: "text", Type: engine.TypeString}, {Name: "result", Type: engine.TypeString}}
+	s := engine.NewState(channels)
+	if err := s.Merge(channels, map[string]engine.Writes{"seed": {"text": "hello"}}); err != nil {
+		t.Fatalf("seeding state: %v", err)
+	}
+	return s
+}
+
+// sameSpan compares two spans as dispatch built them, ignoring what the
+// recorder assigned: Seq is position in the recorder and Time is its clock.
+func sameSpan(a, b observability.Span) bool {
+	a.Seq, b.Seq = 0, 0
+	a.Time, b.Time = time.Time{}, time.Time{}
+	return reflect.DeepEqual(a, b)
+}
+
+// Run is Dispatch with a node in front of it, and the proof is that the
+// same call through each leaves the same writes and the same span. If the
+// two paths ever drift, this is the test that notices.
+func TestRunIsDispatchWithANodeInFront(t *testing.T) {
+	ctx := threadContext(t, "t1")
+	rec := &spyRecorder{}
+	tr := freshRunner(t, mustRuleSet(t, nil, nil, []string{"uppercase(hel*)"}), rec)
+
+	res, err := tr.Run(ctx, uppercaseNode(), uppercaseState(t))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	writes, ask, err := tr.Dispatch(ctx, uppercaseCall)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if ask != nil {
+		t.Fatalf("Dispatch asked (%+v), want an allowed call", *ask)
+	}
+
+	if v := writes["result"]; v != "HELLO" {
+		t.Errorf("Dispatch wrote result = %v, want HELLO", v)
+	}
+	if !reflect.DeepEqual(res.Writes, writes) {
+		t.Errorf("Run wrote %v, Dispatch wrote %v, want the same", res.Writes, writes)
+	}
+	spans := rec.all()
+	if len(spans) != 2 {
+		t.Fatalf("recorded %d spans, want 2, one per path", len(spans))
+	}
+	if spans[0].Verdict != permissions.VerdictAllow || spans[0].Rule == nil {
+		t.Errorf("span = %+v, want an allow naming the rule that matched", spans[0])
+	}
+	if !sameSpan(spans[0], spans[1]) {
+		t.Errorf("Run recorded %+v, Dispatch recorded %+v, want the same span", spans[0], spans[1])
+	}
+}
+
+// Resume is Finish with a node in front of it, proved the same way: one
+// approved ask through each, same writes, same span. The node path is
+// resumed with exactly what Run parked, so this also checks that what Run
+// parks is what Dispatch returns.
+func TestResumeIsFinishWithANodeInFront(t *testing.T) {
+	ctx := threadContext(t, "t1")
+	rec := &spyRecorder{}
+	tr := freshRunner(t, mustRuleSet(t, nil, []string{"uppercase(hel*)"}, nil), rec)
+	const waited = 1500 * time.Millisecond
+
+	parked, err := tr.Run(ctx, uppercaseNode(), uppercaseState(t))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !parked.Park {
+		t.Fatal("Run did not park, want an ask")
+	}
+	_, ask, err := tr.Dispatch(ctx, uppercaseCall)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if ask == nil {
+		t.Fatal("Dispatch returned no Ask, want one")
+	}
+	if len(rec.all()) != 0 {
+		t.Fatalf("recorded %d spans, want none before either ask resolves", len(rec.all()))
+	}
+
+	res, err := tr.Resume(ctx, uppercaseNode(), uppercaseState(t), engine.Answer{
+		Node:    "work",
+		Route:   RouteApprove,
+		Payload: parked.ParkPayload,
+		Waited:  waited,
+	})
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	writes, err := tr.Finish(ctx, uppercaseCall, *ask, observability.AskOutcome{Approved: true, Latency: waited})
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	if v := writes["result"]; v != "HELLO" {
+		t.Errorf("Finish wrote result = %v, want HELLO", v)
+	}
+	if !reflect.DeepEqual(res.Writes, writes) {
+		t.Errorf("Resume wrote %v, Finish wrote %v, want the same", res.Writes, writes)
+	}
+	spans := rec.all()
+	if len(spans) != 2 {
+		t.Fatalf("recorded %d spans, want 2, one per path", len(spans))
+	}
+	if spans[0].Verdict != permissions.VerdictAsk || spans[0].Ask == nil || !spans[0].Ask.Approved {
+		t.Errorf("span = %+v, want an approved ask", spans[0])
+	}
+	if !sameSpan(spans[0], spans[1]) {
+		t.Errorf("Resume recorded %+v, Finish recorded %+v, want the same span", spans[0], spans[1])
+	}
+}
+
+// The third outcome. A call permissions want a person to decide on comes
+// back as an Ask rather than running or being traced, and it is the
+// caller's to keep: here it goes through JSON the way an agent loop's park
+// payload would, and comes back to a fresh ToolRunner the way a restart
+// would. Finish with an approval then runs the tool and records the call's
+// one span: an Ask carrying the person's answer, the wait the engine
+// measured, and the rule they were asked about.
+//
+// The second ToolRunner's rules deny uppercase outright. They are not
+// consulted: the check happened once, at Dispatch, and the span names the
+// ask rule the person answered rather than whatever is configured now.
+func TestDispatchAsksAsAValueAndFinishRecordsTheOneAskSpan(t *testing.T) {
+	ctx := threadContext(t, "t1")
+	rec := &spyRecorder{}
+
+	writes, ask, err := freshRunner(t, mustRuleSet(t, nil, []string{"uppercase(hel*)"}, nil), rec).Dispatch(ctx, uppercaseCall)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if ask == nil {
+		t.Fatal("Dispatch returned no Ask, want one: uppercase(hel*) requires approval")
+	}
+	if writes != nil {
+		t.Errorf("Dispatch wrote %v, want nothing: an asked call must not run", writes)
+	}
+	if ask.Tool != "uppercase" || ask.Surface != "hello" || ask.Rule != "uppercase(hel*)" {
+		t.Errorf("Ask = %+v, want uppercase, hello, uppercase(hel*)", *ask)
+	}
+	if len(rec.all()) != 0 {
+		t.Fatalf("recorded %d spans, want none before the ask resolves", len(rec.all()))
+	}
+
+	encoded, err := json.Marshal(ask)
+	if err != nil {
+		t.Fatalf("encoding the ask: %v", err)
+	}
+	var kept Ask
+	if err := json.Unmarshal(encoded, &kept); err != nil {
+		t.Fatalf("decoding the ask: %v", err)
+	}
+
+	const waited = 2 * time.Second
+	writes, err = freshRunner(t, mustRuleSet(t, []string{"uppercase"}, nil, nil), rec).Finish(ctx, uppercaseCall, kept, observability.AskOutcome{Approved: true, Latency: waited})
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if v := writes["result"]; v != "HELLO" {
+		t.Errorf("result = %v, want HELLO: approval should let the tool actually run", v)
+	}
+
+	spans := rec.all()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want exactly 1, recorded only at Finish", len(spans))
+	}
+	span := spans[0]
+	if span.SessionID != "t1" || span.Tool != "uppercase" || span.Surface != "hello" {
+		t.Errorf("span session/tool/surface = %q/%q/%q, want t1/uppercase/hello", span.SessionID, span.Tool, span.Surface)
+	}
+	if span.Verdict != permissions.VerdictAsk {
+		t.Errorf("verdict = %v, want ask", span.Verdict)
+	}
+	if span.Ask == nil || !span.Ask.Approved || span.Ask.Latency != waited {
+		t.Errorf("Ask = %+v, want approved after %v", span.Ask, waited)
+	}
+	if span.Rule == nil || span.Rule.String() != "uppercase(hel*)" {
+		t.Errorf("Rule = %v, want the ask rule Dispatch matched, not the deny rule in force at Finish", span.Rule)
+	}
+}
+
+// The person can say no. Finish then runs nothing, returns the same
+// *DeniedError a Deny verdict would, and still records the one Ask span,
+// now carrying the denial.
+func TestFinishDeniedRunsNothingAndRecordsTheDenial(t *testing.T) {
+	ctx := threadContext(t, "t1")
+	rec := &spyRecorder{}
+	tr := freshRunner(t, permissions.RuleSet{}, rec)
+
+	_, ask, err := tr.Dispatch(ctx, uppercaseCall)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if ask == nil {
+		t.Fatal("Dispatch returned no Ask, want one: an empty RuleSet defaults to ask")
+	}
+
+	writes, err := tr.Finish(ctx, uppercaseCall, *ask, observability.AskOutcome{Approved: false, Latency: time.Second})
+	var denied *DeniedError
+	if !errors.As(err, &denied) {
+		t.Fatalf("Finish err = %v, want a *DeniedError", err)
+	}
+	if denied.Tool != "uppercase" || denied.Surface != "hello" {
+		t.Errorf("DeniedError = %+v, want it to name uppercase/hello", denied)
+	}
+	if writes != nil {
+		t.Errorf("Finish wrote %v, want nothing: a denied call must not run", writes)
+	}
+
+	spans := rec.all()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want exactly 1", len(spans))
+	}
+	if spans[0].Verdict != permissions.VerdictAsk || spans[0].Ask == nil || spans[0].Ask.Approved {
+		t.Errorf("span = %+v, want a recorded denial", spans[0])
+	}
+	if spans[0].Rule != nil {
+		t.Errorf("Rule = %v, want nil: no configured rule matched", spans[0].Rule)
+	}
+}
+
+// Finish runs what the person approved and nothing else. A caller that
+// hands back a different call from the one it was asked about is a bug in
+// the caller, and the call fails without running and without a span rather
+// than letting one approval stand for another.
+func TestFinishRejectsACallThatIsNotTheOneAsked(t *testing.T) {
+	ctx := threadContext(t, "t1")
+	rec := &spyRecorder{}
+	tr := freshRunner(t, permissions.RuleSet{}, rec)
+
+	_, ask, err := tr.Dispatch(ctx, uppercaseCall)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if ask == nil {
+		t.Fatal("Dispatch returned no Ask, want one")
+	}
+
+	other := Call{Tool: "uppercase", Args: map[string]any{"text": "goodbye"}}
+	writes, err := tr.Finish(ctx, other, *ask, observability.AskOutcome{Approved: true, Latency: time.Second})
+	if err == nil {
+		t.Fatal("want an error finishing a call the ask was not raised for")
+	}
+	if writes != nil {
+		t.Errorf("Finish wrote %v, want nothing: the approval was for a different call", writes)
+	}
+	if len(rec.all()) != 0 {
+		t.Errorf("recorded %d spans, want none: nothing was dispatched", len(rec.all()))
+	}
+}
