@@ -41,6 +41,10 @@ const homeName = ".agentworker"
 // when --permissions names none.
 const rulesName = "permissions.yaml"
 
+// modelsName is the model configuration file read out of the home
+// directory when --models names none.
+const modelsName = "models.yaml"
+
 // runOptions is everything "agent run" takes from the command line.
 type runOptions struct {
 	path     string
@@ -48,6 +52,7 @@ type runOptions struct {
 	thread   string
 	modelURL string
 	rules    string
+	models   string
 
 	memoryDir   string
 	memoryGroup string
@@ -81,6 +86,7 @@ func runAgentRun(args []string, stdout, stderr io.Writer) int {
 	fset.StringVar(&o.thread, "thread", "", "id for this run (default: one derived from the graph's name)")
 	fset.StringVar(&o.modelURL, "model-url", "", "base URL of an OpenAI-compatible model server (default "+models.DefaultBaseURL+")")
 	fset.StringVar(&o.rules, "permissions", "", "permission rules file (default <home>/"+rulesName+", when it exists)")
+	fset.StringVar(&o.models, "models", "", "model configuration file mapping aliases to installed models (default <home>/"+modelsName+", when it exists)")
 	// Memory configuration is machine-local, never in the portable YAML:
 	// which machine holds the store and which group a run belongs to is
 	// deployment rather than workflow, so both arrive as flags the way
@@ -146,6 +152,12 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	aliases, _, err := readModels(home, o.models)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
 	checkpoints, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
 	if err != nil {
 		fmt.Fprintf(stderr, "opening the checkpoint store: %v\n", err)
@@ -177,7 +189,7 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		defer mem.Close()
 	}
 
-	registry, err := newRegistry(rules, spans, o.modelURL, mem)
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -245,12 +257,21 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	}
 }
 
-// newRegistry builds the dispatch table over the real backends. KindAgent
-// is absent because nothing implements it yet, and a graph using one gets
-// the registry's own error naming the kind rather than a runner that
-// pretends. mem is nil when memory is unconfigured, and nil registers no
-// memory tools.
+// newRegistry builds the dispatch table over the real backends, with a
+// model runner pointed at modelURL and no alias table. "agent run" has
+// read the machine's aliases by the time it builds its table, so it
+// configures the model runner itself and hands it to registryOver, which
+// this is a shorthand for.
 func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store) (*engine.Registry, error) {
+	return registryOver(rules, rec, models.NewRunner(modelURL), mem)
+}
+
+// registryOver builds the dispatch table over the real backends, around
+// the model runner it is given. KindAgent is absent because nothing
+// implements it yet, and a graph using one gets the registry's own error
+// naming the kind rather than a runner that pretends. mem is nil when
+// memory is unconfigured, and nil registers no memory tools.
+func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships. A real installation
 	// mounts more, which is what agentworker-2v5's daemon and the MCP work
@@ -282,7 +303,7 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 	return engine.NewRegistry().
 		Register(engine.KindFunction, functions.NewRunner(functions.Builtins())).
 		Register(engine.KindTool, toolRunner).
-		Register(engine.KindModel, models.NewRunner(modelURL)), nil
+		Register(engine.KindModel, model), nil
 }
 
 // openMemory opens the store the memory flags point at and ensures the
@@ -327,8 +348,10 @@ func (k keywordSearcher) Search(ctx context.Context, group, query string, limit 
 	return recs, nil
 }
 
-// openHome returns the directory the databases live in, creating it if it
-// is not there.
+// homeDir returns the directory the databases and the machine's
+// configuration live in: dir when given, else ~/.agentworker. It creates
+// nothing, so a command that only reads configuration, as "agent validate"
+// does, leaves a machine it found unconfigured that way.
 //
 // The default is ~/.agentworker, which README.md already names as the
 // installation directory. Two alternatives were on the table and both are
@@ -337,16 +360,25 @@ func (k keywordSearcher) Search(ctx context.Context, group, query string, limit 
 // thing they would notice is a .db file in git status. Keyed to the
 // definition's path makes one agent's history depend on where the file
 // happens to sit, so moving the file loses every thread it ever ran.
+func homeDir(dir string) (string, error) {
+	if dir != "" {
+		return dir, nil
+	}
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("finding your home directory to put %s in: %w", homeName, err)
+	}
+	return filepath.Join(h, homeName), nil
+}
+
+// openHome returns homeDir, creating it if it is not there.
 //
 // 0o700 because checkpoints hold whatever passed through the run's
 // channels, which is the user's data and nobody else's business.
 func openHome(dir string) (string, error) {
-	if dir == "" {
-		h, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("finding your home directory to put %s in: %w", homeName, err)
-		}
-		dir = filepath.Join(h, homeName)
+	dir, err := homeDir(dir)
+	if err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("creating %s: %w", dir, err)
@@ -434,6 +466,48 @@ func readRules(home, path string) (rulesFile, error) {
 		return rulesFile{}, fmt.Errorf("permission rules %s: %w", path, err)
 	}
 	return f, nil
+}
+
+// modelsFile is the machine-local model configuration. Its aliases section
+// maps the names definitions use (smart, fast, embed) to the models
+// installed here, which is what keeps a definition portable: the YAML
+// names the alias and each machine says what it means, the same split
+// permissions.yaml and the memory flags already make. See models.Aliases
+// for what the table may and may not say.
+type modelsFile struct {
+	Aliases map[string]string `yaml:"aliases"`
+}
+
+// readModels loads the alias table, returning it with the path it came
+// from so a report can point there. The existence rule is readRules': a
+// path the user named has to exist, and the default path not existing is
+// the ordinary state of a machine nobody has configured yet, which is an
+// empty table rather than an error. The table itself is checked by
+// models.ParseAliases before anything runs, so a mistake in it is refused
+// here, before a model call could be made under it.
+func readModels(home, path string) (models.Aliases, string, error) {
+	named := path != ""
+	if !named {
+		path = filepath.Join(home, modelsName)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !named && errors.Is(err, fs.ErrNotExist) {
+			return nil, path, nil
+		}
+		return nil, path, fmt.Errorf("model configuration %s: %w", path, err)
+	}
+
+	var f modelsFile
+	if err := yaml.UnmarshalWithOptions(data, &f, yaml.Strict()); err != nil {
+		return nil, path, fmt.Errorf("model configuration %s: %w", path, err)
+	}
+	aliases, err := models.ParseAliases(f.Aliases)
+	if err != nil {
+		return nil, path, fmt.Errorf("model configuration %s: %w", path, err)
+	}
+	return aliases, path, nil
 }
 
 // initialWrites turns the --set flags into the values Executor.Start seeds

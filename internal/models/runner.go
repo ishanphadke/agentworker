@@ -59,6 +59,10 @@ type Runner struct {
 	// which bounds how many times the executor calls Run again across
 	// separate super-steps; repair.go's doc comment covers the distinction.
 	RepairAttempts int
+
+	// Aliases maps the names definitions use to the models this machine
+	// runs, per Aliases. Nil sends every name as written.
+	Aliases Aliases
 }
 
 // NewRunner returns a Runner pointed at baseURL, or DefaultBaseURL when
@@ -121,7 +125,8 @@ func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engi
 	}
 
 	messages := initialMessages(n.Model.Prompt, inputs)
-	writes, route, err := resolve(ctx, r.send, n.Model.Model, schema, n.Model.Outputs, routeProp, n.Routes, messages, r.repairAttempts())
+	model, _ := r.Aliases.Resolve(n.Model.Model)
+	writes, route, err := resolve(ctx, r.send, model, schema, n.Model.Outputs, routeProp, n.Routes, messages, r.repairAttempts())
 	if err != nil {
 		return engine.Result{}, fmt.Errorf("models: node %q: %w", n.ID, err)
 	}
