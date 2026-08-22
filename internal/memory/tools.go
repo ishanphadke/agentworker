@@ -56,9 +56,9 @@ import (
 //   - ChannelWrite (object): the write receipt, keys "group", "tier",
 //     "label" (empty for a record), "id" (empty for a block), "commit",
 //     "noop" (bool). "commit" names a Dolt commit whose state carries the
-//     write: the commit this call created, or, when "noop" is true, the
-//     run branch's head, whose committed state already held an identical
-//     write (see UpdateMemoryTool).
+//     write: the last commit this call created, or, when "noop" is true,
+//     the run branch's head, whose committed state already held an
+//     identical write (see UpdateMemoryTool).
 //
 // One writer per channel per super-step. Declared with a bare type these
 // channels get the replace reducer, and replace refuses two writers in
@@ -109,6 +109,16 @@ const readMemoryLimit = 20
 // signatures drift.
 type Searcher interface {
 	Search(ctx context.Context, group, query string, limit int) ([]Record, error)
+}
+
+// Embedder is what update_memory needs to embed a record at write time:
+// one vector for one text, from the model the store's embedding index
+// names. It is declared on the consuming side for the same reason
+// Searcher is, and internal/models' embeddings client meets it through a
+// trivial adapter at composition, since that client is told which model
+// to send and answers with a whole batch result.
+type Embedder interface {
+	Embed(ctx context.Context, text string) ([]float32, error)
 }
 
 // LoadMemoryTool returns the load_memory tool over s: the deterministic
@@ -248,7 +258,16 @@ func ReadMemoryTool(search Searcher) tools.Tool {
 // after the write call returns, so under concurrent writers it may name
 // a later commit on the branch: a commit whose state carries the write,
 // not necessarily the one that introduced it.
-func UpdateMemoryTool(s *Store) tools.Tool {
+//
+// embed is optional, and it is what joins the model layer's embeddings
+// client to the vector tier. Wired, a record write stores the record's
+// vector on the same branch, so the record is findable by SearchVector
+// as soon as it is written. Nil is the keyword-only wiring every store
+// had before, and records without vectors stay legal either way, which
+// is why nil is a composition choice rather than a defect. Blocks are
+// never embedded: the vector tier indexes records, and the intro tier is
+// read whole.
+func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 	return tools.Tool{
 		Name:        toolUpdateMemory,
 		Description: "Write one memory entry on the calling run's branch: an intro block (tier \"block\" with a label) or an archival record (tier \"record\", optionally superseding earlier records).",
@@ -307,7 +326,7 @@ func UpdateMemoryTool(s *Store) tools.Tool {
 					return nil, fmt.Errorf("a record write has no label")
 				}
 				write = func(ctx context.Context, run Run, o Origin) (string, WriteResult, error) {
-					return s.PutRecord(ctx, run, o, content, supersedes...)
+					return writeRecord(ctx, s, embed, run, o, content, supersedes)
 				}
 			default:
 				return nil, fmt.Errorf("unknown tier %q, want %q or %q", tier, tierBlock, tierRecord)
@@ -349,6 +368,47 @@ func UpdateMemoryTool(s *Store) tools.Tool {
 			}, nil
 		},
 	}
+}
+
+// writeRecord performs update_memory's record write: the record, and its
+// embedding when an embedder is wired.
+//
+// The vector is computed before the record is written, and a failure at
+// either step fails the whole call rather than degrading to a
+// keyword-only write. Degrading would be the worse failure by far. A
+// corpus half of whose records never got vectors looks healthy and
+// answers recall with silence about exactly the records that are
+// missing, which is the same silence rebuildFulltext exists to prevent.
+// Failing is cheap because the write rides the run branch: the
+// composition root discards that branch when the run fails, so a record
+// committed a moment before the embedding failed never reaches the
+// group. Embedding first is what narrows the window between the two
+// commits to a store-local failure, and a replay heals even that, since
+// it writes the vector again over the record the dead attempt left bare.
+//
+// The result carries the later of the two commits, so the receipt still
+// names a commit whose state holds the whole write. Two no-ops report a
+// no-op, which is what replaying a write that fully landed produces.
+func writeRecord(ctx context.Context, s *Store, embed Embedder, run Run, o Origin, content string, supersedes []string) (string, WriteResult, error) {
+	if embed == nil {
+		return s.PutRecord(ctx, run, o, content, supersedes...)
+	}
+	vec, err := embed.Embed(ctx, content)
+	if err != nil {
+		return "", WriteResult{}, fmt.Errorf("embedding the record: %w", err)
+	}
+	id, res, err := s.PutRecord(ctx, run, o, content, supersedes...)
+	if err != nil {
+		return "", WriteResult{}, err
+	}
+	stored, err := s.PutRecordEmbedding(ctx, run, o, id, vec)
+	if err != nil {
+		return "", WriteResult{}, err
+	}
+	if !stored.NoOp {
+		res = stored
+	}
+	return id, res, nil
 }
 
 // headCommit returns the commit hash at ref's head. It lives here rather

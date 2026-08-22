@@ -92,7 +92,7 @@ func validateFile(path string, stdout, stderr io.Writer) int {
 // memory tools: validate takes no memory configuration, so it checks the
 // table such a run would dispatch against.
 func validationRegistry() (*engine.Registry, error) {
-	return newRegistry(permissions.RuleSet{}, discardRecorder{}, "", nil)
+	return newRegistry(permissions.RuleSet{}, discardRecorder{}, "", nil, nil)
 }
 
 // discardRecorder satisfies the Recorder a tool backend requires without a

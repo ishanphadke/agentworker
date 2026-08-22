@@ -177,7 +177,13 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		defer mem.Close()
 	}
 
-	registry, err := newRegistry(rules, spans, o.modelURL, mem)
+	embed, err := recordEmbedder(ctx, o.modelURL, mem)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	registry, err := newRegistry(rules, spans, o.modelURL, mem, embed)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -249,8 +255,9 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 // is absent because nothing implements it yet, and a graph using one gets
 // the registry's own error naming the kind rather than a runner that
 // pretends. mem is nil when memory is unconfigured, and nil registers no
-// memory tools.
-func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store) (*engine.Registry, error) {
+// memory tools. embed is nil when nothing embeds at write time, which is
+// what recordEmbedder returns for a store with no vector tier.
+func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store, embed memory.Embedder) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships. A real installation
 	// mounts more, which is what agentworker-2v5's daemon and the MCP work
@@ -266,7 +273,7 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 		for _, t := range []tools.Tool{
 			memory.LoadMemoryTool(mem),
 			memory.ReadMemoryTool(keywordSearcher{store: mem}),
-			memory.UpdateMemoryTool(mem),
+			memory.UpdateMemoryTool(mem, embed),
 		} {
 			if err := toolReg.Register(t); err != nil {
 				return nil, fmt.Errorf("registering memory tools: %w", err)
@@ -306,11 +313,52 @@ func openMemory(ctx context.Context, o runOptions) (*memory.Store, error) {
 	return s, nil
 }
 
+// recordEmbedder returns the embedder update_memory embeds records with,
+// or nil when nothing should embed. Which model to send is read from the
+// store's own recorded embedding index rather than taken from a flag,
+// because that identity is what every stored vector has to be comparable
+// to, so the store is the authority on which model may write into it. A
+// store with no index configured composes keyword-only, exactly as
+// before, and nothing in the CLI establishes an index yet, so that is
+// every store today.
+func recordEmbedder(ctx context.Context, modelURL string, mem *memory.Store) (memory.Embedder, error) {
+	if mem == nil {
+		return nil, nil
+	}
+	idx, ok, err := mem.GetEmbeddingIndex(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reading the memory embedding index: %w", err)
+	}
+	if !ok {
+		return nil, nil
+	}
+	return modelEmbedder{client: models.NewEmbedder(modelURL), model: idx.Model}, nil
+}
+
+// modelEmbedder adapts the model layer's embeddings client to the
+// Embedder interface update_memory declares on its consuming side, the
+// adapter that interface's doc anticipates: the client is told which
+// model to send and answers with a batch result, and one embedded text
+// yields exactly one vector.
+type modelEmbedder struct {
+	client *models.Embedder
+	model  string
+}
+
+func (m modelEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
+	res, err := m.client.Embed(ctx, m.model, text)
+	if err != nil {
+		return nil, err
+	}
+	return res.Vectors[0], nil
+}
+
 // keywordSearcher adapts the store's keyword search to the Searcher
 // interface read_memory declares on its consuming side. Keyword-only for
-// v1: vector and hybrid search need stored embeddings, nothing embeds at
-// write time until agentworker-imo lands, and a hybrid call with no
-// query vector only degrades to this same keyword leg.
+// v1: vector and hybrid search need a query vector, and recall over a
+// store whose records now embed at write time is agentworker-wn6's, not
+// this wiring's. A hybrid call with no query vector only degrades to
+// this same keyword leg.
 type keywordSearcher struct {
 	store *memory.Store
 }
