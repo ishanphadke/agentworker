@@ -158,7 +158,7 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	aliases, _, err := readModels(home, o.models)
+	aliases, aliasSource, err := readModels(home, o.models)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -200,6 +200,14 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	// The same runner-aware pass agent validate runs, against the registry
+	// this run will actually dispatch through. Until this was here the
+	// guard was opt-in, and the one command that runs a graph skipped it,
+	// so a miscalled builtin that validate refused still died mid-run.
+	if failed := checkContracts(g, registry, aliases, aliasSource, o.path, stderr); failed {
 		return 1
 	}
 
