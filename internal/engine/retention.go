@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -200,6 +201,122 @@ func ExpireApprovals(ctx context.Context, cp Checkpointer, g *Graph, now time.Ti
 		expired = append(expired, id)
 	}
 	return expired, nil
+}
+
+// PendingAsk is one thread waiting on a person, described the way an inbox
+// renders it: which question (ThreadID and Seq, the correlation key
+// Approve takes), what it is about (Node, Kind, Prompt, Surface), what may
+// be said to it (Routes), and how long it has waited and may still wait
+// (Since, Expires). Every delivery channel, a CLI listing, a chat bot, a
+// UI, is built on this one shape rather than reading checkpoints itself.
+type PendingAsk struct {
+	ThreadID string
+	Seq      int
+	Node     string
+	Kind     NodeKind
+
+	// Prompt is what the author wrote on a human node. Empty for a
+	// permission ask, which has a Surface instead.
+	Prompt string
+
+	// Surface is what the parked call would do, in the parking Runner's
+	// words (see Checkpoint.ParkSurface). Empty for a human node.
+	Surface string
+
+	// Routes are the answers the person may give: n.Routes for a human
+	// node, and whatever the Runner that parked any other kind declares
+	// through Asker. Nil when nothing declares any, which is the same
+	// silence checkRoute reads as "the Runner's own Resume judges it".
+	Routes []string
+
+	// Payload is the parking Runner's own bookkeeping, still opaque and
+	// still its own, for a channel that wants more than the surface says.
+	Payload json.RawMessage
+
+	Since time.Time
+
+	// Expires is when the sweep will abandon the ask, and zero for a human
+	// node set to never.
+	Expires time.Time
+}
+
+// Pending sweeps the store for threads parked for a person and describes
+// each one the way a renderer needs it, in thread id order.
+//
+// It mirrors ExpireApprovals: a scan of Threads with Latest per thread,
+// filtered on StatusAwaitingApproval. That is O(threads) with no index,
+// which is correct today and is revisited only against a real polling
+// number, not up front.
+//
+// g supplies what a checkpoint does not record: a human node's prompt and
+// routes, and the expiry override that decides Expires. r is the Runner
+// that parked any other kind, usually a Registry, and its Asker says what
+// choices that kind offers. A node g no longer has is still listed, with
+// what the checkpoint alone knows, since the thread is still waiting and
+// hiding it would be worse than describing it thinly.
+//
+// now decides what is still pending. An ask past the limit approvalLimit
+// gives it is left out: ExpireApprovals abandons it on its next sweep, and
+// an inbox that showed it would invite an answer to a question the run is
+// about to be given up on. It is left out rather than abandoned here
+// because reading the inbox must not write to the store.
+func Pending(ctx context.Context, cp Checkpointer, g *Graph, r Runner, now time.Time) ([]PendingAsk, error) {
+	threads, err := cp.Threads(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var out []PendingAsk
+	for _, id := range threads {
+		latest, err := cp.Latest(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if latest.Status != StatusAwaitingApproval {
+			continue
+		}
+
+		ask := PendingAsk{
+			ThreadID: id,
+			Seq:      latest.Seq,
+			Node:     latest.Node,
+			Surface:  latest.ParkSurface,
+			Payload:  latest.ParkPayload,
+			Since:    latest.CreatedAt,
+		}
+		if limit, never := approvalLimit(g, latest.Node); !never {
+			if now.Sub(latest.CreatedAt) >= limit {
+				continue
+			}
+			ask.Expires = latest.CreatedAt.Add(limit)
+		}
+		if g != nil {
+			if n, ok := g.Node(latest.Node); ok {
+				ask.Kind = n.Kind
+				ask.Prompt, ask.Routes = askChoices(n, r)
+			}
+		}
+		out = append(out, ask)
+	}
+	return out, nil
+}
+
+// askChoices returns what a person reads and what they may answer on the
+// node a run parked on: the prompt and routes the author wrote on a human
+// node, or no prompt and the Asker's routes for a kind that parked from
+// inside its Runner.
+func askChoices(n *Node, r Runner) (prompt string, routes []string) {
+	if n.Kind == KindHuman {
+		if n.Human != nil {
+			prompt = n.Human.Prompt
+		}
+		return prompt, append([]string(nil), n.Routes...)
+	}
+	asker, ok := r.(Asker)
+	if !ok {
+		return "", nil
+	}
+	return "", asker.AskRoutes(n)
 }
 
 // approvalLimit returns how long the run parked on a node may wait, and
