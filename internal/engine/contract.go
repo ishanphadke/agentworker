@@ -17,10 +17,14 @@ type WriteKind int
 
 const (
 	// WriteAbsolute is a value that stands on its own: it means the same
-	// thing whatever the channel already holds, so any reducer can take
-	// it. The failures one check found are absolute even under an append
-	// reducer, since accumulating them is the channel's decision and the
-	// write does not assume it.
+	// thing whatever the channel already holds. replace takes it as the
+	// new value and append collects it alongside the others, so under
+	// either the channel holds exactly what was written: the failures one
+	// check found are absolute even under an append reducer, since
+	// collecting them is the channel's decision and the write does not
+	// assume it. add cannot take one. It folds the write into a running
+	// total, so a value that means "exactly this" compounds with every
+	// write and the channel ends up holding something nobody wrote.
 	WriteAbsolute WriteKind = iota
 
 	// WriteDelta is an amount to combine with what is already there, so
@@ -156,8 +160,11 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 				add(Error, n.ID, "writes channel %q, which the graph does not declare", name)
 				continue
 			}
-			if writes[name] == WriteDelta && ch.Reducer != ReducerAdd {
+			switch {
+			case writes[name] == WriteDelta && ch.Reducer != ReducerAdd:
 				add(Error, n.ID, "writes a delta into channel %q, whose %s reducer cannot apply one: only add can", name, ch.Reducer)
+			case writes[name] == WriteAbsolute && ch.Reducer == ReducerAdd:
+				add(Error, n.ID, "writes an absolute value into channel %q, whose add reducer cannot hold one: add accumulates, so the value would compound with every write", name)
 			}
 		}
 	}
