@@ -279,6 +279,18 @@ func (e *Executor) seed(threadID string, initial Writes) (*Checkpoint, error) {
 
 // step runs one super-step and saves the checkpoint that results.
 func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, error) {
+	// An answer reaches its Runner one step after Approve accepted it, and
+	// nothing pins the definition across that gap either: Approve may run
+	// in one process and the step that delivers the answer in another,
+	// later, with the YAML edited between them. Same check, same refusal,
+	// made before any node runs so an error route the edit may also have
+	// changed cannot absorb it.
+	if cur.Answer != nil {
+		if err := checkDefinition(cur, e.Graph); err != nil {
+			return nil, &nodeError{node: cur.Answer.Node, err: err}
+		}
+	}
+
 	state := cur.State.Clone()
 	attempts := cloneAttempts(cur.Attempts)
 
@@ -796,7 +808,8 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 // back offers more than one, and there is no sensible default between
 // "approved" and "rework", so the caller has to say. It may be empty when
 // the node has a single way out, which covers a plain acknowledgement. One
-// the node does not offer is refused (see checkRoute).
+// the node does not offer is refused (see checkRoute), as is any answer
+// once the definition has changed under the park (see checkDefinition).
 //
 // writes are any values the person supplied, and may be empty.
 //
@@ -831,6 +844,9 @@ func (e *Executor) Approve(ctx context.Context, threadID string, at int, route s
 	n, ok := e.Graph.Node(cur.Node)
 	if !ok {
 		return nil, fmt.Errorf("approving thread %q: node %q no longer exists in the graph", threadID, cur.Node)
+	}
+	if err := checkDefinition(cur, e.Graph); err != nil {
+		return nil, err
 	}
 	if err := e.checkRoute(cur, n, route); err != nil {
 		return nil, err
@@ -894,8 +910,32 @@ func checkStale(cur *Checkpoint, at int) error {
 		cur.ThreadID, at, cur.Seq)
 }
 
-// checkRoute is what Approve asks next, once checkStale has shown the
-// answer is to the question the thread is parked on now: route has to be
+// checkDefinition is what Approve asks next, once checkStale has shown the
+// answer is to the question the thread is parked on now: the definition
+// that question was asked under has to be the one it will be resumed
+// under. Approve re-reads the node from the live graph, and a Runner
+// re-reads its tool, its arguments and its routes from there too, so a
+// node edited in the YAML while the person decided would otherwise run as
+// edited under an approval given for what was shown. It comes before
+// checkRoute because the routes are read off that same live node, and a
+// changed definition makes them choices the person was never offered.
+//
+// A checkpoint with no fingerprint was written before the field existed.
+// That is unknown rather than changed, and it passes: refusing it would
+// strand every run parked before the upgrade, about which nothing is known
+// to be wrong. The remedy for a refusal is to run the new definition, not
+// to approve something the person was not shown.
+func checkDefinition(cur *Checkpoint, g *Graph) error {
+	if cur.Fingerprint == "" || cur.Fingerprint == g.Fingerprint() {
+		return nil
+	}
+	return fmt.Errorf("answer for thread %q is for node %q of a definition that has changed since the run parked: it would resume against a node the person was not shown, so the run has to be started again under the new definition",
+		cur.ThreadID, cur.Node)
+}
+
+// checkRoute is what Approve asks last, once checkStale has shown the
+// answer is to the question the thread is parked on now and
+// checkDefinition that the question still reads as it did: route has to be
 // one of the choices that question offered. For a human node those are
 // n.Routes. For any other parked kind they are whatever the Runner
 // declares through Asker, and a Runner that declares nothing leaves the

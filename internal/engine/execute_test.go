@@ -1205,6 +1205,275 @@ nodes:
 	}
 }
 
+// Clause 3 of the Approve guard, the agentworker-u72 sequence verbatim: a
+// run parks on a tool node, the node's tool is edited in the definition
+// while the person decides, and the approval arrives. Nothing else about
+// the definition differs. The approval was given for the call the person
+// was shown, so it is refused rather than carried to the substituted one,
+// and the thread stays parked for whoever runs the new definition.
+func TestApproveRefusesAnAnswerAgainstAChangedDefinition(t *testing.T) {
+	const parkedUnder = `
+version: v1
+name: ask
+entry: work
+nodes:
+  work: { kind: tool, tool: uppercase }
+`
+	const editedTo = `
+version: v1
+name: ask
+entry: work
+nodes:
+  work: { kind: tool, tool: shell }
+`
+	var resumed []string
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			return Result{Park: true}, nil
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			resumed = append(resumed, n.Tool.Tool)
+			return Result{}, nil
+		},
+	}
+
+	ctx := context.Background()
+	e, cp := newExec(t, parkedUnder, run)
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != StatusAwaitingApproval || parked.Node != "work" {
+		t.Fatalf("parked = %v on %q, want awaiting_approval on work", parked.Status, parked.Node)
+	}
+
+	// The YAML is edited while the person decides, and the approval
+	// arrives at an executor running the edited definition.
+	edited := &Executor{Graph: mustGraph(t, editedTo), Runner: run, Checkpointer: cp}
+	_, err = edited.Approve(ctx, "t1", parked.Seq, "approve", nil)
+	if err == nil {
+		t.Fatal("an approval given for uppercase was accepted against shell")
+	}
+	if !strings.Contains(err.Error(), `"work"`) || !strings.Contains(err.Error(), "changed") {
+		t.Errorf("error should name the node and say the definition changed, got: %v", err)
+	}
+
+	still, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if still.Seq != parked.Seq || still.Status != StatusAwaitingApproval || still.Answer != nil {
+		t.Errorf("the refusal changed the thread: at checkpoint %d as %v with answer %v, want still parked at %d with none",
+			still.Seq, still.Status, still.Answer, parked.Seq)
+	}
+	if _, err := edited.Run(ctx, "t1"); err != nil {
+		t.Fatalf("Run while still parked: %v", err)
+	}
+	if len(resumed) != 0 {
+		t.Errorf("a tool ran under an approval given for uppercase: resumed %v, want nothing", resumed)
+	}
+}
+
+// The ignore list is load-bearing in the other direction. Each of these is
+// an edit to the definition while a run is parked that changes nothing
+// about the question the person was asked, so the approval is accepted and
+// the run continues under the edited definition, through both of Approve's
+// branches: the tool node's park and then the human node's.
+func TestApproveAcceptsAnAnswerAgainstABookkeepingEdit(t *testing.T) {
+	const parkedUnder = `
+version: v1
+name: ask
+description: The original wording.
+entry: guarded
+state:
+  log: { type: array, reducer: append }
+nodes:
+  guarded: { kind: tool, tool: risky, routes: [done] }
+  gate:    { kind: human, prompt: "Ship it?", routes: [ok], expires: 30d }
+  after:   { kind: function, fn: noop }
+edges:
+  guarded:
+    done: gate
+  gate:
+    ok: after
+`
+	edits := []struct {
+		name string
+		def  string
+	}{
+		{"description", strings.Replace(parkedUnder, "description: The original wording.", "description: Reworded.", 1)},
+		{"retention", parkedUnder + "retention:\n  on_success: keep_all\n"},
+		{"channel reducer", strings.Replace(parkedUnder, "reducer: append", "reducer: replace", 1)},
+		{"human expiry", strings.Replace(parkedUnder, "expires: 30d", "expires: never", 1)},
+	}
+	for _, tc := range edits {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.def == parkedUnder {
+				t.Fatal("the edit changed nothing, so this case proves nothing")
+			}
+			var afterRuns int
+			run := parkRunner{
+				run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+					switch n.ID {
+					case "guarded":
+						return Result{Park: true}, nil
+					case "after":
+						afterRuns++
+					}
+					return Result{}, nil
+				},
+				resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+					return Result{Route: "done"}, nil
+				},
+			}
+
+			ctx := context.Background()
+			e, cp := newExec(t, parkedUnder, run)
+			parked, err := e.Run(ctx, "t1")
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if parked.Status != StatusAwaitingApproval || parked.Node != "guarded" {
+				t.Fatalf("parked = %v on %q, want awaiting_approval on guarded", parked.Status, parked.Node)
+			}
+
+			edited := &Executor{Graph: mustGraph(t, tc.def), Runner: run, Checkpointer: cp}
+			if _, err := edited.Approve(ctx, "t1", parked.Seq, "approve", nil); err != nil {
+				t.Fatalf("Approve after editing the %s: %v", tc.name, err)
+			}
+			gate, err := edited.Run(ctx, "t1")
+			if err != nil {
+				t.Fatalf("run after the approval: %v", err)
+			}
+			if gate.Status != StatusAwaitingApproval || gate.Node != "gate" {
+				t.Fatalf("parked = %v on %q, want awaiting_approval on gate", gate.Status, gate.Node)
+			}
+			if _, err := edited.Approve(ctx, "t1", gate.Seq, "ok", nil); err != nil {
+				t.Fatalf("Approve gate after editing the %s: %v", tc.name, err)
+			}
+			final, err := edited.Run(ctx, "t1")
+			if err != nil {
+				t.Fatalf("run after the gate: %v", err)
+			}
+			if final.Status != StatusSucceeded || afterRuns != 1 {
+				t.Errorf("status = %v with after run %d times, want succeeded and 1", final.Status, afterRuns)
+			}
+		})
+	}
+}
+
+// A checkpoint written before the fingerprint existed has none, and that
+// is unknown rather than changed: refusing it would strand every run parked
+// before the upgrade, about which nothing is known to be wrong. The answer
+// Approve writes is stamped with the live definition, so from that
+// checkpoint on the guard holds.
+func TestApproveAcceptsAParkWithNoFingerprint(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: guarded
+nodes:
+  guarded: { kind: tool, tool: risky }
+`
+	var resumed int
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			return Result{Park: true}, nil
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			resumed++
+			return Result{}, nil
+		},
+	}
+
+	ctx := context.Background()
+	e, cp := newExec(t, def, run)
+	parked, err := cp.Save(ctx, &Checkpoint{
+		ThreadID: "t1",
+		Status:   StatusAwaitingApproval,
+		Node:     "guarded",
+		State:    NewState(nil),
+		Next:     []string{"guarded"},
+	})
+	if err != nil {
+		t.Fatalf("seeding a park written before the fingerprint existed: %v", err)
+	}
+
+	approved, err := e.Approve(ctx, "t1", parked.Seq, "approve", nil)
+	if err != nil {
+		t.Fatalf("Approve refused a park with no fingerprint: %v", err)
+	}
+	if approved.Fingerprint != e.Graph.Fingerprint() {
+		t.Errorf("the answer carries fingerprint %q, want the live definition's %s", approved.Fingerprint, e.Graph.Fingerprint())
+	}
+	final, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run after the approval: %v", err)
+	}
+	if final.Status != StatusSucceeded || resumed != 1 {
+		t.Errorf("status = %v with %d resumes, want succeeded and 1", final.Status, resumed)
+	}
+}
+
+// The same check on the resume path. Approve accepts an answer, and the
+// step that delivers it to the Runner may run later, in another process,
+// with the definition edited between the two. That step refuses before any
+// node runs rather than handing the answer to a Runner that would read the
+// edited node, and it fails the run naming the node rather than taking an
+// error route the edit may also have changed.
+func TestResumeRefusesAnAnswerAgainstAChangedDefinition(t *testing.T) {
+	const parkedUnder = `
+version: v1
+name: ask
+entry: work
+nodes:
+  work: { kind: tool, tool: uppercase }
+`
+	const editedTo = `
+version: v1
+name: ask
+entry: work
+nodes:
+  work: { kind: tool, tool: shell }
+`
+	var resumed []string
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			return Result{Park: true}, nil
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			resumed = append(resumed, n.Tool.Tool)
+			return Result{}, nil
+		},
+	}
+
+	ctx := context.Background()
+	e, cp := newExec(t, parkedUnder, run)
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, err := e.Approve(ctx, "t1", parked.Seq, "approve", nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	// The YAML is edited between the approval and the run that delivers it.
+	edited := &Executor{Graph: mustGraph(t, editedTo), Runner: run, Checkpointer: cp}
+	final, err := edited.Run(ctx, "t1")
+	if err == nil {
+		t.Fatal("an answer given for uppercase was delivered to shell")
+	}
+	if !strings.Contains(err.Error(), `"work"`) || !strings.Contains(err.Error(), "changed") {
+		t.Errorf("error should name the node and say the definition changed, got: %v", err)
+	}
+	if final == nil || final.Status != StatusFailed || final.Node != "work" {
+		t.Errorf("run ended %+v, want a failed checkpoint naming work", final)
+	}
+	if len(resumed) != 0 {
+		t.Errorf("a tool ran under an answer given for uppercase: resumed %v, want nothing", resumed)
+	}
+}
+
 func TestApproveRejectsARunThatIsNotWaiting(t *testing.T) {
 	r := newRunner()
 	e, _ := newExec(t, linearGraph, r)

@@ -90,9 +90,10 @@ type edgeIdentity struct {
 // differ in a node's tool, model, prompt, arguments, routes or wiring do
 // not.
 //
-// A checkpoint records it so a parked run can tell when the definition has
-// changed under it. encoding/json sorts map keys, so the same graph encodes
-// to the same bytes on every run without a canonical encoder of its own.
+// A checkpoint records it so an answer to a parked run can be refused once
+// the definition has changed under it (see checkDefinition). encoding/json
+// sorts map keys, so the same graph encodes to the same bytes on every run
+// without a canonical encoder of its own.
 func (g *Graph) Fingerprint() string {
 	id := graphIdentity{Entry: g.Entry}
 	for _, n := range g.Nodes {

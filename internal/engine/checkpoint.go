@@ -148,10 +148,11 @@ type Checkpoint struct {
 	GraphName string
 
 	// Fingerprint is Graph.Fingerprint of that same graph: what its nodes
-	// do and how control flows between them, and nothing else. It is what
-	// lets a parked run detect the definition changing under it. A
-	// checkpoint written before the field existed reads back empty, which
-	// means unknown and never changed.
+	// do and how control flows between them, and nothing else. Approve and
+	// the step that delivers an answer compare it against the live graph,
+	// so an answer is refused once the definition has changed under the
+	// park (see checkDefinition). A checkpoint written before the field
+	// existed reads back empty, which means unknown and never changed.
 	Fingerprint string
 
 	CreatedAt time.Time
