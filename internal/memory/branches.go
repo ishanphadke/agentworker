@@ -215,11 +215,13 @@ func harvestConflicts(ctx context.Context, conn *sql.Conn, run Run) error {
 	}
 	mc := &MergeConflictError{Group: run.Group, Branch: run.Branch}
 	for _, table := range tables {
+		// A key is derived rather than stored, so deriving it can fail: a
+		// column renamed on one side is absent from the conflict table, and
+		// the generated query then names a column that is not there. Losing a
+		// key must not cost the caller the typed error or the other tables'
+		// keys, so the table degrades to the keyless form either way.
 		keys, err := conflictKeys(ctx, conn, table)
-		if err != nil {
-			return err
-		}
-		if len(keys) == 0 {
+		if err != nil || len(keys) == 0 {
 			mc.Keys = append(mc.Keys, ConflictKey{Table: table})
 			continue
 		}
@@ -249,8 +251,7 @@ func harvestConflicts(ctx context.Context, conn *sql.Conn, run Run) error {
 // leaves the other copies NULL, hence the coalesce. The cast is what
 // makes a non-string key column render, and a composite key joins its
 // parts with a comma. A table with no primary key yields no key columns
-// and so no keys, which is the one case that still leaves the caller with
-// nothing but a table name.
+// and so no keys, which leaves the caller with nothing but a table name.
 func conflictKeys(ctx context.Context, conn *sql.Conn, table string) ([]string, error) {
 	cols, err := primaryKeyColumns(ctx, conn, table)
 	if err != nil {

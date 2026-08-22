@@ -101,3 +101,48 @@ func TestEmbeddingIndexConflictKey(t *testing.T) {
 		t.Fatalf("embedding_index conflict must carry its key, got %+v", mc.Keys)
 	}
 }
+
+// Invariant: a table whose key cannot be derived degrades to a bare table
+// name and never costs the caller the typed error. Renaming a primary key
+// column on one side leaves dolt_conflicts_notes carrying no copy of it,
+// since Dolt only copies the columns both sides agree on, so the key
+// query names a column that is not there and fails. Watched failing
+// against the commit this fixes, where that failure escaped harvest as a
+// plain error and errors.As found no conflict at all.
+func TestConflictKeyDerivationFailureKeepsTypedError(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	if err := s.CreateGroup(ctx, "g"); err != nil {
+		t.Fatal(err)
+	}
+	commitOnBranch(t, s, "g", "add notes", `CREATE TABLE notes (
+		label varchar(64) NOT NULL,
+		body text,
+		PRIMARY KEY (label)
+	)`, "INSERT INTO notes (label, body) VALUES ('n1', 'base')")
+
+	runA, err := s.Fork(ctx, "g", "ta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runB, err := s.Fork(ctx, "g", "tb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitOnBranch(t, s, runA.Branch, "rename the key column",
+		"ALTER TABLE notes RENAME COLUMN label TO name",
+		"UPDATE notes SET body = 'ours' WHERE name = 'n1'")
+	commitOnBranch(t, s, runB.Branch, "write b",
+		"UPDATE notes SET body = 'theirs' WHERE label = 'n1'")
+	if err := s.Merge(ctx, runA); err != nil {
+		t.Fatalf("merging the first run must succeed: %v", err)
+	}
+
+	var mc *MergeConflictError
+	if err := s.Merge(ctx, runB); !errors.As(err, &mc) {
+		t.Fatalf("want *MergeConflictError, got %v", err)
+	}
+	if len(mc.Keys) != 1 || mc.Keys[0].Table != "notes" {
+		t.Fatalf("conflict must still name the table, got %+v", mc.Keys)
+	}
+}
