@@ -214,3 +214,33 @@ func TestResolveWithASingleRouteNeedsNoEnumMatch(t *testing.T) {
 		t.Errorf("writes[redlines] = %v, want the drafted text", writes["redlines"])
 	}
 }
+
+// A required property set to null is a missing one with the key named,
+// and belongs on the same repair path. Before agentworker-anw it passed
+// checkRequired, so the repair loop never had a turn and the nil was the
+// next reader's to fail on.
+func TestResolveRepairsANullRequiredField(t *testing.T) {
+	s := &scriptedSend{responses: []string{
+		`{"risk_level":"low","risks":null}`, // risks is required and null
+		`{"risk_level":"low","risks":["auto-renews"]}`,
+	}}
+
+	writes, _, err := resolve(context.Background(), s.send, "smart",
+		contractReviewSchema(), contractReviewOutputs(), "risk_level", []string{"low", "medium", "high"},
+		initialMessages("assess", nil), 2)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if writes["risks"] == nil {
+		t.Error("writes[risks] missing from the repaired response")
+	}
+	if len(s.calls) != 2 {
+		t.Fatalf("made %d calls, want 2 (initial + one repair)", len(s.calls))
+	}
+
+	repairTurn := s.calls[1].Messages
+	last := repairTurn[len(repairTurn)-1]
+	if !strings.Contains(last.Content, "risks") || !strings.Contains(last.Content, "null") {
+		t.Errorf("repair prompt = %q, want it to name the field and say it was null", last.Content)
+	}
+}
