@@ -477,3 +477,73 @@ func TestAgentRunExpiresStaleParkedThreadsOnStartup(t *testing.T) {
 		t.Errorf("a run that expired nothing wrote to stderr:\n%s", stderr)
 	}
 }
+
+// docRootDef reads one document and stops. It is the smallest graph that
+// exercises where document_extract is rooted, with no model and no memory
+// in the way.
+const docRootDef = `
+version: v1
+name: docroot
+entry: read
+
+state:
+  doc:         string
+  ingest_text: string
+
+nodes:
+  read:
+    kind: tool
+    tool: document_extract
+    args:
+      document: doc
+`
+
+// The file-read grant belongs to the agent definition, not to whatever
+// directory a shell happened to be in: an operator asking what a
+// definition may read should be able to answer it by looking at where the
+// definition lives, and the answer must not change when the same
+// definition is run from somewhere else. So the root is the definition's
+// own directory, and running from $HOME does not hand a model-aimable
+// reader every .md and .txt beneath it.
+func TestDocumentExtractIsRootedAtTheDefinitionsDirectory(t *testing.T) {
+	defs := t.TempDir()
+	if err := os.WriteFile(filepath.Join(defs, "probe.yaml"), []byte(docRootDef), 0o600); err != nil {
+		t.Fatalf("writing the definition: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(defs, "beside-the-definition.md"), []byte("read me\n"), 0o600); err != nil {
+		t.Fatalf("writing the document: %v", err)
+	}
+
+	// The shell is somewhere else entirely, and what is under it is not
+	// the definition's to read.
+	shell := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shell, "beside-the-shell.md"), []byte("not the definition's\n"), 0o600); err != nil {
+		t.Fatalf("writing the decoy: %v", err)
+	}
+	t.Chdir(shell)
+
+	path := filepath.Join(defs, "probe.yaml")
+
+	code, stdout, stderr := runCLI(t, t.TempDir(),
+		"--allow", "document_extract(*)",
+		"--set", "doc=beside-the-definition.md",
+		path)
+	if code != 0 {
+		t.Errorf("reading the document next to the definition exited %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "read me") {
+		t.Errorf("stdout does not carry the document next to the definition:\n%s", stdout)
+	}
+
+	code, stdout, stderr = runCLI(t, t.TempDir(),
+		"--allow", "document_extract(*)",
+		"--set", "doc=beside-the-shell.md",
+		path)
+	if code == 0 {
+		t.Errorf("reading a document under the working directory exited 0, want a refusal: the working directory is not the grant\nstdout:\n%s", stdout)
+	}
+	if strings.Contains(stdout, "not the definition's") {
+		t.Errorf("the working directory's file was read:\n%s", stdout)
+	}
+	_ = stderr
+}

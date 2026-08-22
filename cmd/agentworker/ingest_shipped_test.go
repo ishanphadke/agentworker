@@ -104,15 +104,15 @@ func TestBuiltinIngestRunsOnTheShippedRegistry(t *testing.T) {
 		docName  = "vendor-agreement.md"
 	)
 
-	// document_extract resolves a relative path against the process
-	// working directory and refuses anything outside it, so the run has
-	// to happen from where the document is, exactly as an operator's
-	// shell would.
+	// document_extract resolves a relative path against the one directory
+	// it may read and refuses anything outside it. "agent run" passes the
+	// directory holding the definition, so this test passes the directory
+	// holding the document and never changes the working directory: where
+	// the process happens to be is not what the grant is made of.
 	docs := t.TempDir()
 	if err := os.WriteFile(filepath.Join(docs, docName), []byte(shippedIngestDocument), 0o600); err != nil {
 		t.Fatalf("writing the document: %v", err)
 	}
-	t.Chdir(docs)
 
 	store, err := memory.Open(ctx, t.TempDir(), memory.Options{})
 	if err != nil {
@@ -143,7 +143,7 @@ func TestBuiltinIngestRunsOnTheShippedRegistry(t *testing.T) {
 	rec := &spanLog{inner: spans}
 
 	sink := newIngestModelSink(t)
-	runners, err := registryOver(rules, rec, &models.Runner{BaseURL: sink.URL}, store, nil)
+	runners, err := registryOver(rules, rec, &models.Runner{BaseURL: sink.URL}, store, nil, docs)
 	if err != nil {
 		t.Fatalf("registryOver: %v", err)
 	}

@@ -198,7 +198,17 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed)
+	// The directory holding the definition is what document_extract may
+	// read, for the reason registryOver gives. It is the same directory
+	// loadDefinition resolves subgraph sources against, so a definition's
+	// files are one set of files rather than two.
+	docRoot, err := filepath.Abs(filepath.Dir(o.path))
+	if err != nil {
+		fmt.Fprintf(stderr, "resolving the directory document_extract may read: %v\n", err)
+		return 1
+	}
+
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed, docRoot)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -299,13 +309,19 @@ func expireStaleApprovals(ctx context.Context, cp engine.Checkpointer, g *engine
 }
 
 // newRegistry builds the dispatch table over the real backends, with a
-// model runner pointed at modelURL, no alias table, and nothing embedding
-// at write time. "agent run" has read the machine's aliases and the
-// store's embedding index by the time it builds its table, so it
-// configures both itself and hands them to registryOver, which this is a
-// shorthand for.
+// model runner pointed at modelURL, no alias table, nothing embedding at
+// write time, and document_extract unrooted. "agent run" has read the
+// machine's aliases and the store's embedding index by the time it builds
+// its table, and knows which definition it is about to run, so it
+// configures all three itself and hands them to registryOver, which this
+// is a shorthand for.
+//
+// Unrooted is right for the callers that reach for the shorthand: they
+// are checking that a definition's nodes have runners, not running it, and
+// a validation that read a document off the disk would be doing something
+// nobody asked it to.
 func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store) (*engine.Registry, error) {
-	return registryOver(rules, rec, models.NewRunner(modelURL), mem, nil)
+	return registryOver(rules, rec, models.NewRunner(modelURL), mem, nil, "")
 }
 
 // registryOver builds the dispatch table over the real backends, around
@@ -314,8 +330,9 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 // naming the kind rather than a runner that pretends. mem is nil when
 // memory is unconfigured, and nil registers no memory tools. embed is nil
 // when nothing embeds at write time, which is what recordEmbedder returns
-// for a store with no vector tier.
-func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder) (*engine.Registry, error) {
+// for a store with no vector tier. docRoot is the one directory
+// document_extract may read, and empty means it reads nothing.
+func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot string) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships, plus the document
 	// extractor builtin:ingest calls, which has to be here or that
@@ -324,16 +341,13 @@ func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *
 	// and the MCP work are for; neither changes the shape of this wiring.
 	//
 	// The extractor reads files, so it is confined to one directory, and
-	// the working directory is the one the operator chose by running the
-	// binary there. A registry is refused outright when that directory
-	// cannot be read, because the alternative is an extractor with no
-	// root, and "which files may this read" is not a question to answer
-	// by default.
-	root, err := os.Getwd()
-	if err != nil {
-		return nil, fmt.Errorf("resolving the directory document_extract may read: %w", err)
-	}
-	for _, t := range []tools.Tool{tools.Uppercase, tools.Add, tools.DocumentExtractTool(root)} {
+	// the caller says which. runDefinition passes the directory holding
+	// the definition being run, so the grant belongs to the artifact
+	// rather than to wherever the shell happened to be: the same
+	// definition reads the same files however it is invoked, and an
+	// operator asking what it may read answers that by looking at where
+	// it lives.
+	for _, t := range []tools.Tool{tools.Uppercase, tools.Add, tools.DocumentExtractTool(docRoot)} {
 		if err := toolReg.Register(t); err != nil {
 			return nil, fmt.Errorf("registering tools: %w", err)
 		}
