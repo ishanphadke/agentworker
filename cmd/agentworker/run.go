@@ -282,7 +282,24 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 	return engine.NewRegistry().
 		Register(engine.KindFunction, functions.NewRunner(functions.Builtins())).
 		Register(engine.KindTool, toolRunner).
-		Register(engine.KindModel, models.NewRunner(modelURL)), nil
+		Register(engine.KindModel, modelRunner(modelURL, rec, mem)), nil
+}
+
+// modelRunner builds the model backend, wiring the app-wide system
+// prompt when memory is configured. The prompt reaches the model in the
+// system role through the runner and never through a channel, because a
+// channel's contents reach a model node as data and a system prompt is
+// instructions (see internal/memory/prompt.go). With memory
+// unconfigured, which is every installation that passed no memory flags,
+// there is no prompt source and the runner builds exactly the request it
+// built before memory existed.
+func modelRunner(modelURL string, rec observability.Recorder, mem *memory.Store) *models.Runner {
+	r := models.NewRunner(modelURL)
+	if mem != nil {
+		r.SystemPrompt = mem
+		r.Recorder = rec
+	}
+	return r
 }
 
 // openMemory opens the store the memory flags point at and ensures the

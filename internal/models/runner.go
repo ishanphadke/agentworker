@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/permissions"
 )
 
 // DefaultBaseURL is where a Runner looks for a model server when BaseURL is
@@ -59,7 +62,48 @@ type Runner struct {
 	// which bounds how many times the executor calls Run again across
 	// separate super-steps; repair.go's doc comment covers the distinction.
 	RepairAttempts int
+
+	// SystemPrompt sources the application-wide system prompt Run places
+	// in the system role ahead of everything the graph supplies. Nil is
+	// the unconfigured installation: no read, no span, and the same
+	// request this package built before a memory store existed.
+	//
+	// The runner delivers the prompt precisely so it does not travel a
+	// channel. Channel content reaches a model node as data and is
+	// labelled as such, and a system prompt is instructions, so routing
+	// one through the data path would either demote it to data or make
+	// the exception that voids the labelling for everything else. See
+	// internal/memory/prompt.go, which owns the other half of that
+	// boundary.
+	//
+	// The read happens per call rather than once at construction, so the
+	// span reports what this node actually sent. An operator editing the
+	// prompt mid-run therefore changes what a later node sees, the same
+	// way editing any other runtime configuration does.
+	SystemPrompt SystemPrompter
+
+	// Recorder records the prompt read. It is required whenever
+	// SystemPrompt is set, and Run fails rather than reading without it:
+	// a read that reaches the model but no trace is exactly the blind
+	// spot internal/observability exists to close.
+	Recorder observability.Recorder
 }
+
+// SystemPrompter supplies the application-wide system prompt. It is
+// declared here, on the consuming side, so this package neither imports
+// the memory store nor waits on it; *memory.Store satisfies it, and
+// anything holding trusted operator configuration could.
+type SystemPrompter interface {
+	SystemPrompt(ctx context.Context) (string, error)
+}
+
+// spanToolSystemPrompt names the runner's prompt read in the span
+// stream. It is not a tool: nothing dispatches it, no rule is evaluated
+// for it, and no agent can call it. It carries a name so the read is
+// visible to the retrospective advisor alongside the calls it sits
+// among, because a request carrying installation-wide instructions that
+// nothing records is the one thing here worth being able to audit.
+const spanToolSystemPrompt = "system_prompt"
 
 // NewRunner returns a Runner pointed at baseURL, or DefaultBaseURL when
 // baseURL is empty.
@@ -93,6 +137,11 @@ func (r *Runner) repairAttempts() int {
 // n.Model.Prompt, and n.Model.OutputSchema, resolves the response through
 // repair.go's loop, and returns the declared route label plus the writes
 // n.Model.Outputs asks for (see buildWrites).
+//
+// With a SystemPrompt source configured it also reads the
+// application-wide system prompt and places it in the system role. That
+// read is the runner's own, recorded as a span and gated by nothing an
+// agent can reach.
 func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engine.Result, error) {
 	if n.Kind != engine.KindModel || n.Model == nil {
 		return engine.Result{}, fmt.Errorf("models: node %q is not a model node", n.ID)
@@ -120,13 +169,56 @@ func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engi
 		return engine.Result{}, fmt.Errorf("models: %w", err)
 	}
 
-	messages := initialMessages(n.Model.Prompt, inputs)
+	system, err := r.systemPrompt(ctx)
+	if err != nil {
+		return engine.Result{}, fmt.Errorf("models: node %q: %w", n.ID, err)
+	}
+
+	messages := withSystemPrompt(system, initialMessages(n.Model.Prompt, inputs))
 	writes, route, err := resolve(ctx, r.send, n.Model.Model, schema, n.Model.Outputs, routeProp, n.Routes, messages, r.repairAttempts())
 	if err != nil {
 		return engine.Result{}, fmt.Errorf("models: node %q: %w", n.ID, err)
 	}
 
 	return engine.Result{Route: route, Writes: writes}, nil
+}
+
+// systemPrompt reads the application-wide prompt and records the read,
+// returning empty with no span when no source is configured.
+//
+// The span is recorded whatever the read returned, the empty prompt of a
+// store that holds none included, because "the runner looked and found
+// nothing" and "the runner never looked" are different facts and only
+// one of them is a misconfiguration.
+//
+// Its verdict is Allow with no rule, a pairing the tool chokepoint never
+// produces, since an allowed tool call always names the rule that
+// allowed it. That is what marks a span as the runner's own read rather
+// than an agent's call. Surface is left empty for the same reason it is
+// a surface at all: it is the string permissions.Evaluate matched
+// patterns against, and nothing was evaluated here. The tool name says
+// what was read, and there is exactly one of it.
+func (r *Runner) systemPrompt(ctx context.Context) (string, error) {
+	if r.SystemPrompt == nil {
+		return "", nil
+	}
+	if r.Recorder == nil {
+		return "", errors.New("a system prompt source needs a Recorder: the read has to be traced")
+	}
+
+	prompt, err := r.SystemPrompt.SystemPrompt(ctx)
+	if err != nil {
+		return "", fmt.Errorf("reading the app-wide system prompt: %w", err)
+	}
+	threadID, _ := engine.ThreadID(ctx)
+	if _, err := r.Recorder.Record(ctx, observability.Span{
+		SessionID: threadID,
+		Tool:      spanToolSystemPrompt,
+		Verdict:   permissions.VerdictAllow,
+	}); err != nil {
+		return "", fmt.Errorf("recording the system prompt read: %w", err)
+	}
+	return prompt, nil
 }
 
 // send is the completer this Runner gives to resolve: one HTTP round trip,
