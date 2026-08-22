@@ -15,10 +15,41 @@ type chatResponse struct {
 			Refusal string `json:"refusal"`
 		} `json:"message"`
 	} `json:"choices"`
+	Usage *Usage `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
 	} `json:"error"`
+}
+
+// Usage is what a server reported one completion cost, in the
+// OpenAI-compatible shape. It exists for the agent loop, which counts each
+// call against AgentNode.Budget.Tokens and fails the node when the budget
+// is spent (internal/engine/DESIGN.md section 7), and the accumulating is
+// the loop's to do: a model node makes one call and carries no budget.
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+// completion is one round trip's answer: the assistant's raw content and
+// what the server said it cost.
+//
+// usage is nil when the server reported nothing a budget could be counted
+// against: no usage object at all, or one with every count at zero, which
+// is a server that does not count tokens saying so in a different way. An
+// OpenAI-compatible server is not required to send usage, and a budget
+// fed a zero in place of a measurement never decrements, so the absence is
+// kept distinct from a count rather than defaulted to one, and a budgeted
+// caller that meets nil must fail the call rather than count zero. Ollama
+// sends usage on every non-streaming chat completion (its openai package
+// fills prompt_tokens and completion_tokens from the prompt_eval_count and
+// eval_count metrics), so against Ollama nil is an anomaly rather than the
+// ordinary case.
+type completion struct {
+	content string
+	usage   *Usage
 }
 
 // content pulls the assistant's raw text out of an envelope, or explains
