@@ -906,6 +906,129 @@ edges:
 	}
 }
 
+// Clause 2 of the Approve guard for a human node: the route has to be one
+// the node declares. advance would refuse a label with no edge anyway, but
+// one step later, naming the missing edge rather than the choices, and a
+// node with no edges would accept anything. Refusing against n.Routes is
+// the same check a parked Runner gets against what it declares through
+// Asker, made before anything is written.
+func TestApproveRefusesARouteAHumanNodeDoesNotOffer(t *testing.T) {
+	const def = `
+version: v1
+name: review
+entry: review
+nodes:
+  review:  { kind: human, prompt: Ship it? , routes: [ok, rework] }
+  publish: { kind: function, fn: publish }
+  draft:   { kind: function, fn: draft }
+edges:
+  review:
+    ok: publish
+    rework: draft
+`
+	r := newRunner()
+	e, cp := newExec(t, def, r)
+	ctx := context.Background()
+
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Node != "review" || parked.Status != StatusAwaitingApproval {
+		t.Fatalf("parked at %q as %v, want review awaiting_approval", parked.Node, parked.Status)
+	}
+
+	_, err = e.Approve(ctx, "t1", parked.Seq, "maybe", nil)
+	if err == nil {
+		t.Fatal("a route the node never declared was accepted")
+	}
+	if !strings.Contains(err.Error(), `"ok"`) || !strings.Contains(err.Error(), `"rework"`) {
+		t.Errorf("error should name the choices the node offers, got: %v", err)
+	}
+
+	still, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if still.Seq != parked.Seq || still.Status != StatusAwaitingApproval {
+		t.Errorf("the thread moved to checkpoint %d as %v, want it still parked at %d awaiting_approval",
+			still.Seq, still.Status, parked.Seq)
+	}
+	if n := r.count("publish") + r.count("draft"); n != 0 {
+		t.Errorf("a refused answer still routed somewhere: %d downstream runs, want 0", n)
+	}
+}
+
+// askingRunner is a parkRunner that also declares the choices its park
+// offers, which is what lets Approve refuse one it never offered.
+type askingRunner struct {
+	parkRunner
+	routes []string
+}
+
+func (a askingRunner) AskRoutes(n *Node) []string { return a.routes }
+
+// Clause 2 of the Approve guard for a parked Runner: the Runner says what
+// it offers through Asker, and a route outside that is refused where it is
+// chosen rather than one step later inside Resume, which is what lets the
+// Runner drop its own check.
+func TestApproveRefusesARouteAParkedRunnerDoesNotOffer(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: guarded
+nodes:
+  guarded: { kind: tool, tool: risky }
+`
+	var resumed int
+	run := askingRunner{
+		parkRunner: parkRunner{
+			run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+				return Result{Park: true}, nil
+			},
+			resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+				resumed++
+				return Result{}, nil
+			},
+		},
+		routes: []string{"approve", "deny"},
+	}
+
+	e, cp := newExec(t, def, run)
+	ctx := context.Background()
+
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != StatusAwaitingApproval {
+		t.Fatalf("status = %v, want awaiting_approval", parked.Status)
+	}
+
+	_, err = e.Approve(ctx, "t1", parked.Seq, "maybe", nil)
+	if err == nil {
+		t.Fatal("a route the runner never offered was accepted, so Resume would have had to check it again")
+	}
+	if !strings.Contains(err.Error(), `"approve"`) || !strings.Contains(err.Error(), `"deny"`) {
+		t.Errorf("error should name the choices the runner offers, got: %v", err)
+	}
+
+	still, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if still.Seq != parked.Seq || still.Status != StatusAwaitingApproval || still.Answer != nil {
+		t.Errorf("the refusal changed the thread: at checkpoint %d as %v with answer %v, want still parked at %d with none",
+			still.Seq, still.Status, still.Answer, parked.Seq)
+	}
+	if _, err := e.Run(ctx, "t1"); err != nil {
+		t.Fatalf("Run while still parked: %v", err)
+	}
+	if resumed != 0 {
+		t.Errorf("Resume ran %d times on a refused answer, want 0", resumed)
+	}
+}
+
 func TestApproveRejectsARunThatIsNotWaiting(t *testing.T) {
 	r := newRunner()
 	e, _ := newExec(t, linearGraph, r)

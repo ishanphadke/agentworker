@@ -772,7 +772,8 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 // route is the label the person chose. A review step that can send work
 // back offers more than one, and there is no sensible default between
 // "approved" and "rework", so the caller has to say. It may be empty when
-// the node has a single way out, which covers a plain acknowledgement.
+// the node has a single way out, which covers a plain acknowledgement. One
+// the node does not offer is refused (see checkRoute).
 //
 // writes are any values the person supplied, and may be empty.
 //
@@ -807,6 +808,9 @@ func (e *Executor) Approve(ctx context.Context, threadID string, at int, route s
 	n, ok := e.Graph.Node(cur.Node)
 	if !ok {
 		return nil, fmt.Errorf("approving thread %q: node %q no longer exists in the graph", threadID, cur.Node)
+	}
+	if err := e.checkRoute(cur, n, route); err != nil {
+		return nil, err
 	}
 
 	if n.Kind != KindHuman {
@@ -865,6 +869,44 @@ func checkStale(cur *Checkpoint, at int) error {
 	}
 	return fmt.Errorf("answer for thread %q is stale: it was given at checkpoint %d and the thread is now at %d",
 		cur.ThreadID, at, cur.Seq)
+}
+
+// checkRoute is what Approve asks next, once checkStale has shown the
+// answer is to the question the thread is parked on now: route has to be
+// one of the choices that question offered. For a human node those are
+// n.Routes. For any other parked kind they are whatever the Runner
+// declares through Asker, and a Runner that declares nothing leaves the
+// route to its own Resume, which is then the only thing that can judge it.
+//
+// The choices are read off the current node, which is why this cannot come
+// before checkStale: a stale answer makes them choices the person was
+// never shown. Refusing here, at the moment of choosing and naming what
+// was offered, is what lets a Runner drop its own check at resume, one
+// step later and with a worse error.
+//
+// An empty route stands for the one way out of a node that has at most
+// one, the plain acknowledgement Approve allows.
+func (e *Executor) checkRoute(cur *Checkpoint, n *Node, route string) error {
+	offered := n.Routes
+	if n.Kind != KindHuman {
+		asker, ok := e.Runner.(Asker)
+		if !ok {
+			return nil
+		}
+		if offered = asker.AskRoutes(n); offered == nil {
+			return nil
+		}
+	}
+	if route == "" && len(offered) <= 1 {
+		return nil
+	}
+	for _, o := range offered {
+		if o == route {
+			return nil
+		}
+	}
+	return fmt.Errorf("answer for thread %q chose route %q, which node %q does not offer: the choices are %q",
+		cur.ThreadID, route, n.ID, offered)
 }
 
 func cloneAttempts(in map[string]int) map[string]int {
