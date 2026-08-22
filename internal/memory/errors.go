@@ -36,7 +36,10 @@ func (e *AlreadySupersededError) Error() string {
 }
 
 // ConflictKey names one row two branches edited incompatibly. Table is
-// "blocks" or "records". Key is the block label or the record id.
+// the table that conflicted and Key is that row's primary key rendered as
+// text: the block label, the record id, and so on. A composite key joins
+// its parts with a comma. Key is empty only for a conflict on a table
+// with no primary key, and every table in the store's schema has one.
 type ConflictKey struct {
 	Table string
 	Key   string

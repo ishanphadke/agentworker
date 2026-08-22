@@ -215,19 +215,13 @@ func harvestConflicts(ctx context.Context, conn *sql.Conn, run Run) error {
 	}
 	mc := &MergeConflictError{Group: run.Group, Branch: run.Branch}
 	for _, table := range tables {
-		var q string
-		switch table {
-		case "blocks":
-			q = "SELECT coalesce(our_label, their_label, base_label) FROM dolt_conflicts_blocks"
-		case "records":
-			q = "SELECT coalesce(our_id, their_id, base_id) FROM dolt_conflicts_records"
-		default:
-			mc.Keys = append(mc.Keys, ConflictKey{Table: table})
-			continue
-		}
-		keys, err := queryStrings(ctx, conn, q)
+		keys, err := conflictKeys(ctx, conn, table)
 		if err != nil {
 			return err
+		}
+		if len(keys) == 0 {
+			mc.Keys = append(mc.Keys, ConflictKey{Table: table})
+			continue
 		}
 		for _, k := range keys {
 			mc.Keys = append(mc.Keys, ConflictKey{Table: table, Key: k})
@@ -243,6 +237,51 @@ func harvestConflicts(ctx context.Context, conn *sql.Conn, run Run) error {
 		return mc.Keys[i].Key < mc.Keys[j].Key
 	})
 	return mc
+}
+
+// conflictKeys reads the colliding rows out of table's conflict table and
+// renders each one's primary key. The key columns are derived from the
+// table itself rather than listed per table here, so a table added to the
+// schema later reports a usable key without an edit in this file.
+//
+// Dolt gives every base column three copies in dolt_conflicts_<table>,
+// prefixed our_, their_, and base_, and a row added on one side only
+// leaves the other copies NULL, hence the coalesce. The cast is what
+// makes a non-string key column render, and a composite key joins its
+// parts with a comma. A table with no primary key yields no key columns
+// and so no keys, which is the one case that still leaves the caller with
+// nothing but a table name.
+func conflictKeys(ctx context.Context, conn *sql.Conn, table string) ([]string, error) {
+	cols, err := primaryKeyColumns(ctx, conn, table)
+	if err != nil {
+		return nil, fmt.Errorf("reading key columns of %s: %w", table, err)
+	}
+	if len(cols) == 0 {
+		return nil, nil
+	}
+	parts := make([]string, len(cols))
+	for i, col := range cols {
+		parts[i] = fmt.Sprintf(
+			"coalesce(cast(`our_%[1]s` AS char), cast(`their_%[1]s` AS char), cast(`base_%[1]s` AS char), '')",
+			col)
+	}
+	q := "SELECT concat_ws(',', " + strings.Join(parts, ", ") +
+		") FROM `dolt_conflicts_" + table + "`"
+	keys, err := queryStrings(ctx, conn, q)
+	if err != nil {
+		return nil, fmt.Errorf("reading conflicts on %s: %w", table, err)
+	}
+	return keys, nil
+}
+
+// primaryKeyColumns names table's primary key columns in key order on the
+// branch conn is pinned to. DATABASE() is the revision-qualified name of
+// that branch, so this reads the schema the merge actually conflicted on.
+func primaryKeyColumns(ctx context.Context, conn *sql.Conn, table string) ([]string, error) {
+	return queryStrings(ctx, conn,
+		"SELECT column_name FROM information_schema.statistics"+
+			" WHERE table_schema = DATABASE() AND table_name = ? AND index_name = 'PRIMARY'"+
+			" ORDER BY seq_in_index", table)
 }
 
 // Discard deletes run's branch and everything it committed, which is how
@@ -395,8 +434,8 @@ func branchExists(ctx context.Context, conn *sql.Conn, name string) (bool, error
 	return n > 0, nil
 }
 
-func queryStrings(ctx context.Context, conn *sql.Conn, q string) ([]string, error) {
-	rows, err := conn.QueryContext(ctx, q)
+func queryStrings(ctx context.Context, conn *sql.Conn, q string, args ...any) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
