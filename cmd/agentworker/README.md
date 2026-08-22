@@ -8,14 +8,28 @@ What works today:
 - **`agentworker agent validate <path>`** loads a definition the way `agent run` does (parse, inline subgraphs, validate) and then checks it against the same registry `agent run` would dispatch to, so a graph that validates is a graph that will run. An `fn` no builtin implements is a warning and the file still counts as valid. A capability that exists being used wrongly is an error and exits 1.
 - **`agentworker agent list <definition>`** shows every thread waiting for a person, one block per thread in the same shape a run prints when it parks. It takes the definition because a checkpoint does not record which graph wrote it, so resolving a waiting thread's prompt and routes needs the graph in hand. A thread parked on a node the definition no longer has is still listed, with a note. An empty inbox says so and exits 0. Documented below.
 - **`agentworker agent resume <definition> <thread> <route>`** answers a parked thread and continues it through the same run loop `agent run` uses. `--at` defaults to the thread's latest checkpoint and is accepted explicitly so a stale callback is refused, `--set` supplies the values a human node takes, and `--grant` also allows the exact surface on this thread from then on. Documented below.
+- **`agentworker init`** creates `~/.agentworker/` and writes a starter `permissions.yaml`, a starter `models.yaml`, and a copy of `agents/hello-world.yaml`, never overwriting a file that is already there. Documented below.
 
 Not yet, and each prints "not implemented yet" rather than pretending:
 
-- **`agentworker init`**: creating `~/.agentworker/` with a config and a starter agent, detecting a local Ollama at `localhost:11434`, and reporting honestly what the model it finds can do (tool calling? structured output?).
 - **`agentworker chat`**: an interactive session with an agent, no daemon required.
 - **`agentworker up`**: the worker daemon (scheduler, HTTP server, dashboard), the mode where agentworker is a persistent worker rather than a chatbot. Neither `internal/scheduler` nor `internal/server` has code yet.
 
 This package does wiring only: flag parsing, config loading, and constructing the objects defined in `internal/`. No business logic lives here.
+
+## `init`
+
+```
+agentworker init [--home DIR]
+```
+
+Creates the home directory `agent run` keeps its state in (`~/.agentworker/`, or `--home`) and writes three starters into it. A file that is already there is left alone and reported as kept, so running `init` again on a configured machine changes nothing and exits 0. Refusing to clobber is the point: `permissions.yaml` is what every run on the machine may do, and a second `init` that rewrote it would silently widen or narrow that.
+
+- **`permissions.yaml`**: the rules file `agent run` reads, with `deny:`, `ask:` and `allow:` present and empty, and a comment explaining the grouping, the fail-closed default (no rules means every call is an ask), and where a first rule goes. It reads back through the same `permissions.ParseRuleSet` path a run takes, and an empty rule set is a valid one.
+- **`models.yaml`**: the `aliases:` table `agent run` and `agent validate` read, mapping `fast`, `smart` and `embed` to the models installed here, as a commented template to fill in.
+- **`agents/hello-world.yaml`**: a copy of the shipped sample, the definition the repository documents and tests end to end, and `init` prints the `agent run` line that tries it. It is `hello-world.yaml` and not `example.yaml` on purpose: `example.yaml` reaches for capabilities nothing implements yet and does not load (agentworker-98s), and a starter that does not run is worse than none.
+
+Exit codes: `0` the home is ready, `1` it could not be created or a starter could not be written, `2` the command line was wrong.
 
 ## `agent run`
 
