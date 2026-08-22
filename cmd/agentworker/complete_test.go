@@ -217,7 +217,7 @@ func TestAgentRunParkPreservesMemoryAndCompletionAfterApproveMergesIt(t *testing
 		t.Fatalf("opening the span store: %v", err)
 	}
 	t.Cleanup(func() { rec.Close() })
-	reg, err := newRegistry(permissions.RuleSet{}, rec, "", s, nil)
+	reg, err := newRegistry(permissions.RuleSet{}, rec, "", s)
 	if err != nil {
 		t.Fatalf("newRegistry: %v", err)
 	}

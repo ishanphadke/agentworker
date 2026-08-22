@@ -15,13 +15,19 @@ Pure throughout: no I/O, no clock, no state. A function from a `RuleSet` and a `
 - **Grants belong to the caller**: "approve for this session" is a session-scoped rule layered into the `RuleSet` before evaluation, never state held here.
 - **Everything fails closed**: the zero value of `Verdict` is deny, and a hook that errors denies.
 
+## Hooks: a contract nothing executes yet
+
+`hook.go` declares `Hook`, `HookOutcome`, and `HookResult`, and **nothing runs them**. The tools layer has arrived, and `ToolRunner.Run` in `internal/tools` calls `Evaluate` directly with no hook step in front of it. `Evaluate` itself consults no hooks either. A hook implemented today fires nowhere, so do not design a safety control on top of it: a policy that has to hold now belongs in rules.
+
+The contract is kept so that implementations written now and the dispatch pipeline that eventually runs them agree from day one. Hooks run before rules, `HookDeny` is final, `HookApprove` never overrides a matching deny or ask rule, `HookRewrite` substitutes the call before rules run, and a hook that errors denies. Whether to wire hooks into dispatch or remove them waits on a real caller (agentworker-8of).
+
 ## Files
 
 - **`permissions.go`** — `Verdict`, `Rule`, `RuleSet`, `ToolCall`, and `Decision` (verdict plus the causing rule and a human-readable reason for the approvals UI).
 - **`match.go`** — the pattern matcher.
 - **`parse.go`** — `ParseRule` and `ParseRuleSet`; the deny/ask/allow grouping mirrors agent YAML, and every invalid rule is reported at once rather than one per attempt.
 - **`engine.go`** — `Evaluate` and `VisibleTools`.
-- **`hook.go`** — the `Hook` interface. Contract only in this milestone; execution machinery arrives with the tools layer. Hooks run before rules, `HookDeny` is final, and `HookApprove` never overrides a matching deny or ask rule.
+- **`hook.go`** — the `Hook` interface and its outcomes. Declared and not executed by anything: see the Hooks section above before building on it.
 
 ## Contracts other packages depend on
 
