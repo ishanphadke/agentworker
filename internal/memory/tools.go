@@ -386,6 +386,22 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 // commits to a store-local failure, and a replay heals even that, since
 // it writes the vector again over the record the dead attempt left bare.
 //
+// Routing the node's error is not a degradation mode, and nothing here
+// offers one. With an error route on the node, both failures end in a
+// run that exits successfully and reports nothing:
+//
+//   - An unreachable embedder leaves no record at all. That is a
+//     silently dropped write, not a keyword-only one.
+//   - A dimension mismatch merges a bare record the vector tier can
+//     never see, which is the half-embedded corpus the ordering above
+//     exists to prevent.
+//
+// The receipt channel is empty in both cases, so the graph cannot learn
+// what landed, and an error route carries no type, so it cannot tell the
+// two apart either. A real degradation mode needs a query for records
+// with no vector before it can exist at all, tracked as
+// agentworker-78h.
+//
 // The result carries the later of the two commits, so the receipt still
 // names a commit whose state holds the whole write. Two no-ops report a
 // no-op, which is what replaying a write that fully landed produces.

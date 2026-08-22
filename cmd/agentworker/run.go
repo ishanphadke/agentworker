@@ -400,7 +400,7 @@ func recordEmbedder(ctx context.Context, modelURL string, aliases models.Aliases
 		return nil, nil
 	}
 	model, _ := aliases.Resolve(idx.Model)
-	return modelEmbedder{client: models.NewEmbedder(modelURL), model: model}, nil
+	return modelEmbedder{client: models.NewEmbedder(modelURL), index: idx, model: model}, nil
 }
 
 // modelEmbedder adapts the model layer's embeddings client to the
@@ -408,17 +408,68 @@ func recordEmbedder(ctx context.Context, modelURL string, aliases models.Aliases
 // adapter that interface's doc anticipates: the client is told which
 // model to send and answers with a batch result, and one embedded text
 // yields exactly one vector.
+//
+// index is the identity the vector has to be comparable to, and model is
+// the concrete model that identity resolves to on this machine, which is
+// what actually goes on the wire.
 type modelEmbedder struct {
 	client *models.Embedder
+	index  memory.EmbeddingIndex
 	model  string
 }
 
+// Embed returns the vector for text, or refuses when the server says it
+// embedded with a model other than the one the index is built on.
+//
+// The check exists because the request's model field is a request. Local
+// servers that hold one model resident answer with that model whatever
+// was asked for, so without this a second embedding model at the same
+// dimension silently fills one index with vectors that are not comparable
+// to each other. PutRecordEmbedding guards the dimension, which catches
+// nothing here: the failure this prevents is two models that agree on
+// dimension and disagree on everything else, and it leaves recall
+// returning confident nonsense rather than the silence the design is
+// built to avoid.
 func (m modelEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
 	res, err := m.client.Embed(ctx, m.model, text)
 	if err != nil {
 		return nil, err
 	}
+	if !sameModel(m.model, res.Model) {
+		return nil, fmt.Errorf("the embedding index %s/%d resolves to model %q, but the server embedded with %q: "+
+			"point --model-url at a server running %[3]q, or re-index the store onto the model it does run",
+			m.index.Model, m.index.Dimension, m.model, res.Model)
+	}
 	return res.Vectors[0], nil
+}
+
+// sameModel reports whether the model a server says it embedded with is
+// the model that was asked for. The comparison is deliberately narrower
+// than string equality in exactly two places, because a check that fails
+// on an ordinary server is worse than no check at all.
+//
+// Case is ignored: no two distinct models differ only by case, so folding
+// it can never hide a real mismatch.
+//
+// A bare name matches that name tagged "latest", in either direction,
+// because "latest" is the tag a bare name already means on the
+// Ollama-style registries these servers borrow their naming from. Any
+// other tag names a specific version, so a disagreement there is a real
+// disagreement and fails.
+//
+// Nothing broader is tolerated. A server that answers a short name with a
+// file path or a repository id cannot be told apart from one that loaded
+// something else entirely, and guessing in the user's favour there is
+// exactly what puts incomparable vectors in one index.
+func sameModel(want, got string) bool {
+	return normalizeModel(want) == normalizeModel(got)
+}
+
+// normalizeModel puts a model name in the form sameModel compares: case
+// folded, and with a trailing ":latest" dropped so a bare name and an
+// explicitly default-tagged one agree. Other tags are kept.
+func normalizeModel(name string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ":latest")
 }
 
 // keywordSearcher adapts the store's keyword search to the Searcher
