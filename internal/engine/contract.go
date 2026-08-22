@@ -67,6 +67,24 @@ type Contract interface {
 	Writes(n *Node) map[string]WriteKind
 }
 
+// Describer answers the question Contract cannot: whether the Runner has
+// an implementation that can describe a node's kind at all.
+//
+// Contract's methods return one nil for two silences a dispatching Runner
+// can tell apart: a backend that describes its kind was asked about a
+// capability it does not have, and a kind whose backend declares no
+// Contract, or has no backend yet. The first is worth a warning, because
+// the definition names something nobody has written. The second says
+// nothing about the definition, only about the state of the runners, and
+// warning on it would tag every human node in every graph. Optional and
+// checked by type assertion, the way Contract itself is. A Runner without
+// it is taken to describe everything, which is right for the single-kind
+// Contract a test hands in directly, and Registry implements it so a full
+// dispatch table stays silent about the kinds no backend describes.
+type Describer interface {
+	Describes(n *Node) bool
+}
+
 // Severity separates a problem the author can fix from one they may not be
 // able to yet.
 type Severity int
@@ -128,6 +146,7 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 	if !ok || g == nil {
 		return nil
 	}
+	describer, _ := r.(Describer)
 
 	var out []Diagnostic
 	add := func(s Severity, id, format string, args ...any) {
@@ -139,12 +158,12 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 
 		required, writes := c.RequiredArgs(n), c.Writes(n)
 		if required == nil && writes == nil {
-			// Only a function node says this out loud. Nothing in this
-			// build declares a contract for a model, tool or agent node,
-			// so warning on each of those would report the state of the
-			// runners rather than anything about the graph, and would
-			// bury the fn warnings an author can act on.
-			if n.Kind == KindFunction {
+			// Any kind the runner describes says this out loud, whatever
+			// the kind is. A kind it does not describe is skipped in
+			// silence: that nil reports the state of the runners rather
+			// than anything about the graph, and would bury the warnings
+			// an author can act on. See Describer.
+			if describer == nil || describer.Describes(n) {
 				add(Warning, n.ID, "calls %q, which no registered runner implements, so how it is called cannot be checked", nodeCapability(n))
 			}
 			continue
