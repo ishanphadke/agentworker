@@ -1,0 +1,183 @@
+# Turns a document into embedded, searchable archival memory.
+#
+# Referenced as "source: builtin:ingest". Nothing here is special to the
+# engine: it is an ordinary subgraph definition this build ships, and the
+# composition root's resolver serves it before falling through to disk.
+# Every step inlines, so each one is checkpointed, permission-gated and
+# spanned on its own. A 200-page ingestion that dies on page 150 resumes
+# from page 150, and every memory write raises its own update_memory
+# permission surface.
+#
+# What the run leaves behind: one archival record per chunk, each carrying
+# the key parts a model pulled out of that chunk, and each embedded at
+# write time when the composition root wired an embedder. The document
+# itself never travels onward. The only thing this subgraph hands its
+# parent is a short digest.
+#
+# The parent has to supply three things:
+#
+#   inputs:
+#     ingest_document: <a string channel holding the document to read>
+#     ingest_group:    <a string channel holding the memory group to write>
+#   outputs:
+#     ingest_digest:   <a string channel to receive the digest>
+#
+# and it has to declare, verbatim, the channels this pipeline works
+# through:
+#
+#   ingest_text:       string
+#   ingest_chunks:     { type: array }
+#   ingest_tier:       string
+#   ingest_cursor:     { type: integer, reducer: add }
+#   ingest_chunk:      string
+#   ingest_extraction: string
+#   ingest_summaries:  { type: array, reducer: append }
+#   memory_write:      object
+#
+# That last list is a real cost and it is not by design. Inlining builds
+# the pasted graph from the parent's channels alone, so a subgraph has no
+# private state to hide these in (agentworker-jws), and a builtin's write
+# keys are hardcoded Go strings that renaming cannot reach, so they cannot
+# be mapped away either. The "ingest_" prefix is there to keep names the
+# parent never chose from colliding with its own. When jws is fixed these
+# eight lines go away and nothing else here changes.
+#
+# Two things this subgraph does not ship and expects from the
+# installation:
+#
+#   - A tool named "document_extract", taking a "document" argument and
+#     writing the channel "ingest_text". Extraction is format work, so it
+#     is an ordinary tool rather than anything this pipeline owns. The
+#     channel name is fixed for the same reason the list above is.
+#   - An embedder wired into update_memory. Without one the records land
+#     with no vectors, the run still succeeds, and nothing afterwards can
+#     find them to fix (agentworker-78h). Establish the store's embedding
+#     index before ingesting anything.
+#
+# Two limits worth knowing before reaching for this:
+#
+#   - One ingestion per graph. The channels above are shared, so a second
+#     node naming builtin:ingest would walk the same cursor over the same
+#     chunks. Ingest two documents in two runs.
+#   - Three super-steps per chunk, against engine.DefaultMaxSteps of 1000,
+#     so a document past roughly 330 chunks ends the run at the step
+#     ceiling rather than at its last page.
+version: v1
+name: ingest
+description: Reads a document, extracts its key parts, and stores them as embedded memory.
+
+entry: extract
+
+state:
+  ingest_document: string
+  ingest_group: string
+  ingest_text: string
+  ingest_chunks: array
+  ingest_tier: string
+  ingest_cursor: { type: integer, reducer: add }
+  ingest_chunk: string
+  ingest_extraction: string
+  ingest_summaries: { type: array, reducer: append }
+  ingest_digest: string
+  memory_write: object
+
+nodes:
+  extract:
+    kind: tool
+    tool: document_extract
+    args:
+      document: ingest_document
+    routes: [extracted]
+
+  chunk:
+    kind: function
+    fn: chunk_document
+    args:
+      text: ingest_text
+    routes: [chunked]
+
+  # The loop head. A cycle plus a counter is how the format expresses a
+  # loop, and this is the counter half: it reads the cursor, hands out the
+  # chunk at that position, and advances by one. One chunk per pass keeps
+  # every model call and every memory write in its own super-step, which
+  # is what makes them separately checkpointed and separately gated.
+  next_chunk:
+    kind: function
+    fn: next_chunk
+    args:
+      chunks: ingest_chunks
+      cursor: ingest_cursor
+    routes: [chunk, done]
+
+  # Two outputs because two different things are wanted from one call.
+  # key_parts is what becomes the record, so it goes to a replace channel
+  # the store step reads whole. summary is one line for the digest, so it
+  # accumulates on an append channel across the whole document.
+  key_parts:
+    kind: model
+    model: fast
+    inputs:
+      chunk: ingest_chunk
+    prompt: |
+      Pull the key parts out of this passage: the facts, terms, names,
+      dates and obligations someone would later want to look up. Quote or
+      paraphrase what the passage says and add nothing to it. Then write
+      one line saying what the passage is about.
+    output_schema:
+      type: object
+      properties:
+        key_parts: { type: string }
+        summary: { type: string }
+      required: [key_parts, summary]
+    outputs:
+      key_parts: ingest_extraction
+      summary: ingest_summaries
+    routes: [extracted]
+
+  # The write rides the run's memory branch, so a failed ingestion leaves
+  # the group untouched and a successful one lands its whole corpus at
+  # merge. That atomicity is inherited from the branching design, not
+  # arranged here.
+  store:
+    kind: tool
+    tool: update_memory
+    args:
+      group: ingest_group
+      tier: ingest_tier
+      content: ingest_extraction
+    routes: [stored]
+
+  # The digest, and the only thing that leaves this subgraph. It reads the
+  # per-chunk summaries rather than the document, so nothing downstream
+  # ever sees the document itself. A later agent reaches the content
+  # through read_memory, and only when it needs to.
+  summarize:
+    kind: model
+    model: fast
+    inputs:
+      summaries: ingest_summaries
+    prompt: |
+      These are one-line summaries of the passages of one document, in
+      order. Write a short digest of what the document covers, for a
+      reader deciding whether to look it up.
+    output_schema:
+      type: object
+      properties:
+        digest: { type: string }
+      required: [digest]
+    outputs:
+      digest: ingest_digest
+    routes: [ingested]
+
+edges:
+  extract:
+    extracted: chunk
+  chunk:
+    chunked: next_chunk
+  next_chunk:
+    chunk: key_parts
+    done: summarize
+  key_parts:
+    extracted: store
+  store:
+    stored: next_chunk
