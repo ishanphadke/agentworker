@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/goccy/go-yaml"
 
@@ -180,6 +181,8 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	expireStaleApprovals(ctx, checkpoints, g, stderr)
+
 	mem, err := openMemory(ctx, o)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -255,6 +258,38 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		discardRunMemory(ctx, mem, threadID, stderr)
 		return 1
 	}
+}
+
+// expireStaleApprovals runs the engine's approval sweep before the run
+// starts, so a thread parked longer than its expiry is abandoned instead
+// of waiting forever. Nothing else runs the sweep: there is no daemon
+// yet, so a CLI-only installation's own startup is the only moment a
+// parked run from an earlier invocation is looked at again. This is the
+// interim agentworker-bo2 settled on until the engine's housekeeping has
+// a scheduler (agentworker-xrs, agentworker-4c9).
+//
+// The sweep sees every thread in the store, not only this graph's, and
+// ExpireApprovals reads human-node expiry overrides from the one graph it
+// is handed. A checkpoint does not record which graph wrote it, so a
+// thread another graph parked on a human node takes the default limit
+// unless a node of the same name in this graph says otherwise. That is a
+// known gap of running the sweep from here rather than from something
+// that holds every graph.
+//
+// A failing sweep is reported and the run goes ahead: a broken store
+// surfaces again at Start if it is real, and housekeeping is not a
+// reason to refuse the work the user asked for. Quiet unless it changed
+// something.
+func expireStaleApprovals(ctx context.Context, cp engine.Checkpointer, g *engine.Graph, stderr io.Writer) {
+	expired, err := engine.ExpireApprovals(ctx, cp, g, time.Now())
+	if err != nil {
+		fmt.Fprintf(stderr, "sweeping parked threads for expired approvals: %v\n", err)
+		return
+	}
+	if len(expired) == 0 {
+		return
+	}
+	fmt.Fprintf(stderr, "abandoned parked threads past their approval expiry: %s\n", strings.Join(expired, ", "))
 }
 
 // newRegistry builds the dispatch table over the real backends, with a

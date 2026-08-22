@@ -337,8 +337,10 @@ edges:
 }
 
 // A route Approve was never told to produce (a typo, or a caller using the
-// wrong constant) fails the resumed call loudly rather than silently
-// treating it as approval or denial.
+// wrong constant) is refused by Approve itself, at the moment it is chosen,
+// rather than silently treated as approval or denial. The runner declares
+// its two choices through engine.Asker, so Approve knows them, and Resume
+// never sees anything else.
 func TestDispatchResumeRejectsAnUnrecognizedRoute(t *testing.T) {
 	reg := NewRegistry()
 	mustRegister(t, reg, Uppercase)
@@ -355,12 +357,8 @@ func TestDispatchResumeRejectsAnUnrecognizedRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if _, err := e.Approve(context.Background(), "t1", parked.Seq, "maybe", nil); err != nil {
-		t.Fatalf("Approve: %v", err)
-	}
-
-	if _, err := e.Run(context.Background(), "t1"); err == nil {
-		t.Fatal("want an error resuming with an unrecognized route")
+	if _, err := e.Approve(context.Background(), "t1", parked.Seq, "maybe", nil); err == nil {
+		t.Fatal("want Approve to refuse an unrecognized route")
 	}
 }
 
