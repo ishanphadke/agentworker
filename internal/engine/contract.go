@@ -80,7 +80,10 @@ const (
 	Warning Severity = iota
 
 	// Error is a capability that does exist being used wrongly. That is a
-	// mistake in the definition, and it will fail the run.
+	// mistake in the definition. Some fail the run outright, a missing arg
+	// for one. Others corrupt state and let the run go on, a delta or an
+	// absolute value into a reducer that cannot take it, which is the worse
+	// outcome and the reason these are errors rather than warnings.
 	Error
 )
 
