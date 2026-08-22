@@ -81,6 +81,26 @@ type Resumer interface {
 	Resume(ctx context.Context, n *Node, s *State, a Answer) (Result, error)
 }
 
+// Asker is a Runner that can park for a person's decision, and says which
+// choices that person is being offered. Declared rather than discovered at
+// park time, so Approve can validate an answer and an inbox can render the
+// choices without waiting for a park to have recorded them.
+//
+// It is optional and checked by type assertion, the way Resumer and
+// Contract are. Registry implements it by delegating to the backend
+// registered for the node's kind, which is why AskRoutes takes a *Node
+// rather than being a property of the type. A nil result says the Runner
+// declares nothing, and Approve then leaves the route to Resume.
+//
+// The vocabulary is per Runner rather than per park, so it cannot vary
+// with the question. That is right for internal/tools, which always
+// offers approve or deny. A Runner that needs "one of these three" would
+// have to carry the choices with the question instead, and nothing here
+// precludes adding that.
+type Asker interface {
+	AskRoutes(n *Node) []string
+}
+
 // ParkFor returns the Result a Runner hands back to stop the run and wait
 // for a person, carrying question as the ParkPayload the engine keeps for
 // it (see Result.ParkPayload).

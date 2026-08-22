@@ -86,6 +86,28 @@ func (r *Registry) Resume(ctx context.Context, n *Node, s *State, a Answer) (Res
 	return resumer.Resume(ctx, n, s, a)
 }
 
+// AskRoutes implements Asker by dispatching to the backend registered for
+// n.Kind, the same delegation Resume and RequiredArgs make and for the
+// same reason: which choices a parked node offers is known to the one
+// backend that parks it, and a Registry can only repeat what that backend
+// says.
+//
+// A Registry satisfies Asker whatever its backends do, so nil here means
+// the backend had nothing to say, or there is none, rather than that the
+// Registry did not ask. Approve treats that silence as a route it cannot
+// check, not as one it refuses.
+func (r *Registry) AskRoutes(n *Node) []string {
+	backend, err := r.backend(n)
+	if err != nil {
+		return nil
+	}
+	a, ok := backend.(Asker)
+	if !ok {
+		return nil
+	}
+	return a.AskRoutes(n)
+}
+
 // RequiredArgs implements Contract by dispatching to the backend
 // registered for n.Kind, the same delegation Resume does and for the same
 // reason: what a node reads is known to the one backend that runs it, and

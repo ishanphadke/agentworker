@@ -62,6 +62,7 @@ type ToolRunner struct {
 var (
 	_ engine.Runner  = (*ToolRunner)(nil)
 	_ engine.Resumer = (*ToolRunner)(nil)
+	_ engine.Asker   = (*ToolRunner)(nil)
 )
 
 // parkedAsk is what dispatch hands the engine to keep for it while a
@@ -186,15 +187,9 @@ func (tr *ToolRunner) Resume(ctx context.Context, n *engine.Node, s *engine.Stat
 		return engine.Result{}, fmt.Errorf("tools: node %q: %w", n.ID, err)
 	}
 
-	var approved bool
-	switch a.Route {
-	case RouteApprove:
-		approved = true
-	case RouteDeny:
-		approved = false
-	default:
-		return engine.Result{}, fmt.Errorf("tools: node %q resumed with route %q, want %q or %q", n.ID, a.Route, RouteApprove, RouteDeny)
-	}
+	// engine.Approve refuses every route but the two AskRoutes declares, so
+	// the only question left is whether this is the approval.
+	approved := a.Route == RouteApprove
 
 	span := observability.Span{
 		SessionID: threadID,
@@ -223,6 +218,14 @@ func (tr *ToolRunner) Resume(ctx context.Context, n *engine.Node, s *engine.Stat
 		return engine.Result{}, fmt.Errorf("tool %q: %w", tool.Name, err)
 	}
 	return engine.Result{Writes: writes}, nil
+}
+
+// AskRoutes implements engine.Asker: a parked tool node offers approve or
+// deny, whatever the tool and whatever rule matched. Declaring it is what
+// lets engine.Approve refuse any other route at the moment the person
+// chooses, so Resume never has to check again.
+func (tr *ToolRunner) AskRoutes(n *engine.Node) []string {
+	return []string{RouteApprove, RouteDeny}
 }
 
 func (tr *ToolRunner) record(ctx context.Context, span observability.Span) error {
