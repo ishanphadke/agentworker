@@ -201,7 +201,7 @@ func TestAgentRunMemoryReadSearchesRecords(t *testing.T) {
 	}
 }
 
-func TestAgentRunMemoryUpdateWritesOnRunBranchNotGroup(t *testing.T) {
+func TestAgentRunMemoryUpdateMergesIntoGroupOnSuccess(t *testing.T) {
 	home := t.TempDir()
 	memDir := t.TempDir()
 	path := write(t, "memupdate.yaml", memUpdateDef)
@@ -229,29 +229,22 @@ func TestAgentRunMemoryUpdateWritesOnRunBranchNotGroup(t *testing.T) {
 	}
 	t.Cleanup(func() { s.Close() })
 
-	runs, err := s.RunsForThread(ctx, "memwrite-1")
-	if err != nil {
-		t.Fatalf("RunsForThread: %v", err)
-	}
-	if len(runs) != 1 {
-		t.Fatalf("thread has %d run branches, want 1: the write did not fork off the group", len(runs))
-	}
-	blocks, err := s.Blocks(ctx, runs[0].Branch)
-	if err != nil {
-		t.Fatalf("Blocks(run): %v", err)
-	}
-	if len(blocks) != 1 || blocks[0].Label != "persona" || blocks[0].Content != "curious and careful" {
-		t.Errorf("run branch blocks = %v, want the persona block", blocks)
-	}
-
-	// The group did not advance: merging or discarding a run branch is
-	// run completion, agentworker-19o, and this change must not do it.
+	// The write happened on a run branch (the park test in
+	// complete_test.go observes that state directly), and completion
+	// merged it, so the group carries the block and the branch is gone.
 	groupBlocks, err := s.Blocks(ctx, "notes")
 	if err != nil {
 		t.Fatalf("Blocks(group): %v", err)
 	}
-	if len(groupBlocks) != 0 {
-		t.Errorf("group blocks = %v, want none before any completion merges the run", groupBlocks)
+	if len(groupBlocks) != 1 || groupBlocks[0].Label != "persona" || groupBlocks[0].Content != "curious and careful" {
+		t.Errorf("group blocks = %v, want the persona block merged by completion", groupBlocks)
+	}
+	runs, err := s.RunsForThread(ctx, "memwrite-1")
+	if err != nil {
+		t.Fatalf("RunsForThread: %v", err)
+	}
+	if len(runs) != 0 {
+		t.Errorf("thread still has run branches %v, want none after completion merged them", runs)
 	}
 
 	if tools := spanTools(t, home, "memwrite-1"); !slices.Contains(tools, "update_memory") {

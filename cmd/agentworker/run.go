@@ -206,10 +206,14 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
 	final, err := e.Run(ctx, threadID)
-	// Post-run memory completion, merging this thread's run branches into
-	// the group on success and discarding them on failure, is
-	// agentworker-19o and lands at this seam, where the run has ended
-	// every way it can and the store is still open.
+	// The run has now ended every way it can and the memory store is
+	// still open, so each exit below settles the thread's run branches
+	// before returning: merged into the group on success, discarded on
+	// failure, and left alone while parked, since a parked run is still
+	// alive and a later invocation resumes it. Completion reports after
+	// the run's own report, so a completion problem appends to the story
+	// and never replaces it. See mergeRunMemory and discardRunMemory for
+	// the ordering, conflict, and crash-replay decisions.
 	if err != nil {
 		// Run hands back the failed checkpoint alongside the cause, so
 		// where it stopped is reportable even though the run is over.
@@ -219,6 +223,7 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "thread %s failed\n", threadID)
 		}
 		fmt.Fprintln(stderr, err)
+		discardRunMemory(ctx, mem, threadID, stderr)
 		return 1
 	}
 
@@ -226,7 +231,7 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	case engine.StatusSucceeded:
 		fmt.Fprintf(stdout, "thread %s succeeded at checkpoint %d\n", threadID, final.Seq)
 		writeState(stdout, g, final.State)
-		return 0
+		return mergeRunMemory(ctx, mem, threadID, stderr)
 
 	case engine.StatusAwaitingApproval:
 		reportParked(stdout, g, final)
@@ -235,6 +240,7 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	default:
 		fmt.Fprintf(stderr, "thread %s ended %s at checkpoint %d\n", threadID, final.Status, final.Seq)
 		writeState(stderr, g, final.State)
+		discardRunMemory(ctx, mem, threadID, stderr)
 		return 1
 	}
 }
