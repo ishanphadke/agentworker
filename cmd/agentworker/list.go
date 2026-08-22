@@ -111,7 +111,13 @@ func writeAsk(w io.Writer, g *engine.Graph, a engine.PendingAsk) {
 	kind := "unknown"
 	note := a.Note
 	if n, found := g.Node(a.Node); !found {
-		note = "this node is not in the given definition, so only what the checkpoint recorded is shown"
+		// Both reasons can hold at once, and for two unrelated graphs
+		// sharing a store both usually do. The engine's note is the one
+		// that explains it, since it names the graph the thread belongs
+		// to, so a missing node only speaks when nothing else has.
+		if note == "" {
+			note = "this node is not in the given definition, so only what the checkpoint recorded is shown"
+		}
 	} else if note == "" {
 		kind = n.Kind.String()
 		if n.Kind == engine.KindTool && n.Tool != nil {
