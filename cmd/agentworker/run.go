@@ -286,13 +286,11 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 // interim agentworker-bo2 settled on until the engine's housekeeping has
 // a scheduler (agentworker-xrs, agentworker-4c9).
 //
-// The sweep sees every thread in the store, not only this graph's, and
-// ExpireApprovals reads human-node expiry overrides from the one graph it
-// is handed. A checkpoint does not record which graph wrote it, so a
-// thread another graph parked on a human node takes the default limit
-// unless a node of the same name in this graph says otherwise. That is a
-// known gap of running the sweep from here rather than from something
-// that holds every graph.
+// The sweep judges only this graph's threads. A checkpoint records which
+// graph wrote it, and ExpireApprovals leaves another graph's thread alone
+// rather than read its limit off this graph's nodes or guess the default,
+// so a thread parked under a definition that is never run again waits
+// until something that holds every graph runs the sweep.
 //
 // A failing sweep is reported and the run goes ahead: a broken store
 // surfaces again at Start if it is real, and housekeeping is not a

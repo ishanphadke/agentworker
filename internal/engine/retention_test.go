@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -402,6 +403,90 @@ func TestExpireApprovalsIgnoresRunsThatAreNotWaiting(t *testing.T) {
 	}
 }
 
+// otherGraph is a different definition run against the same store. Its
+// human nodes are named like reviewGraph's standing step and inboxGraph's
+// review step, with no expiry override and other prompts and routes, which
+// is the collision a sweep or an inbox reading the wrong graph would be
+// fooled by.
+const otherGraph = `
+version: v1
+name: other
+entry: draft
+nodes:
+  draft: { kind: function, fn: write, routes: [standing, ship] }
+  weekly: { kind: human, prompt: Still fine? }
+  review: { kind: human, prompt: Merge it?, routes: [merge, hold] }
+  done: { kind: function, fn: noop }
+edges:
+  draft:
+    standing: weekly
+    ship: review
+  review:
+    merge: done
+    hold: done
+`
+
+// The bead's reproduction: graph A parks on a review step set to never,
+// and a later run of graph B against the same store sweeps. B's graph
+// has a node by that name with no override, so a sweep that read the
+// override through B would take the default and abandon A's standing
+// review. A thread another graph wrote is not B's to judge at all, by
+// fingerprint, so B's sweep leaves it alone: A's own sweep knows its
+// limits, and a thread past the default under A is left for A too rather
+// than given a limit its own graph may not have set.
+func TestExpireApprovalsLeavesAnotherGraphsThreadsAlone(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	a := mustGraph(t, reviewGraph)
+	b := mustGraph(t, otherGraph)
+	longAgo := time.Now().Add(-100 * 24 * time.Hour)
+
+	save(t, cp, &Checkpoint{ThreadID: "standing", Status: StatusAwaitingApproval, Node: "weekly", GraphName: a.Name, Fingerprint: a.Fingerprint()}, longAgo)
+	save(t, cp, &Checkpoint{ThreadID: "routine", Status: StatusAwaitingApproval, Node: "quick", GraphName: a.Name, Fingerprint: a.Fingerprint()}, longAgo)
+
+	expired, err := ExpireApprovals(ctx, cp, b, time.Now())
+	if err != nil {
+		t.Fatalf("ExpireApprovals: %v", err)
+	}
+	if len(expired) != 0 {
+		t.Errorf("a sweep under graph %q expired %v, want another graph's threads left alone", b.Name, expired)
+	}
+	for _, id := range []string{"standing", "routine"} {
+		latest, _ := cp.Latest(ctx, id)
+		if latest.Status != StatusAwaitingApproval {
+			t.Errorf("thread %s parked under %q is %v after a sweep under %q, want it still awaiting_approval", id, a.Name, latest.Status, b.Name)
+		}
+	}
+}
+
+// The mirror: the same threads swept by the graph that wrote them. The
+// standing review survives on its own override and the routine ask past
+// the default is abandoned, so leaving another graph's threads alone has
+// not switched the sweep off.
+func TestExpireApprovalsStillJudgesItsOwnGraphsThreads(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	a := mustGraph(t, reviewGraph)
+	longAgo := time.Now().Add(-100 * 24 * time.Hour)
+
+	save(t, cp, &Checkpoint{ThreadID: "standing", Status: StatusAwaitingApproval, Node: "weekly", GraphName: a.Name, Fingerprint: a.Fingerprint()}, longAgo)
+	save(t, cp, &Checkpoint{ThreadID: "routine", Status: StatusAwaitingApproval, Node: "quick", GraphName: a.Name, Fingerprint: a.Fingerprint()}, longAgo)
+
+	expired, err := ExpireApprovals(ctx, cp, a, time.Now())
+	if err != nil {
+		t.Fatalf("ExpireApprovals: %v", err)
+	}
+	if len(expired) != 1 || expired[0] != "routine" {
+		t.Fatalf("expired = %v, want [routine]", expired)
+	}
+	if latest, _ := cp.Latest(ctx, "standing"); latest.Status != StatusAwaitingApproval {
+		t.Errorf("standing review is %v after its own graph's sweep, want it kept on its never override", latest.Status)
+	}
+	if latest, _ := cp.Latest(ctx, "routine"); latest.Status != StatusApprovalAbandoned {
+		t.Errorf("routine ask is %v after its own graph's sweep, want approval_abandoned", latest.Status)
+	}
+}
+
 // inboxGraph has both ways a run stops for a person: a human node the
 // author placed, with its own prompt, routes and expiry, and a tool node
 // that parks from inside its Runner on a permission ask.
@@ -540,6 +625,45 @@ func TestPendingExpiryAgreesWithTheSweep(t *testing.T) {
 	}
 	if _, listed := got["stale"]; listed {
 		t.Error("an ask past its expiry is still listed, and the sweep is about to abandon it")
+	}
+}
+
+// A thread another graph parked is still waiting on a person, so the
+// inbox lists it, but its kind, prompt, routes and expiry live on that
+// graph's definition, not the one in hand: a node here by the same name is
+// a different node, and describing the thread by it would offer choices
+// the run was never given. It carries what the checkpoint alone knows, the
+// graph's name among it, and a note saying why that is all. It is listed
+// however long it has waited, since the sweep under this graph leaves it
+// alone and only its own graph can say when it expires.
+func TestPendingListsAnotherGraphsThreadByWhatTheCheckpointKnows(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	a := mustGraph(t, inboxGraph)
+	b := mustGraph(t, otherGraph)
+	now := time.Now()
+
+	parked := save(t, cp, &Checkpoint{ThreadID: "h", Status: StatusAwaitingApproval, Node: "review", GraphName: a.Name, Fingerprint: a.Fingerprint()}, now.Add(-100*24*time.Hour))
+
+	asks, err := Pending(ctx, cp, b, nil, now)
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	if len(asks) != 1 {
+		t.Fatalf("Pending under %q returned %d asks, want the one thread %q parked:\n%+v", b.Name, len(asks), a.Name, asks)
+	}
+	got := asks[0]
+	if got.ThreadID != "h" || got.Seq != parked.Seq || got.Node != "review" || got.Graph != a.Name {
+		t.Errorf("ask = %+v, want thread h at seq %d on review, parked by graph %q", got, parked.Seq, a.Name)
+	}
+	if got.Kind != KindInvalid || got.Prompt != "" || got.Routes != nil {
+		t.Errorf("ask = %+v, want no kind, prompt or routes: the graph in hand cannot say, and its own review node is a different one", got)
+	}
+	if !got.Expires.IsZero() {
+		t.Errorf("Expires = %v, want zero: only the graph that parked it knows its limit", got.Expires)
+	}
+	if got.Note == "" || !strings.Contains(got.Note, a.Name) {
+		t.Errorf("Note = %q, want a note naming graph %q as the one that parked the thread", got.Note, a.Name)
 	}
 }
 
