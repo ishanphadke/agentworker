@@ -224,6 +224,61 @@ func useBranch(ctx context.Context, conn *sql.Conn, ref string) error {
 	return nil
 }
 
+// withConn runs fn with the store lock held on a connection checked out
+// for just this operation. It is the plumbing under withDB, withRef, and
+// withWrite, and nothing else calls it: the driver discards sessions
+// between pool checkouts, so a fresh connection has no database
+// selected, and an operation built directly on withConn could forget the
+// re-select and silently read whatever branch the pool last had. The
+// wrappers each re-select before fn runs, which is what makes them the
+// safe entry points.
+func (s *Store) withConn(ctx context.Context, fn func(conn *sql.Conn) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return fn(conn)
+}
+
+// withDB runs fn on a connection with the memory database selected at
+// its default branch. It serves the branch-set and identity-wide
+// operations: creating, forking, merging, discarding, and listing
+// branches, and reading or migrating the embedding identity. Single-ref
+// data access uses withRef instead. The split is intent, not plumbing:
+// which helper a method calls records whether it works on the branch set
+// or on one ref's data.
+func (s *Store) withDB(ctx context.Context, fn func(conn *sql.Conn) error) error {
+	return s.withConn(ctx, func(conn *sql.Conn) error {
+		if err := useDB(ctx, conn); err != nil {
+			return err
+		}
+		return fn(conn)
+	})
+}
+
+// withRef runs fn on a connection pinned to ref, which is a group name
+// or a run branch. It serves single-ref data access: the reads and
+// searches that touch exactly one branch's data. Branch-set and
+// identity-wide operations use withDB instead, and writes go through
+// withWrite for the reset hygiene every mutation needs.
+func (s *Store) withRef(ctx context.Context, ref string, fn func(conn *sql.Conn) error) error {
+	return s.withConn(ctx, func(conn *sql.Conn) error {
+		if err := useBranch(ctx, conn, ref); err != nil {
+			return err
+		}
+		return fn(conn)
+	})
+}
+
+// placeholders renders n comma-separated "?" marks for an IN clause.
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
 var (
 	groupRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	labelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)

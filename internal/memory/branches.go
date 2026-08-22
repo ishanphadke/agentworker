@@ -42,28 +42,19 @@ func (s *Store) CreateGroup(ctx context.Context, group string) error {
 	if err := validateGroup(group); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := useDB(ctx, conn); err != nil {
-		return err
-	}
-	exists, err := branchExists(ctx, conn, group)
-	if err != nil {
-		return err
-	}
-	if exists {
+	return s.withDB(ctx, func(conn *sql.Conn) error {
+		exists, err := branchExists(ctx, conn, group)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH(?, 'main')", group); err != nil {
+			return fmt.Errorf("creating group %s: %w", group, err)
+		}
 		return nil
-	}
-	if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH(?, 'main')", group); err != nil {
-		return fmt.Errorf("creating group %s: %w", group, err)
-	}
-	return nil
+	})
 }
 
 // Fork creates the run branch for thread off group's current head and
@@ -79,33 +70,28 @@ func (s *Store) Fork(ctx context.Context, group, thread string) (Run, error) {
 	}
 	run := Run{Group: group, Thread: thread, Branch: runBranchName(group, thread)}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
+	err := s.withDB(ctx, func(conn *sql.Conn) error {
+		groupExists, err := branchExists(ctx, conn, group)
+		if err != nil {
+			return err
+		}
+		if !groupExists {
+			return fmt.Errorf("unknown memory group %q", group)
+		}
+		exists, err := branchExists(ctx, conn, run.Branch)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH(?, ?)", run.Branch, group); err != nil {
+			return fmt.Errorf("forking %s off %s: %w", run.Branch, group, err)
+		}
+		return nil
+	})
 	if err != nil {
 		return Run{}, err
-	}
-	defer conn.Close()
-	if err := useDB(ctx, conn); err != nil {
-		return Run{}, err
-	}
-	groupExists, err := branchExists(ctx, conn, group)
-	if err != nil {
-		return Run{}, err
-	}
-	if !groupExists {
-		return Run{}, fmt.Errorf("unknown memory group %q", group)
-	}
-	exists, err := branchExists(ctx, conn, run.Branch)
-	if err != nil {
-		return Run{}, err
-	}
-	if exists {
-		return run, nil
-	}
-	if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH(?, ?)", run.Branch, group); err != nil {
-		return Run{}, fmt.Errorf("forking %s off %s: %w", run.Branch, group, err)
 	}
 	return run, nil
 }
@@ -127,58 +113,49 @@ func (s *Store) Merge(ctx context.Context, run Run) error {
 	}
 	run.Branch = branch
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := useDB(ctx, conn); err != nil {
-		return err
-	}
-	// The merge commit, the index rebuild, and the branch delete below are
-	// separate statements, so a crash can land between them and a
-	// completion root then replays the whole Merge. An absent run branch
-	// means the run was merged already or never forked, and either way
-	// there is nothing left to carry, so the replay no-ops here exactly
-	// like Discard does for the same state.
-	exists, err := branchExists(ctx, conn, branch)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return nil
-	}
-	if err := useBranch(ctx, conn, run.Group); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, "CALL DOLT_RESET('--hard')"); err != nil {
-		return fmt.Errorf("resetting group %s: %w", run.Group, err)
-	}
-
-	fastForward, conflicts, err := mergeOnce(ctx, conn, branch)
-	if err != nil {
-		return fmt.Errorf("merging %s into %s: %w", branch, run.Group, err)
-	}
-	if conflicts > 0 {
-		return harvestConflicts(ctx, conn, run)
-	}
-	// A fast-forward adopts the run's root wholesale, fulltext pseudo
-	// tables included, and the run's own DML kept those current since the
-	// fork, so there is nothing stale to rebuild. That shortcut is safe
-	// only because three-way merges always rebuild below, which is what
-	// keeps every group's index clean at the moment a run forks from it.
-	if !fastForward {
-		if err := rebuildFulltext(ctx, conn); err != nil {
+	return s.withDB(ctx, func(conn *sql.Conn) error {
+		// The merge commit, the index rebuild, and the branch delete below are
+		// separate statements, so a crash can land between them and a
+		// completion root then replays the whole Merge. An absent run branch
+		// means the run was merged already or never forked, and either way
+		// there is nothing left to carry, so the replay no-ops here exactly
+		// like Discard does for the same state.
+		exists, err := branchExists(ctx, conn, branch)
+		if err != nil {
 			return err
 		}
-	}
-	if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH('-d', ?)", branch); err != nil {
-		return fmt.Errorf("deleting merged branch %s: %w", branch, err)
-	}
-	return nil
+		if !exists {
+			return nil
+		}
+		if err := useBranch(ctx, conn, run.Group); err != nil {
+			return err
+		}
+		if err := resetHard(ctx, conn, run.Group); err != nil {
+			return err
+		}
+
+		fastForward, conflicts, err := mergeOnce(ctx, conn, branch)
+		if err != nil {
+			return fmt.Errorf("merging %s into %s: %w", branch, run.Group, err)
+		}
+		if conflicts > 0 {
+			return harvestConflicts(ctx, conn, run)
+		}
+		// A fast-forward adopts the run's root wholesale, fulltext pseudo
+		// tables included, and the run's own DML kept those current since the
+		// fork, so there is nothing stale to rebuild. That shortcut is safe
+		// only because three-way merges always rebuild below, which is what
+		// keeps every group's index clean at the moment a run forks from it.
+		if !fastForward {
+			if err := rebuildFulltext(ctx, conn); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH('-d', ?)", branch); err != nil {
+			return fmt.Errorf("deleting merged branch %s: %w", branch, err)
+		}
+		return nil
+	})
 }
 
 // mergeOnce runs DOLT_MERGE and reports whether it fast-forwarded and how
@@ -186,6 +163,14 @@ func (s *Store) Merge(ctx context.Context, run Run) error {
 // back by the engine before it returns, so a nonzero count means the
 // branch state is already clean and the conflict details must be
 // re-derived by harvestConflicts.
+//
+// The hand-rolled rows loop is deliberate. QueryRowContext is not usable
+// here even though it works for other CALL results: Row.Scan returns the
+// statement-completion error from its internal Close, and a conflicted
+// merge reports its autocommit rollback there (Error 1105) after the row
+// has already delivered the conflict count. This loop reads the row and
+// ignores Close exactly so that a conflicted merge reports a count
+// instead of that error.
 func mergeOnce(ctx context.Context, conn *sql.Conn, branch string) (bool, int, error) {
 	rows, err := conn.QueryContext(ctx, "CALL DOLT_MERGE(?)", branch)
 	if err != nil {
@@ -269,28 +254,19 @@ func (s *Store) Discard(ctx context.Context, run Run) error {
 		return err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := useDB(ctx, conn); err != nil {
-		return err
-	}
-	exists, err := branchExists(ctx, conn, branch)
-	if err != nil {
-		return err
-	}
-	if !exists {
+	return s.withDB(ctx, func(conn *sql.Conn) error {
+		exists, err := branchExists(ctx, conn, branch)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return nil
+		}
+		if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH('-D', ?)", branch); err != nil {
+			return fmt.Errorf("discarding %s: %w", branch, err)
+		}
 		return nil
-	}
-	if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH('-D', ?)", branch); err != nil {
-		return fmt.Errorf("discarding %s: %w", branch, err)
-	}
-	return nil
+	})
 }
 
 // RunsForThread lists thread's live run branches across all groups, which
@@ -319,19 +295,13 @@ func (s *Store) Runs(ctx context.Context) ([]Run, error) {
 // With a thread it keeps only that thread's branches and stamps them with
 // it. With "" it keeps every run branch and leaves Thread empty.
 func (s *Store) listRuns(ctx context.Context, thread string) ([]Run, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	if err := useDB(ctx, conn); err != nil {
-		return nil, err
-	}
-	names, err := queryStrings(ctx, conn,
-		"SELECT name FROM dolt_branches WHERE name LIKE 'runs/%' ORDER BY name")
+	var names []string
+	err := s.withDB(ctx, func(conn *sql.Conn) error {
+		var err error
+		names, err = queryStrings(ctx, conn,
+			"SELECT name FROM dolt_branches WHERE name LIKE 'runs/%' ORDER BY name")
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("listing run branches: %w", err)
 	}

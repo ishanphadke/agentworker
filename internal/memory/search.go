@@ -122,18 +122,17 @@ type VectorHit struct {
 // GetEmbeddingIndex returns the recorded embedding index identity, or
 // false when none has been configured.
 func (s *Store) GetEmbeddingIndex(ctx context.Context) (EmbeddingIndex, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
+	var idx EmbeddingIndex
+	var ok bool
+	err := s.withDB(ctx, func(conn *sql.Conn) error {
+		var err error
+		idx, ok, err = readEmbeddingIndex(ctx, conn)
+		return err
+	})
 	if err != nil {
 		return EmbeddingIndex{}, false, err
 	}
-	defer conn.Close()
-	if err := useDB(ctx, conn); err != nil {
-		return EmbeddingIndex{}, false, err
-	}
-	return readEmbeddingIndex(ctx, conn)
+	return idx, ok, nil
 }
 
 // EnsureEmbeddingIndex records idx as the store's embedding identity and
@@ -154,42 +153,33 @@ func (s *Store) EnsureEmbeddingIndex(ctx context.Context, idx EmbeddingIndex) er
 	if err := validateEmbeddingIndex(idx); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := useDB(ctx, conn); err != nil {
-		return err
-	}
-	stored, ok, err := readEmbeddingIndex(ctx, conn)
-	if err != nil {
-		return err
-	}
-	if ok && stored != idx {
-		return &EmbeddingIndexMismatchError{Stored: stored, Proposed: idx}
-	}
-	branches, err := queryStrings(ctx, conn, "SELECT name FROM dolt_branches ORDER BY name")
-	if err != nil {
-		return err
-	}
-	for _, br := range branches {
-		if err := useBranch(ctx, conn, br); err != nil {
-			return err
-		}
-		got, ok, err := readEmbeddingIndex(ctx, conn)
+	return s.withDB(ctx, func(conn *sql.Conn) error {
+		stored, ok, err := readEmbeddingIndex(ctx, conn)
 		if err != nil {
 			return err
 		}
-		if ok && got != idx {
-			return &EmbeddingIndexMismatchError{Stored: got, Proposed: idx}
+		if ok && stored != idx {
+			return &EmbeddingIndexMismatchError{Stored: stored, Proposed: idx}
 		}
-	}
-	msg := fmt.Sprintf("embedding index %s/%d", idx.Model, idx.Dimension)
-	return migrateEmbeddings(ctx, conn, idx, false, msg)
+		branches, err := queryStrings(ctx, conn, "SELECT name FROM dolt_branches ORDER BY name")
+		if err != nil {
+			return err
+		}
+		for _, br := range branches {
+			if err := useBranch(ctx, conn, br); err != nil {
+				return err
+			}
+			got, ok, err := readEmbeddingIndex(ctx, conn)
+			if err != nil {
+				return err
+			}
+			if ok && got != idx {
+				return &EmbeddingIndexMismatchError{Stored: got, Proposed: idx}
+			}
+		}
+		msg := fmt.Sprintf("embedding index %s/%d", idx.Model, idx.Dimension)
+		return migrateEmbeddings(ctx, conn, idx, false, msg)
+	})
 }
 
 // ReindexEmbeddings replaces the embedding index identity with idx and
@@ -201,19 +191,10 @@ func (s *Store) ReindexEmbeddings(ctx context.Context, idx EmbeddingIndex) error
 	if err := validateEmbeddingIndex(idx); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := useDB(ctx, conn); err != nil {
-		return err
-	}
-	msg := fmt.Sprintf("reindex embeddings %s/%d", idx.Model, idx.Dimension)
-	return migrateEmbeddings(ctx, conn, idx, true, msg)
+	return s.withDB(ctx, func(conn *sql.Conn) error {
+		msg := fmt.Sprintf("reindex embeddings %s/%d", idx.Model, idx.Dimension)
+		return migrateEmbeddings(ctx, conn, idx, true, msg)
+	})
 }
 
 // PutRecordEmbedding stores the embedding for record id on run's branch
@@ -221,60 +202,54 @@ func (s *Store) ReindexEmbeddings(ctx context.Context, idx EmbeddingIndex) error
 // embedding index, or the write fails with a *EmbeddingDimensionError and
 // stores nothing. Replaying an identical write is a no-op.
 func (s *Store) PutRecordEmbedding(ctx context.Context, run Run, o Origin, id string, vec []float32) (WriteResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
+	var res WriteResult
+	err := s.withWrite(ctx, run, func(conn *sql.Conn) error {
+		idx, ok, err := readEmbeddingIndex(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNoEmbeddingIndex
+		}
+		if len(vec) != idx.Dimension {
+			return &EmbeddingDimensionError{Index: idx, Got: len(vec)}
+		}
+		exists, _, err := recordState(ctx, conn, id)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: %s on %s", ErrRecordNotFound, id, run.Branch)
+		}
+		if _, err := conn.ExecContext(ctx,
+			"UPDATE records SET embedding = STRING_TO_VECTOR(?) WHERE id = ?",
+			vecJSON(vec), id); err != nil {
+			return fmt.Errorf("embedding record %s: %w", id, err)
+		}
+		msg := fmt.Sprintf("embed record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
+		res, err = commitIfChanged(ctx, conn, msg)
+		return err
+	})
 	if err != nil {
 		return WriteResult{}, err
 	}
-	defer conn.Close()
-	if err := beginWrite(ctx, conn, run); err != nil {
-		return WriteResult{}, err
-	}
-	idx, ok, err := readEmbeddingIndex(ctx, conn)
-	if err != nil {
-		return WriteResult{}, err
-	}
-	if !ok {
-		return WriteResult{}, ErrNoEmbeddingIndex
-	}
-	if len(vec) != idx.Dimension {
-		return WriteResult{}, &EmbeddingDimensionError{Index: idx, Got: len(vec)}
-	}
-	var n int
-	if err := conn.QueryRowContext(ctx,
-		"SELECT count(*) FROM records WHERE id = ?", id).Scan(&n); err != nil {
-		return WriteResult{}, err
-	}
-	if n == 0 {
-		return WriteResult{}, fmt.Errorf("%w: %s on %s", ErrRecordNotFound, id, run.Branch)
-	}
-	if _, err := conn.ExecContext(ctx,
-		"UPDATE records SET embedding = STRING_TO_VECTOR(?) WHERE id = ?",
-		vecJSON(vec), id); err != nil {
-		return WriteResult{}, fmt.Errorf("embedding record %s: %w", id, err)
-	}
-	msg := fmt.Sprintf("embed record %.12s (thread=%s seq=%d)", id, o.Thread, o.Seq)
-	return commitIfChanged(ctx, conn, msg)
+	return res, nil
 }
 
 // SearchKeyword returns the live records on ref whose content matches
 // query by FULLTEXT relevance, best first. Superseded records are
 // excluded, same as Records. A query matching nothing returns no hits.
 func (s *Store) SearchKeyword(ctx context.Context, ref, query string, limit int) ([]KeywordHit, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
+	var out []KeywordHit
+	err := s.withRef(ctx, ref, func(conn *sql.Conn) error {
+		var err error
+		out, err = searchKeywordOn(ctx, conn, ref, query, limit)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-	if err := useBranch(ctx, conn, ref); err != nil {
-		return nil, err
-	}
-	return searchKeywordOn(ctx, conn, ref, query, limit)
+	return out, nil
 }
 
 // searchKeywordOn is SearchKeyword on a conn already pinned to ref, for
@@ -361,7 +336,7 @@ func fillHitRecords(ctx context.Context, conn *sql.Conn, ref string, hits []Keyw
 	}
 	q := `SELECT id, content, source_thread, source_seq, created_at, superseded_by
 		FROM records AS OF 'HEAD'
-		WHERE id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(hits)), ",") + `)`
+		WHERE id IN (` + placeholders(len(hits)) + `)`
 	rows, err := conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return fmt.Errorf("fetching keyword hits on %s: %w", ref, err)
@@ -393,18 +368,16 @@ func fillHitRecords(ctx context.Context, conn *sql.Conn, ref string, hits []Keyw
 // same model the embedding index records; its length must match the
 // recorded dimension.
 func (s *Store) SearchVector(ctx context.Context, ref string, queryVec []float32, limit int) ([]VectorHit, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
+	var out []VectorHit
+	err := s.withRef(ctx, ref, func(conn *sql.Conn) error {
+		var err error
+		out, err = searchVectorOn(ctx, conn, ref, queryVec, limit)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-	if err := useBranch(ctx, conn, ref); err != nil {
-		return nil, err
-	}
-	return searchVectorOn(ctx, conn, ref, queryVec, limit)
+	return out, nil
 }
 
 // searchVectorOn is SearchVector on a conn already pinned to ref, for
@@ -455,18 +428,20 @@ const rrfK = 60
 // run on one pinned connection under one store lock acquisition, reading
 // the same committed HEAD, so a write cannot land between them.
 func (s *Store) SearchHybrid(ctx context.Context, ref, query string, queryVec []float32, limit int) ([]Record, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	if err := useBranch(ctx, conn, ref); err != nil {
-		return nil, err
-	}
-	kw, err := searchKeywordOn(ctx, conn, ref, query, limit)
+	var kw []KeywordHit
+	var vec []VectorHit
+	err := s.withRef(ctx, ref, func(conn *sql.Conn) error {
+		var err error
+		kw, err = searchKeywordOn(ctx, conn, ref, query, limit)
+		if err != nil {
+			return err
+		}
+		if len(queryVec) == 0 {
+			return nil
+		}
+		vec, err = searchVectorOn(ctx, conn, ref, queryVec, limit)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -476,10 +451,6 @@ func (s *Store) SearchHybrid(ctx context.Context, ref, query string, queryVec []
 			out[i] = h.Record
 		}
 		return out, nil
-	}
-	vec, err := searchVectorOn(ctx, conn, ref, queryVec, limit)
-	if err != nil {
-		return nil, err
 	}
 
 	type fused struct {
@@ -586,8 +557,8 @@ func migrateEmbeddings(ctx context.Context, conn *sql.Conn, idx EmbeddingIndex, 
 		if err := useBranch(ctx, conn, br); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, "CALL DOLT_RESET('--hard')"); err != nil {
-			return fmt.Errorf("resetting %s: %w", br, err)
+		if err := resetHard(ctx, conn, br); err != nil {
+			return err
 		}
 		colType, has, err := embeddingColumn(ctx, conn)
 		if err != nil {
@@ -625,6 +596,14 @@ func migrateEmbeddings(ctx context.Context, conn *sql.Conn, idx EmbeddingIndex, 
 // error. Dropping and re-adding the index regenerates the pseudo tables
 // deterministically, so on a merge Dolt handled correctly the diff is
 // empty and no commit is added.
+//
+// Freshness of this index is owned solely by Merge, which today is the
+// only path that advances a group's head. A future head-advancing path,
+// group-to-group promotion or an external dolt pull for example, would
+// silently skip this rebuild and read as keyword silence. If such a path
+// appears, move the rebuild into a shared mergeInto helper every
+// head-advancing path calls, or verify index freshness on the read path
+// instead.
 func rebuildFulltext(ctx context.Context, conn *sql.Conn) error {
 	if _, err := conn.ExecContext(ctx,
 		"ALTER TABLE records DROP INDEX records_content_ft"); err != nil {

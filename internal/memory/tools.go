@@ -32,6 +32,7 @@ package memory
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -354,21 +355,16 @@ func UpdateMemoryTool(s *Store) tools.Tool {
 // than in reads.go because only update_memory's no-op receipt needs it;
 // see the doc on UpdateMemoryTool for what the head means there.
 func (s *Store) headCommit(ctx context.Context, ref string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conn, err := s.db.Conn(ctx)
+	var hash string
+	err := s.withRef(ctx, ref, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx,
+			"SELECT commit_hash FROM dolt_log LIMIT 1").Scan(&hash); err != nil {
+			return fmt.Errorf("reading head of %s: %w", ref, err)
+		}
+		return nil
+	})
 	if err != nil {
 		return "", err
-	}
-	defer conn.Close()
-	if err := useBranch(ctx, conn, ref); err != nil {
-		return "", err
-	}
-	var hash string
-	if err := conn.QueryRowContext(ctx,
-		"SELECT commit_hash FROM dolt_log LIMIT 1").Scan(&hash); err != nil {
-		return "", fmt.Errorf("reading head of %s: %w", ref, err)
 	}
 	return hash, nil
 }
