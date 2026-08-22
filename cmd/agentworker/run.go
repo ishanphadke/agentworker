@@ -317,10 +317,23 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 // for a store with no vector tier.
 func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
-	// The two illustrative tools internal/tools ships. A real installation
-	// mounts more, which is what agentworker-2v5's daemon and the MCP work
-	// are for; neither changes the shape of this wiring.
-	for _, t := range []tools.Tool{tools.Uppercase, tools.Add} {
+	// The two illustrative tools internal/tools ships, plus the document
+	// extractor builtin:ingest calls, which has to be here or that
+	// subgraph cannot run on a stock build (agentworker-pm1). A real
+	// installation mounts more, which is what agentworker-2v5's daemon
+	// and the MCP work are for; neither changes the shape of this wiring.
+	//
+	// The extractor reads files, so it is confined to one directory, and
+	// the working directory is the one the operator chose by running the
+	// binary there. A registry is refused outright when that directory
+	// cannot be read, because the alternative is an extractor with no
+	// root, and "which files may this read" is not a question to answer
+	// by default.
+	root, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("resolving the directory document_extract may read: %w", err)
+	}
+	for _, t := range []tools.Tool{tools.Uppercase, tools.Add, tools.DocumentExtractTool(root)} {
 		if err := toolReg.Register(t); err != nil {
 			return nil, fmt.Errorf("registering tools: %w", err)
 		}
