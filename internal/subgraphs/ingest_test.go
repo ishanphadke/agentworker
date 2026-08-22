@@ -23,9 +23,13 @@ import (
 
 // hostDef is a graph doing what an author using builtin:ingest does: name
 // the source, hand it a document and a group, take a digest back, and
-// carry on. Everything between ingest_text and memory_write is the
-// declaration tax inlining imposes (see ingest.yaml's header and
-// agentworker-jws), not something an author would otherwise write.
+// carry on.
+//
+// It also pins the header's channel arithmetic. Six channels are declared
+// verbatim because a hardcoded Go write key names them, and that is the
+// whole list. ingest_extraction and ingest_summaries are mapped like any
+// other, under names this parent chose, which is the difference between a
+// declaration tax of six lines and one of eight (agentworker-wpz).
 const hostDef = `
 version: v1
 name: ingest-host
@@ -35,6 +39,53 @@ state:
   contract: string
   group: string
   contract_summary: string
+  clause_parts: string
+  clause_lines: { type: array, reducer: append }
+
+  ingest_text: string
+  ingest_chunks: array
+  ingest_tier: string
+  ingest_cursor: { type: integer, reducer: add }
+  ingest_chunk: string
+  memory_write: object
+
+nodes:
+  ingest:
+    kind: subgraph
+    source: builtin:ingest
+    inputs:
+      ingest_document: contract
+      ingest_group: group
+    outputs:
+      ingest_digest: contract_summary
+      ingest_extraction: clause_parts
+      ingest_summaries: clause_lines
+    routes: [ingested]
+
+  finish:
+    kind: function
+    fn: finish
+
+edges:
+  ingest:
+    ingested: finish
+`
+
+// trapDef is the mistake the header warns about, written out. The parent
+// declares ingest_chunks verbatim as it must, and maps it as well, which
+// is what copying the header's list and then renaming one entry produces.
+// Nothing refuses it: the chunker fills ingest_chunks and the loop reads
+// doc_chunks, which nothing ever writes.
+const trapDef = `
+version: v1
+name: ingest-host
+entry: ingest
+
+state:
+  contract: string
+  group: string
+  contract_summary: string
+  doc_chunks: array
 
   ingest_text: string
   ingest_chunks: array
@@ -54,6 +105,7 @@ nodes:
       ingest_group: group
     outputs:
       ingest_digest: contract_summary
+      ingest_chunks: doc_chunks
     routes: [ingested]
 
   finish:
@@ -97,7 +149,7 @@ type installation struct {
 
 // newInstallation composes a store with a vector tier, the tool registry
 // ingest dispatches through, and an executor over the host graph.
-func newInstallation(t *testing.T, failChunk int) *installation {
+func newInstallation(t *testing.T, def string, failChunk int) *installation {
 	t.Helper()
 	ctx := context.Background()
 
@@ -148,7 +200,7 @@ func newInstallation(t *testing.T, failChunk int) *installation {
 		Register(engine.KindTool, toolRunner).
 		Register(engine.KindModel, &models.Runner{BaseURL: sink.server.URL})
 
-	g, err := engine.Load([]byte(hostDef), subgraphs.Resolver{})
+	g, err := engine.Load([]byte(def), subgraphs.Resolver{})
 	if err != nil {
 		t.Fatalf("loading the host graph: %v", err)
 	}
@@ -214,7 +266,7 @@ func (in *installation) run(t *testing.T, thread string) (*engine.Checkpoint, er
 // parent mapped, and the document itself never does.
 func TestIngestFillsTheGroupWithEmbeddedExtractions(t *testing.T) {
 	ctx := context.Background()
-	in := newInstallation(t, 0)
+	in := newInstallation(t, hostDef, 0)
 
 	final, err := in.run(t, "ingest-ok")
 	if err != nil {
@@ -268,6 +320,32 @@ func TestIngestFillsTheGroupWithEmbeddedExtractions(t *testing.T) {
 	}
 }
 
+// Mapping a channel the header requires verbatim is not refused, and the
+// worst case is not a failure: ingest_chunks mapped while still declared
+// runs to a clean success and stores nothing. The "ingest_" prefix reads
+// like an internal name asking to be renamed, so this is the mistake most
+// likely to be made, and a silent one is worth a test of its own.
+func TestMappingARequiredChannelSilentlyIngestsNothing(t *testing.T) {
+	ctx := context.Background()
+	in := newInstallation(t, trapDef, 0)
+
+	final, err := in.run(t, "ingest-trap")
+	if err != nil || final.Status != engine.StatusSucceeded {
+		t.Skipf("the run no longer succeeds (%v, %v), so the header should stop calling this a silent failure", final.Status, err)
+	}
+
+	recs, err := in.store.Records(ctx, group)
+	if err != nil {
+		t.Fatalf("Records: %v", err)
+	}
+	if len(recs) != 0 {
+		t.Fatalf("group holds %d records, want 0: this test exists to pin the silent case the header describes\n%v", len(recs), contents(recs))
+	}
+	if digest, _ := final.State.Get("contract_summary"); digest == "" {
+		t.Error("no digest came back, so the run did not reach summarize and this is not the silent case the header warns about")
+	}
+}
+
 // The half that matters most, and the one a happy-path-only test would
 // not notice breaking: ingestion writes ride the run branch, so a run
 // that dies partway leaves the group exactly as it found it. By the time
@@ -276,7 +354,7 @@ func TestIngestFillsTheGroupWithEmbeddedExtractions(t *testing.T) {
 // nothing having happened yet.
 func TestFailedIngestionLeavesTheGroupUntouched(t *testing.T) {
 	ctx := context.Background()
-	in := newInstallation(t, 2)
+	in := newInstallation(t, hostDef, 2)
 
 	if _, err := in.run(t, "ingest-fail"); err == nil {
 		t.Fatal("the run succeeded, want a failure: the model server refused the second chunk")

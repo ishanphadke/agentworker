@@ -24,9 +24,9 @@ const maxChunkRunes = 1500
 
 // chunkDocument splits extracted document text into the units the rest
 // of the ingest pipeline works on, one archival record per chunk. A
-// blank line is the boundary, the same one prepareSections uses and the
-// cheapest that survives most document formats, and a paragraph over the
-// budget is cut into pieces rather than passed whole to a model.
+// blank line is the boundary, the cheapest that survives most document
+// formats, and a paragraph over the budget is cut into pieces rather
+// than passed whole to a model.
 //
 // It also writes the record tier, which is nothing to do with chunking.
 // update_memory takes its tier as an argument, a tool node's args can
@@ -40,6 +40,13 @@ func chunkDocument(args map[string]any) (engine.Writes, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+
+	// A document written on Windows or lifted out of a PDF separates its
+	// paragraphs with \r\n\r\n, which a \n\n boundary does not see. Left
+	// alone the whole document arrives as one paragraph and gets cut blind
+	// every maxChunkRunes runes, mid-sentence, which is precisely the input
+	// this pipeline exists to handle (agentworker-6us).
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 
 	var chunks []any
 	for _, para := range strings.Split(text, "\n\n") {

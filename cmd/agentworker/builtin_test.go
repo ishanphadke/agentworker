@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/ishanphadke/agentworker/internal/subgraphs"
 )
 
 // ingestHostDef is the shape an author writes to use a shipped subgraph:
-// one node naming the source, plus the channels inlining makes them
-// declare (see internal/subgraphs/ingest.yaml).
+// one node naming the source, the six channels inlining makes them declare
+// verbatim, and a mapping for everything else (see
+// internal/subgraphs/ingest.yaml).
 const ingestHostDef = `
 version: v1
 name: ingest-host
@@ -18,13 +21,13 @@ state:
   contract: string
   group: string
   contract_summary: string
+  clause_parts: string
+  clause_lines: { type: array, reducer: append }
   ingest_text: string
   ingest_chunks: array
   ingest_tier: string
   ingest_cursor: { type: integer, reducer: add }
   ingest_chunk: string
-  ingest_extraction: string
-  ingest_summaries: { type: array, reducer: append }
   memory_write: object
 
 nodes:
@@ -36,6 +39,8 @@ nodes:
       ingest_group: group
     outputs:
       ingest_digest: contract_summary
+      ingest_extraction: clause_parts
+      ingest_summaries: clause_lines
     routes: [ingested]
 
   finish:
@@ -71,8 +76,16 @@ func TestValidateFileResolvesAShippedSubgraph(t *testing.T) {
 	}
 }
 
-// A misspelled shipped source says what this build actually ships, since
-// the author has no directory to go and look in.
+// A misspelled shipped source has no directory the author can go and
+// list, so the refusal has to come from the resolver that knows what is
+// shipped and has to name the alternatives itself.
+//
+// Asserting only that stderr mentions "injest" and "ingest" would not show
+// that. The host node here is called "ingest", so the loader's own
+// "node \"ingest\": resolving \"builtin:injest\"" prefix supplies both names
+// on a build that ships no subgraphs at all. What is checked instead is
+// the shipped resolver's own message and the list of names it offers after
+// it.
 func TestValidateFileRejectsAnUnknownShippedSubgraph(t *testing.T) {
 	dir := t.TempDir()
 	path := writeFile(t, dir, "typo.yaml", strings.Replace(ingestHostDef, "builtin:ingest", "builtin:injest", 1))
@@ -81,9 +94,22 @@ func TestValidateFileRejectsAnUnknownShippedSubgraph(t *testing.T) {
 	if code := validateFile(path, &stdout, &stderr); code == 0 {
 		t.Fatalf("code = 0, want a failure: %q names no shipped subgraph", "builtin:injest")
 	}
-	for _, want := range []string{"injest", "ingest"} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Errorf("stderr does not mention %q, so the author cannot see what they meant:\n%s", want, stderr.String())
+
+	got := stderr.String()
+	if !strings.Contains(got, `no subgraph named "injest"`) {
+		t.Fatalf("stderr does not carry the shipped resolver's refusal, so the source fell through to the file system and the author was told a path was missing instead of what this build ships:\n%s", got)
+	}
+	_, offered, found := strings.Cut(got, ", only ")
+	if !found {
+		t.Fatalf("the refusal offers no alternatives, so the author has nothing to correct towards:\n%s", got)
+	}
+	shipped := subgraphs.Names()
+	if len(shipped) == 0 {
+		t.Fatal("this build ships no subgraphs, so there is nothing for the error to have offered")
+	}
+	for _, name := range shipped {
+		if !strings.Contains(offered, name) {
+			t.Errorf("the alternatives %q omit the shipped subgraph %q:\n%s", strings.TrimSpace(offered), name, got)
 		}
 	}
 }

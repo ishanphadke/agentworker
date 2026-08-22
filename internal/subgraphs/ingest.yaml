@@ -3,16 +3,46 @@
 # Referenced as "source: builtin:ingest". Nothing here is special to the
 # engine: it is an ordinary subgraph definition this build ships, and the
 # composition root's resolver serves it before falling through to disk.
-# Every step inlines, so each one is checkpointed, permission-gated and
-# spanned on its own. A 200-page ingestion that dies on page 150 resumes
-# from page 150, and every memory write raises its own update_memory
-# permission surface.
 #
-# What the run leaves behind: one archival record per chunk, each carrying
-# the key parts a model pulled out of that chunk, and each embedded at
-# write time when the composition root wired an embedder. The document
-# itself never travels onward. The only thing this subgraph hands its
-# parent is a short digest.
+# Every step inlines, so each one is an ordinary node rather than something
+# hidden behind a single dispatch. That is what the subgraph shape buys:
+#
+#   - Every update_memory call raises its own permission surface, so an
+#     operator gates the writes one at a time instead of approving an
+#     opaque "ingest a document" once.
+#   - Every memory write emits its own span, so a finished ingestion is
+#     auditable write by write.
+#   - A run that parks mid-document on an approval resumes correctly from
+#     where it parked, because the cursor and the chunks are ordinary
+#     checkpointed state.
+#
+# What the shape does not buy is resuming after a failure. Ingestion writes
+# ride the run's memory branch and a failed run discards that branch, so a
+# 200-page document that dies on page 150 leaves the group exactly as it
+# found it and has to be re-run from page 1. Rewinding to the surviving
+# cursor would not help: the discard destroyed precisely the records those
+# 150 pages produced, so a resumed run would skip them and leave a hole in
+# the corpus. Atomic and resumable are not both available here, and atomic
+# is the one this pipeline chose (agentworker-dac). A half-ingested corpus
+# is worse than none, because nothing afterwards can tell which half
+# arrived.
+#
+# What a successful run leaves behind: one archival record per chunk, each
+# carrying the key parts a model pulled out of that chunk, and each
+# embedded at write time when the composition root wired an embedder. The
+# only thing a downstream node reads is a short digest. No node after this
+# one is handed the document, and a later agent reaches the content through
+# read_memory instead.
+#
+# That is a claim about what travels onward, not about what the run holds.
+# ingest_text is a parent channel, so the whole extracted document sits in
+# the parent's state, in every checkpoint written after extraction, and in
+# what "agent run" prints when the run ends, since that report loops over
+# every channel the graph declares. ingest_chunk and ingest_extraction hold
+# the last chunk and the last extraction the same way. When the document's
+# text is the sensitive part, the checkpoint store and the run's own output
+# are where it is, and reading the paragraph above as "only a digest exists
+# anywhere" would be wrong about that.
 #
 # The parent has to supply three things:
 #
@@ -22,25 +52,53 @@
 #   outputs:
 #     ingest_digest:   <a string channel to receive the digest>
 #
-# and it has to declare, verbatim, the channels this pipeline works
-# through:
+# and it has to declare, verbatim, the six channels that a hardcoded Go
+# write key names and a mapping therefore cannot reach:
 #
-#   ingest_text:       string
-#   ingest_chunks:     { type: array }
-#   ingest_tier:       string
-#   ingest_cursor:     { type: integer, reducer: add }
-#   ingest_chunk:      string
-#   ingest_extraction: string
-#   ingest_summaries:  { type: array, reducer: append }
-#   memory_write:      object
+#   ingest_text:   string
+#   ingest_chunks: { type: array }
+#   ingest_tier:   string
+#   ingest_cursor: { type: integer, reducer: add }
+#   ingest_chunk:  string
+#   memory_write:  object
 #
-# That last list is a real cost and it is not by design. Inlining builds
-# the pasted graph from the parent's channels alone, so a subgraph has no
-# private state to hide these in (agentworker-jws), and a builtin's write
-# keys are hardcoded Go strings that renaming cannot reach, so they cannot
-# be mapped away either. The "ingest_" prefix is there to keep names the
-# parent never chose from colliding with its own. When jws is fixed these
-# eight lines go away and nothing else here changes.
+# ingest_extraction and ingest_summaries are deliberately not on that list.
+# Every reference to either is one inlining rewrites: both are written by
+# the key_parts node's outputs, and read by a tool arg and a model input.
+# So a parent may map them under whatever names suit it, exactly as it maps
+# ingest_digest. Mapping ingest_summaries means carrying its reducer
+# across. Declared as a bare array rather than
+# { type: array, reducer: append }, each summary replaces the last, the run
+# still succeeds, and the digest covers only the document's final passage.
+# That one costs nothing to get wrong and reports nothing when it is, so it
+# is worth checking against a document of more than one paragraph.
+#
+# Mapping one of the six is the trap, and the "ingest_" prefix is what
+# leads people into it: the names read as internal, so renaming them looks
+# like tidying up. Nothing refuses it at load time. A parent that maps one
+# and drops the verbatim declaration does fail, either at
+# engine.ValidateContracts or on the first write, which is the good case.
+# A parent that maps one and keeps the declaration, which is what copying
+# the list above and then renaming produces, gets no such warning:
+#
+#   - ingest_chunks mapped: the run succeeds and ingests nothing at all.
+#     The chunker fills ingest_chunks, the loop reads the parent's empty
+#     channel instead, and a digest of no passages comes back.
+#   - ingest_chunk mapped: the run succeeds, the group ends up holding one
+#     record with no extracted text in it, and the digest still reads as
+#     though every passage were covered.
+#   - memory_write mapped: nothing reads it, so nothing changes.
+#   - ingest_text, ingest_tier and ingest_cursor mapped: the run fails, on
+#     an empty document, on an unknown tier "", and at the step ceiling
+#     respectively.
+#
+# That six-line list is a real cost and it is not by design. Inlining
+# builds the pasted graph from the parent's channels alone, so a subgraph
+# has no private state to hide these in (agentworker-jws), and a builtin's
+# write keys are hardcoded Go strings that renaming cannot reach. The
+# "ingest_" prefix is there to keep names the parent never chose from
+# colliding with its own. When jws is fixed these six lines go away and
+# nothing else here changes.
 #
 # Two things this subgraph does not ship and expects from the
 # installation:
@@ -147,10 +205,12 @@ nodes:
       content: ingest_extraction
     routes: [stored]
 
-  # The digest, and the only thing that leaves this subgraph. It reads the
-  # per-chunk summaries rather than the document, so nothing downstream
-  # ever sees the document itself. A later agent reaches the content
-  # through read_memory, and only when it needs to.
+  # The digest, and the only thing this subgraph hands a downstream node.
+  # It reads the per-chunk summaries rather than the document, so no node
+  # after this one is handed the document itself. A later agent reaches the
+  # content through read_memory, and only when it needs to. The parent
+  # still holds the document on ingest_text: see the header for where that
+  # copy lives.
   summarize:
     kind: model
     model: fast

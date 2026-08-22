@@ -34,6 +34,29 @@ func TestChunkDocumentSplitsOnBlankLines(t *testing.T) {
 	}
 }
 
+// A document written on Windows or extracted from a PDF ends its lines
+// with \r\n, so its paragraph boundary is \r\n\r\n. Missing that boundary
+// is not a cosmetic loss: the document arrives as one paragraph and is cut
+// blind at the rune budget instead, mid-sentence, which is the failure
+// this pipeline exists to avoid.
+func TestChunkDocumentSplitsACRLFDocument(t *testing.T) {
+	writes, _, err := chunkDocument(map[string]any{
+		"text": "Clause one.\r\n\r\nClause two.\r\n\r\nClause three.",
+	})
+	if err != nil {
+		t.Fatalf("chunkDocument: %v", err)
+	}
+	chunks, _ := writes["ingest_chunks"].([]any)
+	if len(chunks) != 3 {
+		t.Fatalf("got %d chunks, want 3: %q", len(chunks), chunks)
+	}
+	for i, want := range []string{"Clause one.", "Clause two.", "Clause three."} {
+		if chunks[i] != want {
+			t.Errorf("chunk %d is %q, want %q: a stray carriage return rides into the record", i, chunks[i], want)
+		}
+	}
+}
+
 // A paragraph over the budget is cut rather than handed to a model whole,
 // and the cut counts runes, so a multi-byte character is never split in
 // half on its way into a record.
