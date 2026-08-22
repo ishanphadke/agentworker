@@ -1,10 +1,15 @@
 package tools
 
 import (
+	"fmt"
+
 	"github.com/ishanphadke/agentworker/internal/engine"
 )
 
-var _ engine.Contract = (*ToolRunner)(nil)
+var (
+	_ engine.Contract      = (*ToolRunner)(nil)
+	_ engine.CertainWriter = (*ToolRunner)(nil)
+)
 
 // RequiredArgs implements engine.Contract, naming the parameters the tool
 // a node calls cannot be called without. They are read off the tool's own
@@ -23,16 +28,51 @@ func (tr *ToolRunner) RequiredArgs(n *engine.Node) []string {
 	if !ok {
 		return nil
 	}
-	required, _ := tool.Parameters["required"].([]any)
+	// The error cannot arrive here. Registry.Register reads the same list
+	// and refuses a tool whose "required" it cannot make sense of, so a
+	// registered tool's schema has already been read once without one.
+	required, _ := requiredParams(tool.Parameters)
 	// Built rather than returned, so a tool with no required parameters
 	// comes back empty and non-nil. Writes does the same.
-	out := make([]string, 0, len(required))
-	for _, r := range required {
-		if name, ok := r.(string); ok {
+	return append(make([]string, 0, len(required)), required...)
+}
+
+// requiredParams reads the parameter names under a JSON Schema's
+// "required" key.
+//
+// Both spellings a Go literal takes are read. []any is what decoding a
+// schema from JSON produces, and []string is what someone writing one out
+// in Go reaches for, and the two marshal to the same JSON, so the model
+// layer cannot tell them apart either. Reading only the first would leave
+// a tool that spelled it the other way declaring requirements that
+// nothing checks, and saying so to nobody.
+//
+// Anything else under that key is a malformed schema rather than a schema
+// requiring nothing, so it is an error and Tool.validate refuses to
+// register it. Quietly reading no names out of it would add a third state
+// to the two engine.Contract is built to tell apart: a declaration that
+// exists, says something, and is checked against nothing.
+func requiredParams(params map[string]any) ([]string, error) {
+	raw, ok := params["required"]
+	if !ok {
+		return nil, nil
+	}
+	switch list := raw.(type) {
+	case []string:
+		return append(make([]string, 0, len(list)), list...), nil
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, entry := range list {
+			name, ok := entry.(string)
+			if !ok {
+				return nil, fmt.Errorf(`"required" holds a %T, and a schema requires parameters by name`, entry)
+			}
 			out = append(out, name)
 		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf(`"required" holds a %T, not a list of parameter names`, raw)
 	}
-	return out
 }
 
 // Writes implements engine.Contract from the tool's Channels declaration.
@@ -51,6 +91,19 @@ func (tr *ToolRunner) Writes(n *engine.Node) map[string]engine.WriteKind {
 		out[channel] = engine.WriteAbsolute
 	}
 	return out
+}
+
+// AlwaysWrites implements engine.CertainWriter, and for a tool it is the
+// whole declared set.
+//
+// Tool.Channels is explicit that only a tool whose Handler writes the
+// same channels on every call may fill it in, and that one choosing
+// channels from its arguments has to leave it empty and stay unchecked.
+// So a channel a tool names is one it writes, not one it might, which is
+// what lets a fan-out putting two of them on a replace channel be
+// reported as a collision rather than a possibility.
+func (tr *ToolRunner) AlwaysWrites(n *engine.Node) map[string]engine.WriteKind {
+	return tr.Writes(n)
 }
 
 // declared returns the registered tool a node names. A node that is not a

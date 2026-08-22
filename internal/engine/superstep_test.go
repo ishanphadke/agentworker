@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,12 +26,15 @@ func forkGraph(channel Channel, targets ...Node) *Graph {
 }
 
 // writesTo is a runner declaring that every fn it is asked about writes
-// one channel absolutely, which is the shape a tool has: a fixed channel
-// known before the call.
+// one channel absolutely and on every call, which is the shape a tool
+// has: a fixed channel known before the call, written whatever the
+// arguments say.
 func writesTo(channel string) *contractRunner {
+	declared := map[string]map[string]WriteKind{"writer": {channel: WriteAbsolute}}
 	return &contractRunner{
 		args:   map[string][]string{"writer": nil},
-		writes: map[string]map[string]WriteKind{"writer": {channel: WriteAbsolute}},
+		writes: declared,
+		always: declared,
 	}
 }
 
@@ -84,7 +88,9 @@ func TestValidateContractsNamesEveryWriterOfAReplaceChannelOnce(t *testing.T) {
 
 // A reducer that can combine two writes is the supported way to fan out,
 // and the check must not touch it. Rejecting the append case would break
-// every graph that took the documented advice.
+// every graph that took the documented advice, and warning about it would
+// leave that advice reading as something to apologise for, so the pass
+// says nothing at all rather than merely not failing.
 func TestValidateContractsAcceptsSeveralWritersOfACombiningChannel(t *testing.T) {
 	for _, c := range []Channel{
 		{Name: "receipt", Type: TypeArray, Reducer: ReducerAppend},
@@ -93,8 +99,8 @@ func TestValidateContractsAcceptsSeveralWritersOfACombiningChannel(t *testing.T)
 		t.Run(c.Reducer.String(), func(t *testing.T) {
 			g := forkGraph(c, writerNode("note_a"), writerNode("note_b"))
 			for _, d := range ValidateContracts(g, writesTo("receipt")) {
-				if d.Severity == Error {
-					t.Errorf("%s fan-out reported an error: %s", c.Reducer, d)
+				if strings.Contains(d.Message, "receipt") {
+					t.Errorf("%s fan-out reported %s", c.Reducer, d)
 				}
 			}
 		})
@@ -195,5 +201,230 @@ func TestValidSamplesReadOnlyDeclaredChannelsFromToolNodes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// joinSequencedGraph forks greet into both shouters and routes shout_a
+// onward to shout_b, which joins on both. advance holds a wait-mode join
+// until every predecessor it names has settled, so shout_b runs a full
+// super-step after shout_a in every run.
+const joinSequencedGraph = `
+version: v1
+name: join_sequenced
+entry: greet
+state:
+  result: string
+nodes:
+  greet:   { kind: function, fn: unknown, routes: [greeted] }
+  shout_a: { kind: function, fn: writer,  routes: [ok] }
+  shout_b: { kind: function, fn: writer,  join: [greet, shout_a] }
+edges:
+  greet:
+    greeted: [shout_a, shout_b]
+  shout_a:
+    ok: shout_b
+`
+
+// A route naming a wait-mode join does not activate it. It records one
+// arrival, and the node waits for the rest, so reading a route's targets
+// as one super-step reports a collision on a graph that cannot have one.
+func TestValidateContractsAcceptsAWaitJoinTargetOfTheRouteThatNamedIt(t *testing.T) {
+	g := mustGraph(t, joinSequencedGraph)
+
+	for _, d := range ValidateContracts(g, writesTo("result")) {
+		if d.Severity == Error {
+			t.Errorf("a join-sequenced writer reported an error: %s", d)
+		}
+	}
+}
+
+// What the pass above is a claim about: the executor runs this. shout_b
+// observes shout_a's write, which it could only do from a later
+// super-step, since the nodes of one step all see the state as it stood
+// when the step began.
+func TestExecuteRunsAWaitJoinTargetAfterTheRouteThatNamedIt(t *testing.T) {
+	var seen string
+	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		switch n.ID {
+		case "greet":
+			return Result{Route: "greeted"}, nil
+		case "shout_a":
+			return Result{Route: "ok", Writes: Writes{"result": "HELLO"}}, nil
+		case "shout_b":
+			v, _ := s.Get("result")
+			seen, _ = v.(string)
+			return Result{Writes: Writes{"result": "HELLO, WORLD"}}, nil
+		}
+		return Result{}, nil
+	})
+
+	e, _ := newExec(t, joinSequencedGraph, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if seen != "HELLO" {
+		t.Errorf("shout_b observed result %q, want shout_a's write: the two shared a super-step", seen)
+	}
+	if got, _ := final.State.Get("result"); got != "HELLO, WORLD" {
+		t.Errorf("result = %v, want the last writer's value", got)
+	}
+}
+
+// A wait-mode join names every branch that converges on it, so two
+// declared writers of one replace channel in that list are two writes it
+// reads one of, and a run that lands them in the same step stops at the
+// merge barrier after both have already had their effect.
+//
+// A warning and not an error, because a join exists precisely so its
+// branches can be different lengths. See
+// TestValidateContractsWarnsRatherThanErrorsOnAnUnbalancedJoin for the
+// graph an error here would wrongly reject.
+func TestValidateContractsWarnsOnTwoWritersConvergingOnAWaitJoin(t *testing.T) {
+	g := mustGraph(t, joinFanInGraph)
+
+	var found []Diagnostic
+	for _, d := range ValidateContracts(g, writesTo("result")) {
+		if strings.Contains(d.Message, "result") {
+			found = append(found, d)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("got %d diagnostics naming the channel, want 1: %v", len(found), found)
+	}
+	if found[0].Severity != Warning {
+		t.Errorf("severity = %s, want warning", found[0].Severity)
+	}
+	for _, want := range []string{"shout_a", "shout_b", "result", "report"} {
+		if !strings.Contains(found[0].String(), want) {
+			t.Errorf("diagnostic %q does not name %q", found[0], want)
+		}
+	}
+}
+
+// joinFanInGraph converges two writers on one wait-mode join by way of
+// two branches of equal length, which is the arrangement that does land
+// them in one super-step.
+const joinFanInGraph = `
+version: v1
+name: join_fan_in
+entry: plan
+state:
+  result: string
+nodes:
+  plan:    { kind: function, fn: unknown, routes: [go] }
+  step_a:  { kind: function, fn: unknown, routes: [next] }
+  step_b:  { kind: function, fn: unknown, routes: [next] }
+  shout_a: { kind: function, fn: writer,  routes: [ok] }
+  shout_b: { kind: function, fn: writer,  routes: [ok] }
+  report:  { kind: function, fn: unknown, join: [shout_a, shout_b] }
+edges:
+  plan:
+    go: [step_a, step_b]
+  step_a:
+    next: shout_a
+  step_b:
+    next: shout_b
+  shout_a:
+    ok: report
+  shout_b:
+    ok: report
+`
+
+// The graph that decides the severity of the join finding. fast and
+// refine both feed tally, and both write the one replace channel, but
+// refine sits a step further down its branch, so the two writes never
+// meet at a barrier and the run finishes. An error on a wait list would
+// reject this, which is the same false positive the route walk had.
+func TestValidateContractsWarnsRatherThanErrorsOnAnUnbalancedJoin(t *testing.T) {
+	const def = `
+version: v1
+name: unbalanced
+entry: split
+state:
+  result: string
+nodes:
+  split:  { kind: function, fn: unknown, routes: [go] }
+  fast:   { kind: function, fn: writer,  routes: [done] }
+  slow:   { kind: function, fn: unknown, routes: [refine] }
+  refine: { kind: function, fn: writer,  routes: [done] }
+  tally:  { kind: function, fn: unknown, join: [fast, refine] }
+edges:
+  split:
+    go: [fast, slow]
+  fast:
+    done: tally
+  slow:
+    refine: refine
+  refine:
+    done: tally
+`
+	g := mustGraph(t, def)
+	for _, d := range ValidateContracts(g, writesTo("result")) {
+		if d.Severity == Error {
+			t.Errorf("an unbalanced join reported an error: %s", d)
+		}
+	}
+
+	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		switch n.ID {
+		case "split":
+			return Result{Route: "go"}, nil
+		case "fast":
+			return Result{Route: "done", Writes: Writes{"result": "fast"}}, nil
+		case "slow":
+			return Result{Route: "refine"}, nil
+		case "refine":
+			return Result{Route: "done", Writes: Writes{"result": "refined"}}, nil
+		}
+		return Result{}, nil
+	})
+	e, _ := newExec(t, def, r)
+	if _, err := e.Run(context.Background(), "t1"); err != nil {
+		t.Fatalf("Run: %v, so the two writers do not share a super-step and an error would be wrong", err)
+	}
+}
+
+// conditionalWriters is the release-checklist shape: two builtins that
+// each write "failures" on one of their routes and something else on the
+// other. The tables mirror the entries internal/functions registers for
+// verify_signatures and changelog_has_entry, which this package cannot
+// import.
+func conditionalWriters() *contractRunner {
+	return &contractRunner{
+		args: map[string][]string{"verify_signatures": nil, "changelog_has_entry": nil},
+		writes: map[string]map[string]WriteKind{
+			"verify_signatures":   {"failures": WriteAbsolute, "checks_passed": WriteDelta},
+			"changelog_has_entry": {"failures": WriteAbsolute, "checks_passed": WriteDelta},
+		},
+	}
+}
+
+// Contract.Writes names every channel a node may write on any route it can
+// take, which is not a promise that it writes them. Two builtins that
+// report failures only when they find some are a collision on the runs
+// where both do and nothing at all on the runs where neither does, so the
+// pass may point at the shape and may not assert it.
+func TestValidateContractsDoesNotErrorOnConditionalWritersInOneSuperStep(t *testing.T) {
+	g := forkGraph(Channel{Name: "failures", Type: TypeString},
+		functionNode("verify", "verify_signatures", nil),
+		functionNode("changelog", "changelog_has_entry", nil))
+
+	var found []Diagnostic
+	for _, d := range ValidateContracts(g, conditionalWriters()) {
+		if strings.Contains(d.Message, "failures") {
+			found = append(found, d)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("got %d diagnostics naming the channel, want 1: %v", len(found), found)
+	}
+	if found[0].Severity != Warning {
+		t.Errorf("severity = %s, want warning: neither node promises the write", found[0].Severity)
+	}
+	for _, want := range []string{"verify", "changelog", "failures"} {
+		if !strings.Contains(found[0].String(), want) {
+			t.Errorf("diagnostic %q does not name %q", found[0], want)
+		}
 	}
 }

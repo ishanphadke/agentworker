@@ -65,6 +65,13 @@ func (t Tool) validate() error {
 			return fmt.Errorf("tool %q declares an empty channel name, which no graph can declare", t.Name)
 		}
 	}
+	// Registration is where the tool's author is standing, and it is the
+	// last point at which a schema this cannot read can still be said
+	// out loud. Past here RequiredArgs would check a node against nothing
+	// and report the tool as requiring nothing at all.
+	if _, err := requiredParams(t.Parameters); err != nil {
+		return fmt.Errorf("tool %q has a malformed schema: %w", t.Name, err)
+	}
 	return nil
 }
 

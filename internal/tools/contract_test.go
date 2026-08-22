@@ -192,3 +192,230 @@ nodes:
 		}
 	}
 }
+
+// joinSequencedGraph is the shape that made the first version of this
+// check reject a graph the executor runs without complaint. greet forks
+// to both shouters, shout_a routes onward to shout_b, and shout_b joins
+// on both of them, so it cannot run until shout_a already has. The two
+// writers of "result" are a full super-step apart in every run.
+const joinSequencedGraph = `
+version: v1
+name: join_sequenced
+entry: greet
+state:
+  text:   string
+  result: string
+nodes:
+  greet:   { kind: function, fn: greet, routes: [greeted] }
+  shout_a: { kind: tool, tool: uppercase, args: { text: text }, routes: [ok] }
+  shout_b: { kind: tool, tool: uppercase, args: { text: text }, join: [greet, shout_a] }
+edges:
+  greet:
+    greeted: [shout_a, shout_b]
+  shout_a:
+    ok: shout_b
+`
+
+// A route naming a wait-mode join does not put it in the next super-step.
+// It records one arrival and the node waits for the rest, so reading the
+// route's targets as one step reports a collision that cannot happen, on
+// a definition "agent run" completes.
+func TestValidateContractsAcceptsAJoinSequencedToolWriter(t *testing.T) {
+	g := loadGraph(t, joinSequencedGraph)
+	reg := contractRegistry(t, Uppercase)
+
+	for _, d := range engine.ValidateContracts(g, reg) {
+		if d.Severity == engine.Error {
+			t.Errorf("a join-sequenced writer reported an error: %s", d)
+		}
+	}
+}
+
+// The other half of the same reading. A wait-mode join names every branch
+// that converges on it, so two writers of one replace channel in that
+// list are two writes the join reads one of, and a run that lands them in
+// one step stops at the merge barrier after both tools' side effects.
+//
+// A warning rather than an error: a join exists precisely because its
+// branches can be different lengths, so the pass cannot say the two land
+// together. See TestExecuteWaitJoinFiresOnceOnAnUnbalancedFork in
+// internal/engine for the shape that would make an error wrong.
+func TestValidateContractsWarnsWhenTwoToolWritersConvergeOnAWaitJoin(t *testing.T) {
+	const def = `
+version: v1
+name: join_fan_in
+entry: plan
+state:
+  text:   string
+  result: string
+nodes:
+  plan:    { kind: function, fn: plan,   routes: [go] }
+  step_a:  { kind: function, fn: step,   routes: [next] }
+  step_b:  { kind: function, fn: step,   routes: [next] }
+  shout_a: { kind: tool, tool: uppercase, args: { text: text }, routes: [ok] }
+  shout_b: { kind: tool, tool: uppercase, args: { text: text }, routes: [ok] }
+  report:  { kind: function, fn: report, join: [shout_a, shout_b] }
+edges:
+  plan:
+    go: [step_a, step_b]
+  step_a:
+    next: shout_a
+  step_b:
+    next: shout_b
+  shout_a:
+    ok: report
+  shout_b:
+    ok: report
+`
+	g := loadGraph(t, def)
+	reg := contractRegistry(t, Uppercase)
+
+	var found []engine.Diagnostic
+	for _, d := range engine.ValidateContracts(g, reg) {
+		if strings.Contains(d.Message, "result") {
+			found = append(found, d)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("got %d diagnostics naming the channel, want 1: %v", len(found), engine.ValidateContracts(g, reg))
+	}
+	if found[0].Severity != engine.Warning {
+		t.Errorf("severity = %s, want warning", found[0].Severity)
+	}
+	for _, want := range []string{"shout_a", "shout_b", "result", "report"} {
+		if !strings.Contains(found[0].String(), want) {
+			t.Errorf("diagnostic %q does not name %q", found[0], want)
+		}
+	}
+}
+
+// The collision has to survive inlining, where every id gains its host
+// node's prefix. A check that matched on the ids as written in the
+// subgraph would go quiet on exactly the definitions that reuse a flow.
+func TestValidateContractsRejectsAFanOutInlinedFromASubgraph(t *testing.T) {
+	const sub = `
+version: v1
+name: shout_twice
+entry: plan
+state:
+  result: string
+nodes:
+  plan:   { kind: function, fn: plan, routes: [go] }
+  note_a: { kind: tool, tool: write_a }
+  note_b: { kind: tool, tool: write_b }
+edges:
+  plan:
+    go: [note_a, note_b]
+`
+	const parent = `
+version: v1
+name: host
+entry: shout
+state:
+  result: string
+nodes:
+  shout:
+    kind: subgraph
+    source: shout_twice.yaml
+`
+	g, err := engine.Load([]byte(parent), engine.ResolverFunc(func(string) (*engine.Graph, error) {
+		return engine.Parse([]byte(sub))
+	}))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	reg := contractRegistry(t, receiptTool("write_a", "result"), receiptTool("write_b", "result"))
+
+	var errs []engine.Diagnostic
+	for _, d := range engine.ValidateContracts(g, reg) {
+		if d.Severity == engine.Error {
+			errs = append(errs, d)
+		}
+	}
+	if len(errs) != 1 {
+		t.Fatalf("got %d errors, want 1: %v", len(errs), errs)
+	}
+	for _, want := range []string{"shout.note_a", "shout.note_b", "result"} {
+		if !strings.Contains(errs[0].String(), want) {
+			t.Errorf("diagnostic %q does not name %q", errs[0], want)
+		}
+	}
+}
+
+// A tool's "required" list is what RequiredArgs checks a node against, so
+// a schema spelling it in a way that read as nothing left the tool
+// declaring requirements and the graph checked against none of them, with
+// nothing said either way. []string is the spelling a Go literal takes
+// and marshals to the same JSON as []any, so it is read rather than
+// rejected.
+func TestRequiredArgsReadsAGoSpelledRequiredList(t *testing.T) {
+	tool := Tool{
+		Name:    "shout",
+		Surface: func(map[string]any) string { return "" },
+		Handler: func(context.Context, map[string]any) (engine.Writes, error) { return nil, nil },
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"text": map[string]any{"type": "string"}},
+			"required":   []string{"text"},
+		},
+	}
+	const def = `
+version: v1
+name: unmapped_arg
+entry: shout
+state:
+  text: string
+nodes:
+  shout: { kind: tool, tool: shout }
+`
+	diags := engine.ValidateContracts(loadGraph(t, def), contractRegistry(t, tool))
+	if len(diags) != 1 || diags[0].Severity != engine.Error {
+		t.Fatalf("got %v, want one error naming the unmapped parameter", diags)
+	}
+	if !strings.Contains(diags[0].String(), "text") {
+		t.Errorf("diagnostic %q does not name the required parameter", diags[0])
+	}
+}
+
+// Anything else under "required" is a malformed schema rather than a
+// schema requiring nothing, and registration is where the tool's author
+// is standing. Reading no requirements out of it instead would be a third
+// state between the two engine.Contract exists to tell apart: a
+// declaration that exists, says something, and is checked against
+// nothing.
+func TestRegisterRejectsARequiredListItCannotRead(t *testing.T) {
+	for name, required := range map[string]any{
+		"a string":             "text",
+		"a map":                map[string]any{"text": true},
+		"a list with a number": []any{"text", 42},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := NewRegistry().Register(Tool{
+				Name:       "shout",
+				Surface:    func(map[string]any) string { return "" },
+				Handler:    func(context.Context, map[string]any) (engine.Writes, error) { return nil, nil },
+				Parameters: map[string]any{"required": required},
+			})
+			if err == nil {
+				t.Fatal("want a registration error for a required list that cannot be read")
+			}
+			if !strings.Contains(err.Error(), "required") {
+				t.Errorf("error %q does not name the field", err)
+			}
+		})
+	}
+}
+
+// A schema with no "required" key requires nothing, which is ordinary and
+// must stay silent.
+func TestRegisterAcceptsASchemaWithNoRequiredList(t *testing.T) {
+	err := NewRegistry().Register(Tool{
+		Name:       "shout",
+		Surface:    func(map[string]any) string { return "" },
+		Handler:    func(context.Context, map[string]any) (engine.Writes, error) { return nil, nil },
+		Parameters: map[string]any{"type": "object"},
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+}
