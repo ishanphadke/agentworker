@@ -133,6 +133,13 @@ type Checkpoint struct {
 	// may not answer until a later process.
 	ParkPayload json.RawMessage
 
+	// ParkSurface is what the parked call would do, as the Runner of the
+	// node named Node described it when it parked (see Result.ParkSurface).
+	// It is carried for a person to read, since a payload only its Runner
+	// can decode is no use to an inbox, and the engine never interprets
+	// it. Empty for a human node, which has a prompt instead.
+	ParkSurface string
+
 	CreatedAt time.Time
 }
 

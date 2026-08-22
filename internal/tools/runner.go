@@ -213,6 +213,12 @@ func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *
 // track of what it was asking about, which is a bug in the caller, and
 // running it would let an approval for one call stand for another. So it
 // fails loudly instead, running nothing and recording nothing.
+//
+// The span and the denial then name the surface out of ask, the one the
+// person was shown, rather than the one just rebuilt. The check above
+// makes the two equal whenever this runs, so the choice is about what the
+// record means: the audit trail says what was approved, and never has to
+// be read as what the live definition happened to produce at resume.
 func (tr *ToolRunner) Finish(ctx context.Context, call Call, ask Ask, outcome observability.AskOutcome) (engine.Writes, error) {
 	tool, surface, err := tr.resolve(call)
 	if err != nil {
@@ -230,7 +236,7 @@ func (tr *ToolRunner) Finish(ctx context.Context, call Call, ask Ask, outcome ob
 	span := observability.Span{
 		SessionID: threadID,
 		Tool:      tool.Name,
-		Surface:   surface,
+		Surface:   ask.Surface,
 		Verdict:   permissions.VerdictAsk,
 		Rule:      rule,
 		Ask:       &outcome,
@@ -240,7 +246,7 @@ func (tr *ToolRunner) Finish(ctx context.Context, call Call, ask Ask, outcome ob
 		if recErr := tr.record(ctx, span); recErr != nil {
 			return nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 		}
-		return nil, &DeniedError{Tool: tool.Name, Surface: surface, Rule: rule, Reason: "denied by the person asked"}
+		return nil, &DeniedError{Tool: tool.Name, Surface: ask.Surface, Rule: rule, Reason: "denied by the person asked"}
 	}
 
 	writes, err := tool.Handler(ctx, call.Args)
@@ -268,7 +274,10 @@ func (tr *ToolRunner) Run(ctx context.Context, n *engine.Node, s *engine.State) 
 		return engine.Result{}, err
 	}
 	if ask != nil {
-		return engine.ParkFor(ask)
+		// The surface rides beside the payload as the one thing the person
+		// is shown: the string the rules were matched against, which is
+		// exactly what they are being asked to judge.
+		return engine.ParkFor(ask, ask.Surface)
 	}
 	return engine.Result{Writes: writes}, nil
 }

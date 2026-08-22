@@ -6,13 +6,14 @@ What works today:
 
 - **`agentworker agent run <path>`** runs a definition to a terminal state or to a pause. This is the headline: the whole stack under `internal/` is reachable from this one command, and until the daemon exists it is the only way to execute an agent. Documented below.
 - **`agentworker agent validate <path>`** loads a definition the way `agent run` does (parse, inline subgraphs, validate) and then checks it against the same registry `agent run` would dispatch to, so a graph that validates is a graph that will run. An `fn` no builtin implements is a warning and the file still counts as valid. A capability that exists being used wrongly is an error and exits 1.
+- **`agentworker agent list <definition>`** shows every thread waiting for a person, one block per thread in the same shape a run prints when it parks. It takes the definition because a checkpoint does not record which graph wrote it, so resolving a waiting thread's prompt and routes needs the graph in hand. A thread parked on a node the definition no longer has is still listed, with a note. An empty inbox says so and exits 0. Documented below.
+- **`agentworker agent resume <definition> <thread> <route>`** answers a parked thread and continues it through the same run loop `agent run` uses. `--at` defaults to the thread's latest checkpoint and is accepted explicitly so a stale callback is refused, `--set` supplies the values a human node takes, and `--grant` also allows the exact surface on this thread from then on. Documented below.
 
 Not yet, and each prints "not implemented yet" rather than pretending:
 
 - **`agentworker init`**: creating `~/.agentworker/` with a config and a starter agent, detecting a local Ollama at `localhost:11434`, and reporting honestly what the model it finds can do (tool calling? structured output?).
 - **`agentworker chat`**: an interactive session with an agent, no daemon required.
 - **`agentworker up`**: the worker daemon (scheduler, HTTP server, dashboard), the mode where agentworker is a persistent worker rather than a chatbot. Neither `internal/scheduler` nor `internal/server` has code yet.
-- **`agentworker agent list`**: listing the definitions in `agents/`.
 
 This package does wiring only: flag parsing, config loading, and constructing the objects defined in `internal/`. No business logic lives here.
 
@@ -29,7 +30,32 @@ Loads the definition, builds a registry over the real backends (`internal/functi
 - **Permission rules** come from `<home>/permissions.yaml` (or `--permissions <path>`) with the `deny:`/`ask:`/`allow:` grouping `agents/README.md` documents, plus repeatable `--deny`, `--ask`, and `--allow` for the run in front of you. The default is no rules at all, which fails closed: a call matching nothing is an ask, and an ask parks the run.
 - **Model nodes** are supported, not required. `--model-url` points at any OpenAI-compatible server; unset means `http://localhost:11434/v1`.
 - **Memory** is opt-in and machine-local, never named in the portable YAML: `--memory-dir` points at the store directory and `--memory-group` names the group the run belongs to (creating it if needed), and both together register `load_memory`, `read_memory`, and `update_memory` in the same registry as the builtins, permission-gated and spanned like everything else. The group's bundled default-allow rules are layered under whatever rules you pass, so own-group memory access runs unattended while a `deny` of yours still wins. Without the flags the tools are not registered, and a graph naming one fails with the ordinary unregistered-tool error. Writes land on a per-thread run branch. When the run succeeds the branch merges into the group, keeping its per-call commits. When it fails the branch is discarded, and while it is parked the branch is left alone for the invocation that resumes it. A merge that conflicts with what the group accumulated in the meantime keeps the branch, reports the conflicting keys on stderr, and exits 4.
-- **A parked run exits** rather than waiting, reporting the thread, the node, the checkpoint an answer is given against, and the choices. Answering one is not implemented yet.
+- **A parked run exits** rather than waiting, reporting the thread, the node, what the call would do (the surface a permission ask was judged by; a human node has a prompt instead), the checkpoint an answer is given against, and the choices, and then the exact `agent resume` line that answers it.
 - **Stale asks expire at startup.** Before the run starts, `agent run` sweeps its own store and marks any thread parked longer than its approval expiry (3 days by default, and a `human` node may set its own, including never) as abandoned, naming on stderr what it changed and saying nothing otherwise. There is no daemon yet to run the sweep, so the CLI's own startup is when it happens, and until then a parked run would otherwise wait forever. The sweep covers every thread in the store, not only this graph's, and it reads human-node expiry overrides from the graph being run, since a checkpoint does not record which graph wrote it.
 
 Exit codes: `0` the run succeeded, `1` it failed or could not start, `2` the command line was wrong, `3` it is waiting for a person, `4` it succeeded but its memory conflicts with the group and needs a person.
+
+## `agent list`
+
+```
+agentworker agent list [--home DIR] <definition>
+```
+
+Reads the inbox: every thread the store holds that is waiting for a person, rendered in the same block `agent run` prints when it parks, so a user sees the same thing from `list` that they saw when the run stopped. It runs no graph and dispatches nothing. The definition is required, because a checkpoint does not record which graph wrote it (`agentworker-5kj`/`84p`), so a waiting thread's prompt and routes are resolved from the graph passed here. A thread parked on a node this definition does not have is still listed, with only what the checkpoint recorded and a note. An ask already past its approval expiry is left out, since the next `agent run` sweep abandons it. An empty inbox prints one line and exits 0.
+
+The scan is `Threads()` plus `Latest()` per thread, filtered on `awaiting_approval` (`engine.Pending`), which is O(threads) and unindexed. An indexed query is a later step taken against a real polling number, not up front.
+
+## `agent resume`
+
+```
+agentworker agent resume [flags] <definition> <thread> <route>
+```
+
+Answers a parked thread and continues it. It calls `Approve(thread, at, route, writes)` and then drives the run through the same loop `agent run` reaches after `Start`, so the two report a success, a failure, or a re-park identically.
+
+- **`<route>`** is the label the person chose: `approve` or `deny` for a permission ask, or one of a human node's own routes.
+- **`--at`** defaults to the thread's latest checkpoint and is accepted explicitly so a stale callback, one answering a checkpoint that is no longer current, is refused rather than silently retargeted at whatever the thread is parked on now.
+- **`--set name=value`** supplies the values a human node takes, read as the type the channel declares, exactly as `agent run` reads them.
+- **`--grant`** also allows this exact surface on this thread from now on. The grant is a thread-scoped, durable `Allow` rule (`tool(surface)`, in the wire format `permissions.yaml` uses), written to `<home>/grants/<thread>.yaml` and layered into the rule set on every resume of the thread by appending to the `Allow` slice, exactly as the memory defaults are layered. The engine's deny beats ask beats allow then does the rest: a granted surface runs unattended on this thread while a `deny` of yours still wins over it. A grant wider than a thread is a `permissions.yaml` edit, out of scope. `--grant` on a human node, which has no surface, is a usage error.
+
+Exit codes match `agent run`'s: `0` the resumed run succeeded, `1` it failed or the answer was refused (a stale `--at`, a route the node does not offer), `2` the command line was wrong, `3` it parked again on a later ask.

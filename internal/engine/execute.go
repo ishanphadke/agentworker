@@ -79,6 +79,15 @@ type Result struct {
 	// the Runner remembered in a field of its own is gone by then. It is
 	// ignored unless Park is set.
 	ParkPayload json.RawMessage
+
+	// ParkSurface is what the parked call would do, in the Runner's own
+	// words, for a person to judge. The engine stores it on the checkpoint
+	// beside ParkPayload and never interprets it: it is a display field
+	// for whatever renders the wait, not a decoded payload. internal/tools
+	// passes the permission surface here, the one string its rules were
+	// matched against. A Runner with nothing to show leaves it empty, as a
+	// human node's park does. Ignored unless Park is set.
+	ParkSurface string
 }
 
 // Executor runs a graph to a terminal state.
@@ -317,7 +326,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			// whatever side effect it had, but its Result is discarded
 			// here and it runs again on resume; see internal/tools' README
 			// for why that is a known limitation rather than a solved one.
-			return e.park(ctx, cur, id, res.ParkPayload)
+			return e.park(ctx, cur, id, res.ParkPayload, res.ParkSurface)
 		}
 
 		if len(res.Writes) > 0 {
@@ -683,12 +692,15 @@ func (e *Executor) parkedOn(active []string) string {
 // by attaching an Answer for id and handing the step to Run again.
 //
 // payload is the Runner's own bookkeeping for the parked call, kept here
-// so it can be handed back on the Answer (see Result.ParkPayload).
-func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload json.RawMessage) (*Checkpoint, error) {
+// so it can be handed back on the Answer (see Result.ParkPayload), and
+// surface is what the call would do, kept for whoever renders the wait
+// (see Result.ParkSurface).
+func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload json.RawMessage, surface string) (*Checkpoint, error) {
 	out := cur.Clone()
 	out.Status = StatusAwaitingApproval
 	out.Node = id
 	out.ParkPayload = payload
+	out.ParkSurface = surface
 	// Cleared because Clone carries forward the Answer this step already
 	// consumed, and a checkpoint waiting on a person must not look like
 	// one a person has answered. Approve overwrites it before it could be
