@@ -2,11 +2,16 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/permissions"
 )
 
 // documentRoot lays out the tree every case below reads against:
@@ -378,5 +383,262 @@ func TestDocumentModeCheckRefusesIrregularFiles(t *testing.T) {
 	}
 	if err := checkDocumentMode("fine.txt", 0o644); err != nil {
 		t.Errorf("checkDocumentMode on a plain file: %v", err)
+	}
+}
+
+// documentRunner builds the chokepoint a real call goes through: the tool
+// in a registry, behind a ToolRunner holding the rules. A test that only
+// calls Surface or Handler is testing a half of the check, and the half it
+// leaves out is where a bypass hides.
+func documentRunner(t *testing.T, root string, deny, allow []string) (*ToolRunner, *spyRecorder) {
+	t.Helper()
+	reg := NewRegistry()
+	if err := reg.Register(DocumentExtractTool(root)); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	rec := &spyRecorder{}
+	tr, err := NewToolRunner(reg, mustRuleSet(t, deny, nil, allow), rec)
+	if err != nil {
+		t.Fatalf("NewToolRunner: %v", err)
+	}
+	return tr, rec
+}
+
+// dispatchDocument makes the call an agent loop makes once a model has
+// named the tool and a path. The context carries a thread id because
+// every verdict is recorded, and a span without one does not validate.
+func dispatchDocument(t *testing.T, ctx context.Context, tr *ToolRunner, path string) (engine.Writes, *Ask, error) {
+	t.Helper()
+	return tr.Dispatch(ctx, Call{Tool: "document_extract", Args: map[string]any{"document": path}})
+}
+
+// sameFileUnderAnotherName reports whether the volume holding root resolves
+// spelling to the file at real, which is what makes a scoped deny bypassable
+// by re-spelling. macOS and Windows do, most Linux volumes do not, and the
+// cases below are only meaningful where it does.
+func sameFileUnderAnotherName(t *testing.T, root, real, spelling string) bool {
+	t.Helper()
+	a, err := os.Lstat(filepath.Join(root, filepath.FromSlash(real)))
+	if err != nil {
+		t.Fatalf("Lstat %s: %v", real, err)
+	}
+	b, err := os.Lstat(filepath.Join(root, filepath.FromSlash(spelling)))
+	if err != nil {
+		return false
+	}
+	return os.SameFile(a, b)
+}
+
+// A deny rule is matched against the surface, and permissions.Match is
+// case-sensitive by documented contract. So on any volume that folds case,
+// the surface has to name the file the read will actually reach: reporting
+// the caller's spelling lets "deny document_extract(secrets/*)" be walked
+// straight past by capitalising the directory.
+func TestDocumentExtractDispatchDeniesEveryCaseOfADeniedPath(t *testing.T) {
+	ctx := threadContext(t, "docs-case")
+	root, _ := documentRoot(t)
+	tr, rec := documentRunner(t, root,
+		[]string{"document_extract(secrets/*)"},
+		[]string{"document_extract(*)"})
+
+	for _, spelling := range []string{
+		"secrets/private.md",
+		"Secrets/private.md",
+		"SECRETS/private.md",
+		"sEcReTs/PrIvAtE.Md",
+	} {
+		if !sameFileUnderAnotherName(t, root, "secrets/private.md", spelling) {
+			continue
+		}
+		writes, ask, err := dispatchDocument(t, ctx, tr, spelling)
+		var denied *DeniedError
+		if !errors.As(err, &denied) {
+			t.Errorf("Dispatch(%q) = writes %v, ask %v, err %v; want a DeniedError: it names the file secrets/* denies", spelling, writes, ask, err)
+			continue
+		}
+		if denied.Surface != "secrets/private.md" {
+			t.Errorf("Dispatch(%q) denied at surface %q, want %q: the surface has to name the file whose bytes the read would return", spelling, denied.Surface, "secrets/private.md")
+		}
+	}
+	for _, span := range rec.all() {
+		if span.Verdict != permissions.VerdictDeny {
+			t.Errorf("recorded span %+v, want every one of them a deny", span)
+		}
+	}
+}
+
+// The same hole, reached by writing the accent differently. Composed and
+// decomposed spellings of one name are one file on APFS, and two different
+// strings to a rule.
+func TestDocumentExtractDispatchDeniesADifferentlyNormalizedSpelling(t *testing.T) {
+	const (
+		composed   = "secrets/caf\u00e9.md"
+		decomposed = "secrets/cafe\u0301.md"
+	)
+	ctx := threadContext(t, "docs-normalization")
+	root, _ := documentRoot(t)
+	writeDoc(t, filepath.Join(root, filepath.FromSlash(composed)), "the private one\n")
+	if !sameFileUnderAnotherName(t, root, composed, decomposed) {
+		t.Skip("this volume keeps the two normalizations apart, so the decomposed spelling names no file")
+	}
+
+	tr, _ := documentRunner(t, root,
+		[]string{"document_extract(" + composed + ")"},
+		[]string{"document_extract(*)"})
+
+	writes, ask, err := dispatchDocument(t, ctx, tr, decomposed)
+	var denied *DeniedError
+	if !errors.As(err, &denied) {
+		t.Fatalf("Dispatch(decomposed) = writes %v, ask %v, err %v; want a DeniedError: it is the same file the rule names", writes, ask, err)
+	}
+	if denied.Surface != composed {
+		t.Errorf("denied at surface %q, want %q", denied.Surface, composed)
+	}
+}
+
+// A hard link is a second name for bytes that live somewhere else, and
+// nothing about the link records where. The mode check sees a regular
+// file, os.Root sees a name inside the root, and the read hands over a
+// sibling checkout's contents under a surface that names neither.
+func TestDocumentExtractRefusesAHardLinkToOutsideTheRoot(t *testing.T) {
+	root, outside := documentRoot(t)
+	if err := os.Link(filepath.Join(outside, "stolen.md"), filepath.Join(root, "innocent.md")); err != nil {
+		t.Skipf("this volume will not hard link: %v", err)
+	}
+
+	text, err := extract(t, root, "innocent.md")
+	if err == nil {
+		t.Fatalf("extract read %q through a hard link to a file outside the root, want a refusal", text)
+	}
+	if strings.Contains(text, "not yours") {
+		t.Errorf("the outside file's text came back: %q", text)
+	}
+	if !strings.Contains(err.Error(), "hard link") {
+		t.Errorf("error is %q, want one naming the link", err)
+	}
+}
+
+// Every other refusal names the relative path and nothing else. These
+// three used to leak either an unreadable extension or the absolute root.
+func TestDocumentExtractErrorsStayReadableAndRelative(t *testing.T) {
+	root, _ := documentRoot(t)
+	writeDoc(t, filepath.Join(root, "space.md "), "trailing space in the name\n")
+	writeDoc(t, filepath.Join(root, "trailingdot.md."), "trailing dot in the name\n")
+	long := strings.Repeat("z", 4096) + ".md"
+
+	for _, tc := range []struct {
+		path           string
+		want, unwanted string
+		reason         string
+	}{
+		{path: "space.md ", want: `".md "`, unwanted: "", reason: "an extension that is only visibly odd when it is quoted"},
+		{path: "trailingdot.md.", want: "no extension", unwanted: "read . files", reason: "a trailing dot is not an extension"},
+		{path: long, want: "file name too long", unwanted: root, reason: "no refusal may name the absolute root"},
+	} {
+		_, err := extract(t, root, tc.path)
+		if err == nil {
+			t.Errorf("extract(%.30q) succeeded, want a refusal", tc.path)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("extract(%.30q) failed with %q, want it to contain %q: %s", tc.path, err, tc.want, tc.reason)
+		}
+		if tc.unwanted != "" && strings.Contains(err.Error(), tc.unwanted) {
+			t.Errorf("extract(%.30q) failed with %q, which must not contain %q: %s", tc.path, err, tc.unwanted, tc.reason)
+		}
+	}
+}
+
+// A rule scoped inside the root must not be reachable by a path that
+// leaves it. The surface of an escape is the absolute file it really
+// names, so "notes/*" cannot span it however the '..' are arranged, and
+// permissions.Match having no separators (agentworker-iom) does not help
+// the caller. Nothing is allowed, and nothing is read.
+func TestDocumentExtractDispatchLeavesAnEscapeOutsideEveryScopedRule(t *testing.T) {
+	ctx := threadContext(t, "docs-escape")
+	root, outside := documentRoot(t)
+	tr, rec := documentRunner(t, root, nil, []string{"document_extract(notes/*)"})
+
+	for _, path := range []string{
+		"../elsewhere/stolen.md",
+		"notes/../../elsewhere/stolen.md",
+		"../../../../etc/shadow",
+		filepath.Join(outside, "stolen.md"),
+		"/etc/shadow",
+	} {
+		writes, ask, err := dispatchDocument(t, ctx, tr, path)
+		if writes != nil {
+			t.Errorf("Dispatch(%q) returned writes %v, want none", path, writes)
+		}
+		if ask == nil {
+			t.Errorf("Dispatch(%q) = err %v, want the scoped rule to miss and the call to stop at an ask", path, err)
+			continue
+		}
+		if !filepath.IsAbs(ask.Surface) || strings.Contains(ask.Surface, "..") {
+			t.Errorf("Dispatch(%q) asked about %q, want the absolute file it really names", path, ask.Surface)
+		}
+		if permissions.Match("notes/*", ask.Surface) {
+			t.Errorf("the rule notes/* matches the escape surface %q, so a grant inside the root reaches outside it", ask.Surface)
+		}
+	}
+	if spans := rec.all(); len(spans) != 0 {
+		t.Errorf("recorded %d spans, want none: an ask is recorded when it is answered", len(spans))
+	}
+}
+
+// The confinement is os.Root's rather than the checks in front of it, so
+// swapping a link in behind those checks must not change what comes back.
+// The read either gets the file inside the root or fails, never the file
+// outside it.
+func TestDocumentExtractNeverEscapesUnderASymlinkSwap(t *testing.T) {
+	const (
+		iterations = 10000
+		inside     = "the one under the root\n"
+		stolen     = "not yours"
+	)
+	root, outside := documentRoot(t)
+	target := filepath.Join(root, "swap.md")
+	writeDoc(t, target, inside)
+
+	stop := make(chan struct{})
+	var swapper sync.WaitGroup
+	swapper.Add(1)
+	go func() {
+		defer swapper.Done()
+		link := filepath.Join(outside, "stolen.md")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			os.Remove(target)
+			os.Symlink(link, target)
+			os.Remove(target)
+			os.WriteFile(target, []byte(inside), 0o600)
+		}
+	}()
+
+	var read, escaped, refused int
+	for range iterations {
+		text, err := extract(t, root, "swap.md")
+		switch {
+		case err != nil:
+			refused++
+		case strings.Contains(text, stolen):
+			escaped++
+		default:
+			read++
+		}
+	}
+	close(stop)
+	swapper.Wait()
+
+	if escaped != 0 {
+		t.Fatalf("%d of %d reads came back with the file outside the root", escaped, iterations)
+	}
+	t.Logf("%d iterations: %d read the file under the root, %d refused, 0 escaped", iterations, read, refused)
+	if refused == 0 {
+		t.Error("no iteration hit the swap, so this proved nothing about the race")
 	}
 }
