@@ -3,10 +3,17 @@ package permissions
 // Hook is the programmatic escape hatch for policies that patterns cannot
 // express: user-supplied logic consulted before rule evaluation.
 //
-// This milestone declares the contract only; execution machinery (running
-// hooks as subprocesses, wiring them into tool dispatch) arrives with the
-// tools layer. The invariants below are part of the contract now, so hook
-// implementations and the future dispatch pipeline agree from day one:
+// Nothing executes hooks today. The tools layer exists, and its dispatch
+// chokepoint (ToolRunner.Run in internal/tools) calls Evaluate directly
+// with no hook step in front of it, and Evaluate itself consults no hooks.
+// A Hook implemented against this interface fires nowhere, so do not build
+// a safety control on it: a policy that has to hold now belongs in rules.
+// Wiring hooks into dispatch or removing them waits on a real caller
+// (agentworker-8of).
+//
+// The invariants below are the contract a future dispatch pipeline will
+// honour, kept so hook implementations written now and that pipeline agree
+// from day one:
 //
 //   - Hooks run before rule evaluation.
 //   - HookDeny is final: the call is blocked no matter what the rules say.
