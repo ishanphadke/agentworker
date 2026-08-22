@@ -135,6 +135,14 @@ Both counters are scoped to the run rather than to a node entry. A per-entry cou
 
 The constraint that does survive lives inside a single node. A node performing several side effects that fails partway will repeat the earlier ones on retry, so [retry policies apply per node attempt and side effects are wrapped individually](https://www.langchain.com/blog/fault-tolerance-in-langgraph). The axis worth encoding is retry safety. Determinism is not required.
 
+### A parked tool node reruns its super-step
+
+The same rerun discipline reaches across a super-step when a `tool` node parks on a permission `ask`. The node discovers the ask from inside its own run, after siblings earlier in the step may already have executed, and a step's writes fold together only at its end. So a park discards the step, and the resume runs the whole step again, the asking node included. Every `tool` node must tolerate a rerun, which keeps this within contract. It does mean a sibling with a real side effect, forked alongside a node that can ask, sees that side effect happen twice: once before the park and once on resume.
+
+`validateHumanForks` rejects a `human` node sharing a fork with anything else for a related reason, and no load-time rule does the same for a `tool` node that can ask. One is not straightforward: whether a given tool node will ask depends on the permission rules in force at run time, not on the graph, so the loader cannot tell an asking tool node from one whose call will be allowed outright.
+
+This is a stated limitation, not a planned fix. No real workflow has hit it. If one does, the two candidates on record are a conservative load-time rule that forbids any `tool` node from sharing a fork with a side-effecting sibling regardless of rules, which may reject reasonable graphs, and narrowing resume so siblings that completed before the park are not rerun, which changes super-step semantics. Tracked as agentworker-6js.
+
 ### Checkpoint granularity
 
 `agent` nodes checkpoint every step, so a crash resumes at the last tool call instead of the top of the loop. Every checkpoint carries its owning node and a depth, which lets the dashboard collapse a hundred inner steps under their agent and lets rewind address graph steps by name.
@@ -233,6 +241,8 @@ With no fixed path, spend is the only control surface, which is what makes the t
 - **Scheduled and sleep-time graphs.** The scheduler means a graph can be triggered instead of invoked. Memory consolidation is a graph whose whole purpose is to run while the machine is idle.
 
 ## 9. Deferred
+
+Deferred on purpose, and tracked as agentworker-y87 so a deferred item has a home in the tracker when one of them is asked for.
 
 - **Dynamic subgraphs**, and with them orchestrator-workers. Static composition covers reuse. Runtime graph mutation breaks round-tripping.
 - **Delta storage for append channels.** Per-channel versioning already avoids rewriting unchanged channels, and it does nothing for a channel that grows every step. Delta storage would fix that, at the cost of reconstruction on resume. Retention already prunes the common case, so this waits until storage becomes a real complaint.

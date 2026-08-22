@@ -218,3 +218,46 @@ func TestRegistryResumeRejectsABackendThatIsNotAResumer(t *testing.T) {
 		t.Errorf("error should name the kind that cannot resume, got: %v", err)
 	}
 }
+
+// askingBackend parks like parkingBackend and also says which choices its
+// park offers, the extra a backend takes on so Approve can refuse a route
+// it never offered.
+type askingBackend struct {
+	parkingBackend
+	routes []string
+}
+
+func (b *askingBackend) AskRoutes(n *Node) []string { return b.routes }
+
+// A Registry satisfies Asker whatever its backends do, the same way it
+// satisfies Resumer and Contract, so what it offers for a node has to come
+// from the backend registered for that node's kind and no other.
+func TestRegistryDelegatesAskRoutesToTheBackendForTheKind(t *testing.T) {
+	reg := NewRegistry().
+		Register(KindTool, &askingBackend{routes: []string{"approve", "deny"}}).
+		Register(KindFunction, &askingBackend{routes: []string{"ack"}})
+
+	var a Asker = reg
+	got := a.AskRoutes(&Node{ID: "risky", Kind: KindTool})
+	if len(got) != 2 || got[0] != "approve" || got[1] != "deny" {
+		t.Errorf("AskRoutes = %q, want the tool backend's [approve deny]", got)
+	}
+}
+
+// Declaring a vocabulary is optional. A backend that is not an Asker, and a
+// kind with no backend at all, both have to come back as nothing to say
+// rather than as a panic or an invented answer.
+func TestRegistryReportsNoAskRoutesWhereTheBackendIsNotAnAsker(t *testing.T) {
+	reg := NewRegistry().Register(KindTool, &parkingBackend{})
+
+	for _, n := range []Node{
+		{ID: "risky", Kind: KindTool},
+		{ID: "ask", Kind: KindModel},
+	} {
+		t.Run(n.Kind.String(), func(t *testing.T) {
+			if got := reg.AskRoutes(&n); got != nil {
+				t.Errorf("AskRoutes = %q, want nil", got)
+			}
+		})
+	}
+}
