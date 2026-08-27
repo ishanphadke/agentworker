@@ -267,6 +267,15 @@ func ReadMemoryTool(search Searcher) tools.Tool {
 // is why nil is a composition choice rather than a defect. Blocks are
 // never embedded: the vector tier indexes records, and the intro tier is
 // read whole.
+//
+// Wiring an embedder over a store whose embedding index was never
+// established is a composition mistake, not a degradation mode, and
+// writeRecord refuses every record write with ErrNoEmbeddingIndex rather
+// than writing one. The refusal is per-write because this constructor
+// has neither a context to read the store with nor an error to return,
+// so the check cannot happen here. A composition root that wants to fail
+// at startup asks the store itself, the way cmd/agentworker does before
+// building the embedder it passes.
 func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 	return tools.Tool{
 		Name:        toolUpdateMemory,
@@ -373,6 +382,15 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 // writeRecord performs update_memory's record write: the record, and its
 // embedding when an embedder is wired.
 //
+// The precondition, when embed is non-nil, is that the store has an
+// embedding index: the vector tier's identity, established once by
+// EnsureEmbeddingIndex, is what PutRecordEmbedding writes against. An
+// embedder wired over a store that has none is a composition mistake
+// that no write can recover from, so it is checked here, on the branch
+// being written, before anything is committed. Checking it after the
+// record write is what agentworker-4kd was: the call failed every time
+// and left a bare record on the run branch each time it did.
+//
 // The vector is computed before the record is written, and a failure at
 // either step fails the whole call rather than degrading to a
 // keyword-only write. Degrading would be the worse failure by far. A
@@ -409,6 +427,9 @@ func writeRecord(ctx context.Context, s *Store, embed Embedder, run Run, o Origi
 	if embed == nil {
 		return s.PutRecord(ctx, run, o, content, supersedes...)
 	}
+	if err := s.requireEmbeddingIndex(ctx, run.Branch); err != nil {
+		return "", WriteResult{}, err
+	}
 	vec, err := embed.Embed(ctx, content)
 	if err != nil {
 		return "", WriteResult{}, fmt.Errorf("embedding the record: %w", err)
@@ -425,6 +446,26 @@ func writeRecord(ctx context.Context, s *Store, embed Embedder, run Run, o Origi
 		res = stored
 	}
 	return id, res, nil
+}
+
+// requireEmbeddingIndex fails with ErrNoEmbeddingIndex unless ref
+// carries an embedding index identity. It reads the identity where
+// PutRecordEmbedding reads it, on the branch being written, because a
+// crashed migration can leave one branch stamped and another not, and
+// the branch the write lands on is the one whose answer decides that
+// write. Only writeRecord's precondition needs it, so it lives here
+// beside that caller for the reason headCommit does.
+func (s *Store) requireEmbeddingIndex(ctx context.Context, ref string) error {
+	return s.withRef(ctx, ref, func(conn *sql.Conn) error {
+		_, ok, err := readEmbeddingIndex(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNoEmbeddingIndex
+		}
+		return nil
+	})
 }
 
 // headCommit returns the commit hash at ref's head. It lives here rather
