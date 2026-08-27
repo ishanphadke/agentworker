@@ -219,10 +219,14 @@ func harvestConflicts(ctx context.Context, conn *sql.Conn, run Run) error {
 		// column renamed on one side is absent from the conflict table, and
 		// the generated query then names a column that is not there. Losing a
 		// key must not cost the caller the typed error or the other tables'
-		// keys, so the table degrades to the keyless form either way.
+		// keys, so the table degrades to the keyless form. The reason rides
+		// along in KeyErrors rather than being dropped, so a keyless table
+		// can still say whether it has no primary key or whether deriving
+		// one failed.
 		keys, err := conflictKeys(ctx, conn, table)
-		if err != nil || len(keys) == 0 {
+		if err != nil {
 			mc.Keys = append(mc.Keys, ConflictKey{Table: table})
+			mc.noteKeyError(table, err)
 			continue
 		}
 		for _, k := range keys {
@@ -248,41 +252,129 @@ func harvestConflicts(ctx context.Context, conn *sql.Conn, run Run) error {
 //
 // Dolt gives every base column three copies in dolt_conflicts_<table>,
 // prefixed our_, their_, and base_, and a row added on one side only
-// leaves the other copies NULL, hence the coalesce. The cast is what
-// makes a non-string key column render, and a composite key joins its
-// parts with a comma. A table with no primary key yields no key columns
-// and so no keys, which leaves the caller with nothing but a table name.
+// leaves the other copies NULL, hence the coalesce. Each key column is
+// selected as its own result column and the parts are joined in Go, so
+// the join can escape its own delimiter.
+//
+// The result is a non-empty slice or an error. A table with no primary
+// key, a key that cannot be read, and a conflict table that lists no rows
+// all come back as errors, which leaves the caller one thing to test and
+// always a reason to report for a missing key.
 func conflictKeys(ctx context.Context, conn *sql.Conn, table string) ([]string, error) {
 	cols, err := primaryKeyColumns(ctx, conn, table)
 	if err != nil {
 		return nil, fmt.Errorf("reading key columns of %s: %w", table, err)
 	}
 	if len(cols) == 0 {
-		return nil, nil
+		return nil, fmt.Errorf("deriving a key for %s: %w", table, ErrNoPrimaryKey)
 	}
 	parts := make([]string, len(cols))
 	for i, col := range cols {
-		parts[i] = fmt.Sprintf(
-			"coalesce(cast(`our_%[1]s` AS char), cast(`their_%[1]s` AS char), cast(`base_%[1]s` AS char), '')",
-			col)
+		parts[i] = conflictKeyExpr(col)
 	}
-	q := "SELECT concat_ws(',', " + strings.Join(parts, ", ") +
-		") FROM `dolt_conflicts_" + table + "`"
-	keys, err := queryStrings(ctx, conn, q)
+	q := "SELECT " + strings.Join(parts, ", ") +
+		" FROM `dolt_conflicts_" + table + "`"
+	rows, err := queryStringRows(ctx, conn, q)
 	if err != nil {
 		return nil, fmt.Errorf("reading conflicts on %s: %w", table, err)
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("dolt_conflicts_%s reports a conflict but holds no rows", table)
+	}
+	keys := make([]string, len(rows))
+	for i, row := range rows {
+		keys[i] = renderConflictKey(row)
 	}
 	return keys, nil
 }
 
+// conflictKeyExpr renders one key column of a conflict table as text,
+// preferring our copy, then theirs, then the base.
+//
+// A binary column is hexed rather than cast. On this engine
+// cast(x'00ff10' AS char) is NULL, so casting a key that holds non-UTF-8
+// bytes would leave every coalesce arm NULL and collapse every row of the
+// table onto the same empty key. hex() also keeps a binary(N) column's
+// NUL padding visible instead of trailing it invisibly onto the key.
+func conflictKeyExpr(col keyColumn) string {
+	arm := func(prefix string) string {
+		ref := "`" + prefix + "_" + col.name + "`"
+		if binaryKeyType(col.typ) {
+			return "hex(" + ref + ")"
+		}
+		return "cast(" + ref + " AS char)"
+	}
+	return "coalesce(" + arm("our") + ", " + arm("their") + ", " + arm("base") + ", '')"
+}
+
+// binaryKeyType reports whether an information_schema data type holds raw
+// bytes, which a cast to char cannot render.
+func binaryKeyType(typ string) bool {
+	switch strings.ToLower(typ) {
+	case "binary", "varbinary", "bit",
+		"blob", "tinyblob", "mediumblob", "longblob":
+		return true
+	}
+	return false
+}
+
+// conflictKeyEscaper disambiguates a composite key's parts. Without it
+// ("x,y","z") and ("x","y,z") both join to "x,y,z", so two rows that
+// conflicted separately would carry one key and the caller could not tell
+// them apart.
+var conflictKeyEscaper = strings.NewReplacer(`\`, `\\`, ",", `\,`)
+
+// renderConflictKey joins one conflicted row's key parts with a comma.
+// A single-part key is its part verbatim, which is what keeps every key
+// in the store's own schema exactly the value its column holds. Only a
+// composite key escapes, because only a composite key has a delimiter to
+// be ambiguous about.
+func renderConflictKey(parts []string) string {
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	escaped := make([]string, len(parts))
+	for i, p := range parts {
+		escaped[i] = conflictKeyEscaper.Replace(p)
+	}
+	return strings.Join(escaped, ",")
+}
+
+// keyColumn is one primary key column of a conflicted table: its name and
+// the data type that decides how conflictKeyExpr renders it.
+type keyColumn struct {
+	name string
+	typ  string
+}
+
 // primaryKeyColumns names table's primary key columns in key order on the
-// branch conn is pinned to. DATABASE() is the revision-qualified name of
-// that branch, so this reads the schema the merge actually conflicted on.
-func primaryKeyColumns(ctx context.Context, conn *sql.Conn, table string) ([]string, error) {
-	return queryStrings(ctx, conn,
-		"SELECT column_name FROM information_schema.statistics"+
-			" WHERE table_schema = DATABASE() AND table_name = ? AND index_name = 'PRIMARY'"+
-			" ORDER BY seq_in_index", table)
+// branch conn is pinned to, each with the data type it renders from.
+// DATABASE() is the revision-qualified name of that branch, so this reads
+// the schema the merge actually conflicted on.
+//
+// The join onto columns is a LEFT JOIN so that the key columns are still
+// whatever statistics reports even if a type does not come back. A column
+// with no type renders by the plain cast, which is what it did before
+// types were consulted at all, so a gap in columns costs at worst the
+// binary rendering and never a whole key component.
+func primaryKeyColumns(ctx context.Context, conn *sql.Conn, table string) ([]keyColumn, error) {
+	rows, err := queryStringRows(ctx, conn,
+		"SELECT s.column_name, c.data_type"+
+			" FROM information_schema.statistics s"+
+			" LEFT JOIN information_schema.columns c"+
+			" ON c.table_schema = s.table_schema AND c.table_name = s.table_name"+
+			" AND c.column_name = s.column_name"+
+			" WHERE s.table_schema = DATABASE() AND s.table_name = ?"+
+			" AND s.index_name = 'PRIMARY'"+
+			" ORDER BY s.seq_in_index", table)
+	if err != nil {
+		return nil, err
+	}
+	cols := make([]keyColumn, len(rows))
+	for i, row := range rows {
+		cols[i] = keyColumn{name: row[0], typ: row[1]}
+	}
+	return cols, nil
 }
 
 // Discard deletes run's branch and everything it committed, which is how
@@ -433,6 +525,39 @@ func branchExists(ctx context.Context, conn *sql.Conn, name string) (bool, error
 		return false, fmt.Errorf("checking branch %s: %w", name, err)
 	}
 	return n > 0, nil
+}
+
+// queryStringRows runs q and renders every column of every row as a
+// string, substituting "" for NULL. It is the multi-column companion to
+// queryStrings, and it takes its width from the result set so a caller
+// building a query column by column does not have to restate the count.
+func queryStringRows(ctx context.Context, conn *sql.Conn, q string, args ...any) ([][]string, error) {
+	rows, err := conn.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	var out [][]string
+	for rows.Next() {
+		vals := make([]sql.NullString, len(names))
+		dest := make([]any, len(names))
+		for i := range vals {
+			dest[i] = &vals[i]
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		row := make([]string, len(names))
+		for i, v := range vals {
+			row[i] = v.String
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
 }
 
 func queryStrings(ctx context.Context, conn *sql.Conn, q string, args ...any) ([]string, error) {
