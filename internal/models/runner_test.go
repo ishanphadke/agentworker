@@ -479,3 +479,42 @@ func TestRunDoesNotWriteAnUnmappedProperty(t *testing.T) {
 		t.Errorf("Writes[risk_level] = %v, want high", res.Writes["risk_level"])
 	}
 }
+
+// A model that keeps answering null for a required field fails here, in
+// the node that produced it. Before agentworker-anw Run succeeded with
+// the nil in its writes, the channel took it, and the run failed at the
+// next reader with that reader's name on the error.
+func TestRunnerRunNamesTheNodeWhenARequiredFieldStaysNull(t *testing.T) {
+	srv, fs := newFakeServer(t, `{"summary":null}`)
+	r := &Runner{BaseURL: srv.URL, RepairAttempts: 1}
+
+	n := &engine.Node{
+		ID:     "summarize",
+		Kind:   engine.KindModel,
+		Routes: []string{"done"},
+		Model: &engine.ModelNode{
+			Model:  "fast",
+			Prompt: "Summarize the window.",
+			OutputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"summary": map[string]any{"type": "string"}},
+				"required":   []any{"summary"},
+			},
+			Outputs: map[string]string{"summary": "digest"},
+		},
+	}
+
+	res, err := r.Run(context.Background(), n, nil)
+	if err == nil {
+		t.Fatalf("Run succeeded with Writes %#v, want it to fail: a nil in a string channel is otherwise the next reader's to fail on", res.Writes)
+	}
+	if !strings.Contains(err.Error(), `"summarize"`) {
+		t.Errorf("err = %v, want it to name the model node", err)
+	}
+	if !strings.Contains(err.Error(), "summary") || !strings.Contains(err.Error(), "null") {
+		t.Errorf("err = %v, want it to name the field and say it was null", err)
+	}
+	if fs.calls != 2 {
+		t.Errorf("server saw %d calls, want 2 (initial + one repair): the null must reach the repair loop", fs.calls)
+	}
+}

@@ -151,14 +151,47 @@ func TestAgentRunParksOnAPermissionAsk(t *testing.T) {
 	}
 }
 
+// A parked ask says what the call would do, in the words the permission
+// rules judged it by, so the person deciding sees the call and not only the
+// node that wants to make it. A human node has a prompt instead and carries
+// no surface, so its report has no line for one.
+func TestAgentRunReportsTheSurfaceAParkedAskWouldRun(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "shout.yaml", shoutDef)
+
+	code, stdout, stderr := runCLI(t, home,
+		"--thread", "parked-1",
+		"--set", `parts=["hello, world"]`,
+		path)
+	if code != exitParked {
+		t.Fatalf("exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "  surface    hello, world\n") {
+		t.Errorf("stdout does not show the surface the ask would run:\n%s", stdout)
+	}
+
+	gate := write(t, "gate.yaml", humanDef)
+	code, stdout, stderr = runCLI(t, home,
+		"--thread", "gate-1",
+		"--set", `parts=["ok"]`,
+		gate)
+	if code != exitParked {
+		t.Fatalf("exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+	if strings.Contains(stdout, "surface") {
+		t.Errorf("stdout shows a surface line for a human node, which has none:\n%s", stdout)
+	}
+}
+
 const humanDef = `
 version: v1
 name: gate
 entry: assemble
 
 state:
-  parts: { type: array }
-  brief: string
+  parts:  { type: array }
+  brief:  string
+  digest: string
 
 nodes:
   assemble:
@@ -546,4 +579,48 @@ func TestDocumentExtractIsRootedAtTheDefinitionsDirectory(t *testing.T) {
 		t.Errorf("the working directory's file was read:\n%s", stdout)
 	}
 	_ = stderr
+}
+
+// agent run and agent validate must agree, and for a while they did not:
+// validate refused a builtin called without an arg it reads, and run
+// loaded the same graph and died at that node mid-execution, which is the
+// late failure contract validation exists to prevent. This pins that the
+// one command that runs a graph applies the same check before it starts.
+func TestAgentRunRefusesAMiscalledBuiltinBeforeItStarts(t *testing.T) {
+	const def = `
+version: v1
+name: miscalled
+entry: check
+state:
+  version:   string
+  changelog: string
+  failures:  { type: array, reducer: append }
+nodes:
+  check:
+    kind: function
+    fn: changelog_has_entry
+    args:
+      release: version
+    routes: [present, missing]
+edges:
+  check:
+    present: check
+    missing: check
+`
+	home := t.TempDir()
+	path := write(t, "miscalled.yaml", def)
+
+	code, _, stderr := runCLI(t, home, "--set", "version=v1", path)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1: a miscalled builtin must be refused, not run\nstderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(stderr, "failed contract validation") {
+		t.Errorf("stderr does not say contract validation failed:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, `does not map arg "changelog"`) {
+		t.Errorf("stderr does not name the missing arg:\n%s", stderr)
+	}
+	if strings.Contains(stderr, "failed at node") {
+		t.Errorf("the run started and died at the node, which is the late failure this exists to prevent:\n%s", stderr)
+	}
 }

@@ -751,3 +751,130 @@ func TestSearchHybrid(t *testing.T) {
 		t.Fatalf("limit must cap fused results, got %+v", one)
 	}
 }
+
+// Invariant: a record written before the vector tier existed, or by a
+// keyword-only writer after it, is enumerable as unembedded even though
+// SearchVector can never surface it. The lifecycle is the ordinary one
+// from agentworker-78h, no crash needed: one run writes with no embedding
+// index, the index is established, a second run writes with an embedder.
+// The group then holds two records and vector search sees one. Watched
+// failing against a sabotaged implementation without the embedding
+// filter, which returned both records.
+func TestUnembeddedRecordsAfterIndexEstablished(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+
+	// Run one: no embedding index exists yet, so the write is keyword-only.
+	runA := testRun(t, s, "g", "ta")
+	bareID, _, err := s.PutRecord(ctx, runA, Origin{Thread: "ta", Seq: 1}, "written before the vector tier")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Merge(ctx, runA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UnembeddedRecords(ctx, "g"); !errors.Is(err, ErrNoEmbeddingIndex) {
+		t.Fatalf("want ErrNoEmbeddingIndex before the index exists, got %v", err)
+	}
+
+	// The index is established over a group that already holds a record.
+	if err := s.EnsureEmbeddingIndex(ctx, EmbeddingIndex{Model: "test-embed", Dimension: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run two: written with an embedder.
+	runB, err := s.Fork(ctx, "g", "tb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	embeddedID, _, err := s.PutRecord(ctx, runB, Origin{Thread: "tb", Seq: 1}, "written with an embedder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutRecordEmbedding(ctx, runB, Origin{Thread: "tb", Seq: 1}, embeddedID, []float32{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Merge(ctx, runB); err != nil {
+		t.Fatal(err)
+	}
+
+	recs, err := s.Records(ctx, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("group must hold both records, got %+v", recs)
+	}
+	hits, err := s.SearchVector(ctx, "g", []float32{1, 0}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].ID != embeddedID {
+		t.Fatalf("vector search must see only the embedded record, got %+v", hits)
+	}
+	bare, err := s.UnembeddedRecords(ctx, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bare) != 1 || bare[0].ID != bareID || bare[0].Content != "written before the vector tier" {
+		t.Fatalf("want exactly the one unembedded record with its content, got %+v", bare)
+	}
+
+	// The enumeration is what makes a backfill possible: a pass embeds
+	// what it found on its own run branch and merges, after which nothing
+	// is left unembedded and vector search sees both.
+	runC, err := s.Fork(ctx, "g", "tc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range bare {
+		if _, err := s.PutRecordEmbedding(ctx, runC, Origin{Thread: "tc"}, r.ID, []float32{0, 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Merge(ctx, runC); err != nil {
+		t.Fatal(err)
+	}
+	bare, err = s.UnembeddedRecords(ctx, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bare) != 0 {
+		t.Fatalf("backfilled group must have no unembedded records, got %+v", bare)
+	}
+	hits, err = s.SearchVector(ctx, "g", []float32{1, 0}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("vector search must see both records after backfill, got %+v", hits)
+	}
+}
+
+// Invariant: UnembeddedRecords enumerates live records only. A superseded
+// record never surfaces in retrieval, so a vector on it changes nothing,
+// and a backfill that re-embedded dead records would spend embedder calls
+// on beliefs the group has already retired.
+func TestUnembeddedRecordsExcludesSuperseded(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	run := testRun(t, s, "g", "t1")
+	if err := s.EnsureEmbeddingIndex(ctx, EmbeddingIndex{Model: "test-embed", Dimension: 2}); err != nil {
+		t.Fatal(err)
+	}
+	oldID, _, err := s.PutRecord(ctx, run, Origin{Thread: "t1", Seq: 1}, "draft belief")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID, _, err := s.PutRecord(ctx, run, Origin{Thread: "t1", Seq: 2}, "refined belief", oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, err := s.UnembeddedRecords(ctx, run.Branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bare) != 1 || bare[0].ID != newID {
+		t.Fatalf("want only the live unembedded record, got %+v", bare)
+	}
+}
