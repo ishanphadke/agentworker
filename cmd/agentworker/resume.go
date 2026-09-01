@@ -173,7 +173,12 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	}
 	defer spans.Close()
 
-	registry, err := registryOver(rules, spans, &models.Runner{Aliases: aliases}, nil)
+	// No memory store and no embedder. resume takes no memory flags of its
+	// own, so a thread parked on a memory tool cannot be answered here:
+	// agentworker-jes carries the design for resume inheriting the run's
+	// flags. Passing nil keeps the runtime this command already had rather
+	// than inventing one it was never given.
+	registry, err := registryOver(rules, spans, &models.Runner{Aliases: aliases}, nil, nil)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
