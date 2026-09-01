@@ -24,7 +24,7 @@ nodes:
     prompt: Route this.
     inputs: { q: query }
     routes: [simple, hard]
-    output_schema: { type: object, properties: { score: { type: number } } }
+    output_schema: { type: object, properties: { score: { type: number }, difficulty: { type: string, enum: [simple, hard] } } }
     outputs: { score: scores }
   simple_answer:
     kind: function
@@ -194,7 +194,7 @@ nodes:
     model: fast
     kind: model
     outputs: { score: scores }
-    output_schema: { properties: { score: { type: number } }, type: object }
+    output_schema: { properties: { difficulty: { enum: [simple, hard], type: string }, score: { type: number } }, type: object }
     routes: [simple, hard]
     inputs: { q: query }
   simple_answer: { kind: function, fn: answer, args: { q: query }, routes: [done], retry: { per_entry: 2, max_entries: 2 } }

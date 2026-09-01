@@ -167,6 +167,7 @@ func validateNode(n Node, channels map[string]bool, errs *[]error) {
 		if len(n.Routes) > 0 && n.Model.OutputSchema == nil {
 			add("node %q declares routes but no output_schema, so its labels cannot be checked", n.ID)
 		}
+		validateModelRoutes(n, errs)
 		validateModelIO(n, channels, errs)
 	case KindAgent:
 		if n.Agent.Model == "" {
@@ -254,6 +255,113 @@ func validateModelIO(n Node, channels map[string]bool, errs *[]error) {
 		}
 		claimed[channel] = prop
 	}
+}
+
+// validateModelRoutes checks that a routing model node's output_schema
+// actually offers the labels the node says it can emit.
+//
+// Requiring a schema alongside routes is only half the contract. The runner
+// reads the route label out of one property and finds which property that
+// is by matching the property's declared enum against the node's routes, so
+// a schema whose enums say something else leaves it with nothing to read.
+// The node then fails on its first entry, every time, after the model call
+// has already been paid for. Every fact the rule needs is in the graph, so
+// load is where it belongs, the same reasoning that put the output channel
+// check in validateModelIO.
+//
+// This duplicates models.routeProperty on purpose. internal/engine must not
+// import internal/models, and the alternative to restating the rule here is
+// not checking it at all, which is the same tradeoff sequence assignment
+// settled. Nothing but a test holds the two together, so a change to
+// routeProperty has to be mirrored here. Three parts of it are load-bearing
+// and easy to drift from:
+//
+//   - Matching is exact equality over the whole list, so a schema offering
+//     more labels than the node routes on fails just as one offering fewer
+//     does.
+//   - Fewer than two routes needs no property at all, because a node with
+//     one way out may leave its label unstated and a node with none emits
+//     nothing to match.
+//   - Two properties whose enums both match is ambiguous rather than a
+//     match, because which one carries the label would otherwise depend on
+//     map iteration order.
+func validateModelRoutes(n Node, errs *[]error) {
+	// A node declaring routes without a schema is already reported by the
+	// caller, and saying it twice in different words helps nobody.
+	if n.Model.OutputSchema == nil || len(n.Routes) <= 1 {
+		return
+	}
+
+	matches := routePropertyNames(n.Model.OutputSchema, n.Routes)
+	switch len(matches) {
+	case 1:
+		return
+	case 0:
+		*errs = append(*errs, fmt.Errorf(
+			"node %q declares routes %v but its output_schema has no property whose enum matches them, so nothing in the response would say which route to take",
+			n.ID, n.Routes))
+	default:
+		*errs = append(*errs, fmt.Errorf(
+			"node %q declares routes %v and output_schema properties %v all declare an enum matching them, so which one carries the route label is ambiguous",
+			n.ID, n.Routes, matches))
+	}
+}
+
+// routePropertyNames returns, sorted, every property in schema whose
+// declared enum is exactly routes. A property with no enum, an enum holding
+// anything but strings, or an enum listing something else cannot carry the
+// route label and is not returned.
+func routePropertyNames(schema map[string]any, routes []string) []string {
+	props, _ := schema["properties"].(map[string]any)
+
+	var matches []string
+	for prop, raw := range props {
+		def, isObject := raw.(map[string]any)
+		if !isObject {
+			continue
+		}
+		enum, hasEnum := def["enum"].([]any)
+		if !hasEnum {
+			continue
+		}
+		got := make([]string, 0, len(enum))
+		for _, v := range enum {
+			s, isString := v.(string)
+			if !isString {
+				got = nil
+				break
+			}
+			got = append(got, s)
+		}
+		if got == nil || !sameStringsSorted(got, routes) {
+			continue
+		}
+		matches = append(matches, prop)
+	}
+	sort.Strings(matches)
+	return matches
+}
+
+// sameStringsSorted reports whether a and b hold the same strings in the
+// same numbers. This is the comparison models.routeProperty makes: it sorts
+// copies and compares element by element, so a duplicate on one side has to
+// be matched by a duplicate on the other. sameStringSet, which this file
+// uses for join predecessors, reduces each side to a set first and would
+// accept a schema routeProperty turns down.
+func sameStringsSorted(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x := append([]string(nil), a...)
+	y := append([]string(nil), b...)
+	sort.Strings(x)
+	sort.Strings(y)
+	for i := range x {
+		if x[i] != y[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func sortedMapKeys(m map[string]string) []string {

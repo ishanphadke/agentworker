@@ -12,7 +12,6 @@ entry: scan
 state:
   text: string
   findings: { type: array, reducer: append }
-  severity: string
 
 nodes:
   scan:
@@ -28,8 +27,8 @@ nodes:
     inputs:
       findings: findings
     prompt: |
-      Rate each style violation as blocking or advisory. Blocking means the
-      text cannot run as written.
+      Rate the style violations as a whole as blocking or advisory. Blocking
+      means the text cannot run as written.
     output_schema:
       type: object
       properties:
@@ -37,9 +36,15 @@ nodes:
           type: string
           enum: [blocking, advisory]
       required: [severity]
-    outputs:
-      severity: severity
-    routes: [passed, blocked]
+    # A node that only picks a branch. severity is read for the route and
+    # stored nowhere, because the label already carries the verdict and no
+    # later node asks for it again. An empty outputs is how that is said: an
+    # absent one would be the mistake of a schema mapped nowhere.
+    outputs: {}
+    # The labels are the severity enum, which is how the runner knows that
+    # severity is the property carrying the route. Advisory comes first
+    # because it is the branch that lets the text through.
+    routes: [advisory, blocking]
 
   passed:
     kind: function
@@ -56,5 +61,5 @@ edges:
     clean: passed
     violations: grade
   grade:
-    passed: passed
-    blocked: blocked
+    advisory: passed
+    blocking: blocked
