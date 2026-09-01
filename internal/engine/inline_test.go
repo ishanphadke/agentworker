@@ -727,3 +727,115 @@ edges:
 		t.Errorf("error should name the unwired label, got: %v", err)
 	}
 }
+
+// joiningSub contains a wait-mode join over its own unbalanced fork. left
+// reaches meet one super-step before right does, which is the shape a join
+// exists for and must survive being pasted into a parent.
+const joiningSub = `
+version: v1
+name: meeting
+entry: split
+state:
+  notes: { type: array, reducer: append }
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  left: { kind: function, fn: l, routes: [met] }
+  right: { kind: function, fn: r, routes: [slow] }
+  slow: { kind: function, fn: s, routes: [met] }
+  meet:
+    kind: function
+    fn: m
+    args: { seen: notes }
+    join: [left, slow]
+    routes: [done]
+edges:
+  split:
+    go: [left, right]
+  left:
+    met: meet
+  right:
+    slow: slow
+  slow:
+    met: meet
+`
+
+const parentOfJoiningSub = `
+version: v1
+name: parent
+entry: work
+state:
+  transcript: { type: array, reducer: append }
+nodes:
+  work:
+    kind: subgraph
+    source: meeting.yaml
+    outputs: { notes: transcript }
+    routes: [done]
+  after: { kind: function, fn: finish }
+edges:
+  work:
+    done: after
+`
+
+// A join's wait list names nodes, so it is namespaced like every other
+// node reference. Before this, a subgraph containing one could not be
+// inlined at all: the ids became work.left and work.slow while the wait
+// list still said left and slow, and the load failed with
+//
+//	node "work.meet" joins on "left", which is not a node
+//
+// which made joins and subgraphs mutually exclusive with nothing saying
+// so (agentworker-m6b).
+func TestInlineNamespacesAJoinsWaitList(t *testing.T) {
+	g, err := Load([]byte(parentOfJoiningSub), mapResolver{"meeting.yaml": joiningSub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	n, ok := g.Node("work.meet")
+	if !ok {
+		t.Fatal("the joining node did not survive inlining")
+	}
+	if n.Join == nil {
+		t.Fatal("work.meet lost its join")
+	}
+	want := []string{"work.left", "work.slow"}
+	if !sameStringSet(want, n.Join.Wait) {
+		t.Errorf("work.meet joins on %v, want the namespaced predecessors %v", n.Join.Wait, want)
+	}
+}
+
+// The wait list has to keep meaning what it meant, not merely load. The
+// members of a wait-mode join are not co-active, which is the whole point
+// of one, so this fork is deliberately unbalanced: work.left settles a
+// super-step before work.slow does, and work.meet must run once, after
+// both.
+func TestInlineExecutesASubgraphsWaitJoin(t *testing.T) {
+	g, err := Load([]byte(parentOfJoiningSub), mapResolver{"meeting.yaml": joiningSub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	r := newRunner().
+		on("work.split", scripted{res: Result{Route: "go"}}).
+		on("work.left", scripted{res: Result{Route: "met", Writes: Writes{"transcript": "left"}}}).
+		on("work.right", scripted{res: Result{Route: "slow"}}).
+		on("work.slow", scripted{res: Result{Route: "met", Writes: Writes{"transcript": "slow"}}}).
+		on("work.meet", scripted{res: Result{Route: "done"}})
+
+	ex := &Executor{Graph: g, Runner: r, Checkpointer: NewMemoryCheckpointer()}
+	final, err := ex.Run(context.Background(), "join-in-a-subgraph")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := r.count("work.meet"); got != 1 {
+		t.Fatalf("work.meet ran %d times, want exactly 1", got)
+	}
+	seen, _ := final.State.Get("transcript")
+	if items, _ := seen.([]any); len(items) != 2 {
+		t.Errorf("work.meet ran before both branches had written: transcript holds %v", items)
+	}
+	if r.count("after") != 1 {
+		t.Errorf("the node past the subgraph ran %d times, want 1", r.count("after"))
+	}
+}

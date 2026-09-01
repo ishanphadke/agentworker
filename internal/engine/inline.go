@@ -168,13 +168,10 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 // Node ids, namespaced under the id of the subgraph node being replaced:
 //
 //   - Node.ID
+//   - Node.Join.Wait, the predecessors a wait-mode join holds for
 //   - Edge.From
 //   - Edge.Routes values, the ids each label leads to
 //   - Graph.Entry, which becomes the id the subgraph node is replaced by
-//   - Node.Join.Wait, the predecessors a wait-mode join holds for. NOT
-//     HANDLED: a subgraph containing a wait-mode join fails to load,
-//     because the wait list still names the ids the nodes had before
-//     they were namespaced (agentworker-m6b).
 //
 // Channel names, renamed to the parent's channel wherever the parent
 // maps them:
@@ -271,6 +268,7 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 
 	for _, n := range sub.Nodes {
 		n.ID = ns(n.ID)
+		n.Join = namespaceJoin(n.Join, ns)
 		nodes = append(nodes, renameNodeChannels(n, rename))
 	}
 
@@ -341,6 +339,29 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 	}
 
 	return nodes, edges, ns(sub.Entry), nil
+}
+
+// namespaceJoin moves a wait-mode join's list onto the namespaced ids its
+// predecessors now have. A join names nodes, so it travels with them, and
+// validateJoins compares the list against the node's direct predecessors
+// in the pasted graph, which are namespaced too.
+//
+// The Join is copied rather than rewritten through the pointer because a
+// resolver is free to hand the same *Graph to two uses of one subgraph,
+// and namespacing the second use over the first would leave one of them
+// waiting on ids that do not exist.
+func namespaceJoin(j *Join, ns func(string) string) *Join {
+	if j == nil {
+		return nil
+	}
+	out := *j
+	if len(j.Wait) > 0 {
+		out.Wait = make([]string, len(j.Wait))
+		for i, w := range j.Wait {
+			out.Wait[i] = ns(w)
+		}
+	}
+	return &out
 }
 
 // renameNodeChannels rewrites channel references a node carries so they
