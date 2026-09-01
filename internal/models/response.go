@@ -68,14 +68,20 @@ type completion struct {
 // text is still an empty one. reply is what a caller offering tools reads
 // instead.
 func (r chatResponse) content() (string, error) {
-	content, _, err := r.reply()
-	if err != nil {
-		return "", err
+	if r.Error != nil {
+		return "", fmt.Errorf("server returned an error (%s): %s", r.Error.Type, r.Error.Message)
 	}
-	if content == "" {
+	if len(r.Choices) == 0 {
+		return "", fmt.Errorf("response has no choices")
+	}
+	msg := r.Choices[0].Message
+	if msg.Refusal != "" {
+		return "", fmt.Errorf("model refused: %s", msg.Refusal)
+	}
+	if msg.Content == "" {
 		return "", fmt.Errorf("response has empty content")
 	}
-	return content, nil
+	return msg.Content, nil
 }
 
 // reply reads what the assistant answered with: its text, the tool calls

@@ -228,7 +228,21 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 	if err := json.Unmarshal(respBody, &envelope); err != nil {
 		return completion{}, fmt.Errorf("decoding response envelope: %w", err)
 	}
-	content, calls, err := envelope.reply()
+	// Which reader applies is the request's to say. A request that
+	// offered no tools is the structured-output path, where an answer
+	// carrying no content is a protocol failure whatever else the server
+	// volunteered alongside it, and where a tool_calls array is not this
+	// call's business to parse or to fail on. Only a request that asked
+	// for tools may be answered with calls in place of prose.
+	var (
+		content string
+		calls   []ToolCall
+	)
+	if len(req.Tools) == 0 {
+		content, err = envelope.content()
+	} else {
+		content, calls, err = envelope.reply()
+	}
 	if err != nil {
 		return completion{}, err
 	}
