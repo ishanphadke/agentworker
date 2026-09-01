@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -332,6 +333,64 @@ nodes:
 	}
 	if r.count("work") != 3 {
 		t.Errorf("work ran %d times, want 3", r.count("work"))
+	}
+}
+
+// A retry exists to give a node another go at the state as it stood when
+// the step began. A node that changed what it was handed on a failing
+// attempt would otherwise hand its own leftovers down to its own retry,
+// which is the one thing a retry is there to rule out.
+//
+// The mutation check is off because the mutation is the subject here
+// rather than a bug the test is trying to catch, the same reason
+// TestNodeCannotMutateWhatItsSiblingsRead turns it off.
+func TestExecuteRetryStartsFromTheStateTheStepBeganWith(t *testing.T) {
+	const def = `
+version: v1
+name: poison
+entry: work
+state:
+  items: array
+  saw: string
+nodes:
+  work:
+    kind: tool
+    tool: web_fetch
+    retry: { per_entry: 3, max_entries: 1 }
+`
+	undetected(t)
+
+	// Both failing attempts mutate, so an attempt handed one shared copy
+	// of the state fails this whether the copy was made once for the entry
+	// or once and then passed along.
+	attempts := 0
+	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		items, _ := s.Get("items")
+		list := items.([]any)
+		attempts++
+		if attempts < 3 {
+			list[0] = fmt.Sprintf("poisoned by attempt %d", attempts)
+			return Result{}, errors.New("failed on the way out")
+		}
+		return Result{Writes: Writes{"saw": list[0]}}, nil
+	})
+
+	e, _ := newExec(t, def, r)
+	if _, err := e.Start(context.Background(), "t1", Writes{"items": []any{"original"}}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("the third attempt succeeded, so the run should have: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("work ran %d times, want the two failures and the retry that succeeded", attempts)
+	}
+	// The retry read the state as it stood at the start of the step, and
+	// the attempt that succeeded is still the one whose writes reach the
+	// checkpoint.
+	if got, _ := final.State.Get("saw"); got != "original" {
+		t.Errorf("the retry read items[0] = %v, want %q", got, "original")
 	}
 }
 
