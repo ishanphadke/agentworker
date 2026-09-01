@@ -185,8 +185,8 @@ func (s *Store) EnsureEmbeddingIndex(ctx context.Context, idx EmbeddingIndex) er
 // ReindexEmbeddings replaces the embedding index identity with idx and
 // wipes every stored vector on every branch, because vectors from a
 // different model or dimension are not comparable. Records and their
-// content are untouched. The caller re-embeds live records with
-// PutRecordEmbedding afterwards.
+// content are untouched. UnembeddedRecords then lists every live record
+// and the caller re-embeds them with PutRecordEmbedding.
 func (s *Store) ReindexEmbeddings(ctx context.Context, idx EmbeddingIndex) error {
 	if err := validateEmbeddingIndex(idx); err != nil {
 		return err
@@ -234,6 +234,63 @@ func (s *Store) PutRecordEmbedding(ctx context.Context, run Run, o Origin, id st
 		return WriteResult{}, err
 	}
 	return res, nil
+}
+
+// UnembeddedRecords returns the live records on ref that carry no
+// embedding, oldest first: the records a keyword-only writer stored, or
+// that predate the embedding index, which SearchVector can never surface
+// and nothing else can enumerate. Superseded records are excluded, same
+// as Records, because retrieval never resurrects them and a vector on one
+// would change nothing. Each Record carries the id and the content to
+// embed, so the result feeds PutRecordEmbedding directly. A store with no
+// embedding index reports ErrNoEmbeddingIndex, as SearchVector does,
+// because the question has no answer until EnsureEmbeddingIndex runs.
+//
+// Draining the set is an explicit pass by whoever holds an embedder
+// (init after EnsureEmbeddingIndex, ingest, the re-embed after
+// ReindexEmbeddings), on its own run branch like any other write.
+// update_memory does not backfill unembedded records it encounters. A
+// tool write is one commit on the calling run's branch whose footprint
+// is fixed by its own arguments and idempotency key, and a backfill
+// riding on it would make that footprint depend on the corpus, charge
+// the embedder per call for work the call never asked for, vanish with
+// the run on discard, and set two concurrent runs up to race on the same
+// cells at merge. Keeping it explicit is also what makes a keyword-only
+// degradation honest: a record written bare while the embedder is down
+// is found by this query and repaired by the next pass, not by an agent
+// choosing to write again.
+func (s *Store) UnembeddedRecords(ctx context.Context, ref string) ([]Record, error) {
+	var out []Record
+	err := s.withRef(ctx, ref, func(conn *sql.Conn) error {
+		_, ok, err := readEmbeddingIndex(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNoEmbeddingIndex
+		}
+		rows, err := conn.QueryContext(ctx,
+			`SELECT id, content, source_thread, source_seq, created_at, superseded_by
+			FROM records AS OF 'HEAD'
+			WHERE superseded_by IS NULL AND embedding IS NULL
+			ORDER BY created_at, id`)
+		if err != nil {
+			return fmt.Errorf("listing unembedded records on %s: %w", ref, err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			r, err := scanRecord(rows.Scan)
+			if err != nil {
+				return err
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // SearchKeyword returns the live records on ref whose content matches
