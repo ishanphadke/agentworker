@@ -30,6 +30,10 @@ import (
 // whole list. ingest_extraction and ingest_summaries are mapped like any
 // other, under names this parent chose, which is the difference between a
 // declaration tax of six lines and one of eight (agentworker-wpz).
+//
+// Everything the subgraph does not map is now its own private state under
+// the ingest namespace, so a channel absent from both lists here is one
+// this host cannot see at all.
 const hostDef = `
 version: v1
 name: ingest-host
@@ -71,11 +75,12 @@ edges:
     ingested: finish
 `
 
-// trapDef is the mistake the header warns about, written out. The parent
-// declares ingest_chunks verbatim as it must, and maps it as well, which
-// is what copying the header's list and then renaming one entry produces.
-// Nothing refuses it: the chunker fills ingest_chunks and the loop reads
-// doc_chunks, which nothing ever writes.
+// trapDef is the mistake the header used to warn about, written out. The
+// parent declares ingest_chunks verbatim as it must, and maps it as well,
+// which is what copying the header's list and then renaming one entry
+// produces. It used to run to a clean success having ingested nothing.
+// Now the subgraph does not declare the six at all, so the mapping names
+// a channel that is not there and the load says so.
 const trapDef = `
 version: v1
 name: ingest-host
@@ -320,30 +325,24 @@ func TestIngestFillsTheGroupWithEmbeddedExtractions(t *testing.T) {
 	}
 }
 
-// Mapping a channel the header requires verbatim is not refused, and the
-// worst case is not a failure: ingest_chunks mapped while still declared
-// runs to a clean success and stores nothing. The "ingest_" prefix reads
-// like an internal name asking to be renamed, so this is the mistake most
-// likely to be made, and a silent one is worth a test of its own.
-func TestMappingARequiredChannelSilentlyIngestsNothing(t *testing.T) {
-	ctx := context.Background()
-	in := newInstallation(t, trapDef, 0)
-
-	final, err := in.run(t, "ingest-trap")
-	if err != nil || final.Status != engine.StatusSucceeded {
-		t.Skipf("the run no longer succeeds (%v, %v), so the header should stop calling this a silent failure", final.Status, err)
-	}
-
-	recs, err := in.store.Records(ctx, group)
+// Mapping one of the six host-declared channels is refused at load, which
+// is the whole reason they moved out of the subgraph's own state block.
+// The "ingest_" prefix reads like an internal name asking to be renamed,
+// so this is the mistake most likely to be made, and it used to run to a
+// clean success having stored nothing at all: the chunker filled
+// ingest_chunks and the loop read doc_chunks, which nothing ever wrote.
+// A load error naming the channel is what replaced that silence.
+func TestMappingAHostDeclaredChannelIsRefused(t *testing.T) {
+	_, err := engine.Load([]byte(trapDef), subgraphs.Resolver{})
 	if err != nil {
-		t.Fatalf("Records: %v", err)
+		for _, want := range []string{"ingest_chunks", "builtin:ingest"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("the refusal does not mention %q, so it does not say what to fix: %v", want, err)
+			}
+		}
+		return
 	}
-	if len(recs) != 0 {
-		t.Fatalf("group holds %d records, want 0: this test exists to pin the silent case the header describes\n%v", len(recs), contents(recs))
-	}
-	if digest, _ := final.State.Get("contract_summary"); digest == "" {
-		t.Error("no digest came back, so the run did not reach summarize and this is not the silent case the header warns about")
-	}
+	t.Fatal("mapping ingest_chunks loaded, and the run it produces ingests nothing while reporting success")
 }
 
 // The half that matters most, and the one a happy-path-only test would

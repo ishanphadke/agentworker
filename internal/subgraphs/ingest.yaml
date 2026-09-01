@@ -126,18 +126,18 @@ description: Reads a document, extracts its key parts, and stores them as embedd
 
 entry: extract
 
+# Six more channels are referenced below and deliberately not declared
+# here, because a hardcoded Go write key names each one and no rename
+# reaches it: ingest_text, ingest_chunks, ingest_tier, ingest_cursor,
+# ingest_chunk and memory_write. An undeclared reference is left bare by
+# inlining and means the host's channel of that name, which is what makes
+# them the host's to declare. See the header.
 state:
   ingest_document: string
   ingest_group: string
-  ingest_text: string
-  ingest_chunks: array
-  ingest_tier: string
-  ingest_cursor: { type: integer, reducer: add }
-  ingest_chunk: string
   ingest_extraction: string
   ingest_summaries: { type: array, reducer: append }
   ingest_digest: string
-  memory_write: object
 
 nodes:
   extract:
@@ -203,6 +203,7 @@ nodes:
       group: ingest_group
       tier: ingest_tier
       content: ingest_extraction
+      seq: ingest_cursor
     routes: [stored]
 
   # The digest, and the only thing this subgraph hands a downstream node.
