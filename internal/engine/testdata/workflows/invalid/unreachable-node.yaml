@@ -28,7 +28,7 @@ nodes:
     output_schema:
       type: object
       properties:
-        outcome: { type: string }
+        outcome: { type: string, enum: [auto_close, escalate] }
       required: [outcome]
     outputs:
       outcome: resolution
