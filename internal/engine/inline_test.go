@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -726,4 +727,348 @@ edges:
 	if !strings.Contains(err.Error(), "rejected") {
 		t.Errorf("error should name the unwired label, got: %v", err)
 	}
+}
+
+// joiningSub contains a wait-mode join over its own unbalanced fork. left
+// reaches meet one super-step before right does, which is the shape a join
+// exists for and must survive being pasted into a parent.
+const joiningSub = `
+version: v1
+name: meeting
+entry: split
+state:
+  notes: { type: array, reducer: append }
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  left: { kind: function, fn: l, routes: [met] }
+  right: { kind: function, fn: r, routes: [slow] }
+  slow: { kind: function, fn: s, routes: [met] }
+  meet:
+    kind: function
+    fn: m
+    args: { seen: notes }
+    join: [left, slow]
+    routes: [done]
+edges:
+  split:
+    go: [left, right]
+  left:
+    met: meet
+  right:
+    slow: slow
+  slow:
+    met: meet
+`
+
+const parentOfJoiningSub = `
+version: v1
+name: parent
+entry: work
+state:
+  transcript: { type: array, reducer: append }
+nodes:
+  work:
+    kind: subgraph
+    source: meeting.yaml
+    outputs: { notes: transcript }
+    routes: [done]
+  after: { kind: function, fn: finish }
+edges:
+  work:
+    done: after
+`
+
+// A join's wait list names nodes, so it is namespaced like every other
+// node reference. Before this, a subgraph containing one could not be
+// inlined at all: the ids became work.left and work.slow while the wait
+// list still said left and slow, and the load failed with
+//
+//	node "work.meet" joins on "left", which is not a node
+//
+// which made joins and subgraphs mutually exclusive with nothing saying
+// so (agentworker-m6b).
+func TestInlineNamespacesAJoinsWaitList(t *testing.T) {
+	g, err := Load([]byte(parentOfJoiningSub), mapResolver{"meeting.yaml": joiningSub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	n, ok := g.Node("work.meet")
+	if !ok {
+		t.Fatal("the joining node did not survive inlining")
+	}
+	if n.Join == nil {
+		t.Fatal("work.meet lost its join")
+	}
+	want := []string{"work.left", "work.slow"}
+	if !sameStringSet(want, n.Join.Wait) {
+		t.Errorf("work.meet joins on %v, want the namespaced predecessors %v", n.Join.Wait, want)
+	}
+}
+
+// The wait list has to keep meaning what it meant, not merely load. The
+// members of a wait-mode join are not co-active, which is the whole point
+// of one, so this fork is deliberately unbalanced: work.left settles a
+// super-step before work.slow does, and work.meet must run once, after
+// both.
+func TestInlineExecutesASubgraphsWaitJoin(t *testing.T) {
+	g, err := Load([]byte(parentOfJoiningSub), mapResolver{"meeting.yaml": joiningSub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	r := newRunner().
+		on("work.split", scripted{res: Result{Route: "go"}}).
+		on("work.left", scripted{res: Result{Route: "met", Writes: Writes{"transcript": "left"}}}).
+		on("work.right", scripted{res: Result{Route: "slow"}}).
+		on("work.slow", scripted{res: Result{Route: "met", Writes: Writes{"transcript": "slow"}}}).
+		on("work.meet", scripted{res: Result{Route: "done"}})
+
+	ex := &Executor{Graph: g, Runner: r, Checkpointer: NewMemoryCheckpointer()}
+	final, err := ex.Run(context.Background(), "join-in-a-subgraph")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := r.count("work.meet"); got != 1 {
+		t.Fatalf("work.meet ran %d times, want exactly 1", got)
+	}
+	seen, _ := final.State.Get("transcript")
+	if items, _ := seen.([]any); len(items) != 2 {
+		t.Errorf("work.meet ran before both branches had written: transcript holds %v", items)
+	}
+	if r.count("after") != 1 {
+		t.Errorf("the node past the subgraph ran %d times, want 1", r.count("after"))
+	}
+}
+
+// privateSub declares two channels the parent has no reason to know about.
+// topic is its input and scratch is where it keeps its working value, and
+// the parent maps only the first.
+const privateSub = `
+version: v1
+name: private
+entry: think
+state:
+  topic: string
+  scratch: string
+  log: { type: array, reducer: append }
+nodes:
+  think:
+    kind: model
+    model: fast
+    inputs: { topic: topic }
+    prompt: Work it out.
+    output_schema: { type: object, properties: { scratch: { type: string } } }
+    outputs: { scratch: scratch }
+    routes: [done]
+`
+
+// A subgraph channel the parent neither maps nor declares becomes a
+// private channel under the namespace. Before this the pasted graph was
+// built from the parent's declarations alone, so the same definition
+// failed to load with
+//
+//	node "keep.think" writes output "scratch" to channel "scratch",
+//	which the graph does not declare
+//
+// and the only way out was for the parent to declare a channel it had no
+// use for, which is what put severity in website-build.yaml and claims and
+// evidence in newspaper-desk.yaml (agentworker-jws).
+func TestInlineGivesASubgraphItsOwnChannels(t *testing.T) {
+	const parent = `
+version: v1
+name: parent
+entry: keep
+state:
+  subject: string
+nodes:
+  keep:
+    kind: subgraph
+    source: private.yaml
+    inputs: { topic: subject }
+    routes: [done]
+  after: { kind: function, fn: finish }
+edges:
+  keep:
+    done: after
+`
+	g, err := Load([]byte(parent), mapResolver{"private.yaml": privateSub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	c, ok := g.Channel("keep.scratch")
+	if !ok {
+		t.Fatalf("the subgraph's own channel was not declared: graph has %v", channelNames(g))
+	}
+	if c.Type != TypeString {
+		t.Errorf("keep.scratch is a %s, want the string the subgraph declared", c.Type)
+	}
+	// The reducer travels with the declaration. A private append channel
+	// silently demoted to replace would keep only the last write, and the
+	// run would still succeed.
+	if c, ok := g.Channel("keep.log"); !ok || c.Reducer != ReducerAppend {
+		t.Errorf("keep.log = %+v, %v, want the append reducer the subgraph declared", c, ok)
+	}
+
+	n, _ := g.Node("keep.think")
+	if got := n.Model.Outputs["scratch"]; got != "keep.scratch" {
+		t.Errorf("keep.think writes scratch to %q, want the private channel keep.scratch", got)
+	}
+	// A mapped channel still becomes the parent's, which is what makes the
+	// subgraph reach the state it was handed and no more.
+	if got := n.Model.Inputs["topic"]; got != "subject" {
+		t.Errorf("keep.think reads topic from %q, want the parent's subject", got)
+	}
+	if _, ok := g.Channel("scratch"); ok {
+		t.Error("inlining declared a bare scratch, which would put the subgraph's working value in the parent's namespace")
+	}
+}
+
+// The other half of the same claim, and the half that failed silently. A
+// parent channel that happens to share a name with a subgraph's private
+// one must not capture it. SubgraphNode's doc has always said a mapping
+// means a subgraph "neither collides with parent channel names nor reads
+// state it should not see", and before this both halves were false.
+func TestInlineDoesNotLetAParentChannelCaptureAPrivateOne(t *testing.T) {
+	const parent = `
+version: v1
+name: parent
+entry: seed
+state:
+  subject: string
+  scratch: string
+nodes:
+  seed:
+    kind: model
+    model: fast
+    prompt: Start.
+    output_schema: { type: object, properties: { scratch: { type: string } } }
+    outputs: { scratch: scratch }
+    routes: [go]
+  keep:
+    kind: subgraph
+    source: private.yaml
+    inputs: { topic: subject }
+    routes: [done]
+  after: { kind: function, fn: finish }
+edges:
+  seed:
+    go: keep
+  keep:
+    done: after
+`
+	g, err := Load([]byte(parent), mapResolver{"private.yaml": privateSub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	w := newDeclaredWriter()
+	ex := &Executor{Graph: g, Runner: w, Checkpointer: NewMemoryCheckpointer()}
+	final, err := ex.Run(context.Background(), "private-channels")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// seed runs first and keep.think runs after it, so a capture shows up
+	// as the parent's value having been overwritten.
+	if got, _ := final.State.Get("scratch"); got != "seed" {
+		t.Errorf("the parent's scratch holds %v, want %q: the subgraph wrote over a channel it was never handed", got, "seed")
+	}
+	if got, _ := final.State.Get("keep.scratch"); got != "keep.think" {
+		t.Errorf("keep.scratch holds %v, want the subgraph's own write", got)
+	}
+}
+
+// The deliberate exception, and the only way a hardcoded Go write key can
+// reach a subgraph. A channel a node references that the subgraph does not
+// declare is not the subgraph's, so it is left bare and means the parent's
+// channel of that name. internal/subgraphs/ingest.yaml depends on this for
+// the six names its extractor, chunker and memory tool write.
+func TestInlineLeavesAnUndeclaredReferenceBare(t *testing.T) {
+	const sub = `
+version: v1
+name: hatch
+entry: emit
+state:
+  seedling: string
+nodes:
+  emit:
+    kind: model
+    model: fast
+    inputs: { seed: seedling }
+    prompt: Go.
+    output_schema: { type: object, properties: { receipt: { type: string } } }
+    outputs: { receipt: tool_receipt }
+    routes: [done]
+`
+	const parent = `
+version: v1
+name: parent
+entry: grow
+state:
+  start: string
+  tool_receipt: string
+nodes:
+  grow:
+    kind: subgraph
+    source: hatch.yaml
+    inputs: { seedling: start }
+    routes: [done]
+  after: { kind: function, fn: finish }
+edges:
+  grow:
+    done: after
+`
+	g, err := Load([]byte(parent), mapResolver{"hatch.yaml": sub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	n, _ := g.Node("grow.emit")
+	if got := n.Model.Outputs["receipt"]; got != "tool_receipt" {
+		t.Errorf("grow.emit writes receipt to %q, want the parent's tool_receipt left as written", got)
+	}
+	if _, ok := g.Channel("grow.tool_receipt"); ok {
+		t.Error("inlining declared grow.tool_receipt, so a name the subgraph never claimed was namespaced anyway")
+	}
+}
+
+// declaredWriter writes each node's id into whatever channel that node's
+// own mapping names, which is what a model runner does: it learns where a
+// value goes from the node and knows the channel by no other name. A test
+// using it proves a write follows the mapping inlining produced rather
+// than a channel name the test wrote down itself.
+type declaredWriter struct {
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func newDeclaredWriter() *declaredWriter {
+	return &declaredWriter{calls: map[string]int{}}
+}
+
+func (w *declaredWriter) Run(_ context.Context, n *Node, _ *State) (Result, error) {
+	w.mu.Lock()
+	w.calls[n.ID]++
+	w.mu.Unlock()
+
+	var res Result
+	if len(n.Routes) > 0 {
+		res.Route = n.Routes[0]
+	}
+	if n.Model != nil && len(n.Model.Outputs) > 0 {
+		res.Writes = Writes{}
+		for _, channel := range n.Model.Outputs {
+			res.Writes[channel] = n.ID
+		}
+	}
+	return res, nil
+}
+
+func channelNames(g *Graph) []string {
+	out := make([]string, 0, len(g.Channels))
+	for _, c := range g.Channels {
+		out = append(out, c.Name)
+	}
+	return out
 }

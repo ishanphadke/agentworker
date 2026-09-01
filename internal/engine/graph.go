@@ -208,6 +208,17 @@ type HumanNode struct {
 // parent's channels onto the ones the subgraph declares, so a reusable flow
 // neither collides with parent channel names nor reads state it should not
 // see.
+//
+// A channel the subgraph declares and the parent does not map is the
+// subgraph's own. Inlining declares it under the namespace of the node
+// being replaced, so it holds a value no parent channel of the same name
+// can capture and no second use of the same subgraph shares.
+//
+// One name is not covered, and it is the only one: a channel a node
+// references that the subgraph does not declare. That is left as written
+// and means the parent's channel of that name, which is what lets a tool
+// or builtin whose handler writes a hardcoded channel name work inside a
+// subgraph at all. See the rewrite list on inline.go's paste.
 type SubgraphNode struct {
 	Source  string
 	Inputs  map[string]string

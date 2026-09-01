@@ -103,12 +103,13 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 		// with the node it belonged to.
 		onward, _ := g.Edge(n.ID)
 
-		nodes, edges, entry, err := paste(n, sub, onward)
+		nodes, edges, channels, entry, err := paste(n, sub, onward)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		out.Nodes = append(out.Nodes, nodes...)
+		out.Channels = append(out.Channels, channels...)
 		collected = append(collected, edges...)
 		rewrites[n.ID] = entry
 	}
@@ -153,6 +154,79 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 	return out, nil
 }
 
+// The rewrite list: everything a paste has to re-point, and what it
+// cannot reach.
+//
+// Pasting a subgraph into a parent moves every name it contains into a
+// graph that already has names of its own, so each one either has to be
+// re-pointed or deliberately left alone. That set was never written
+// down, and three separate misses were each found by whoever hit them
+// rather than by anyone reading (agentworker-jws, agentworker-m6b). This
+// is the list. A field added to Node, Edge or Graph that carries a node
+// id or a channel name belongs on it, and paste has to handle it before
+// that field ships.
+//
+// Node ids, namespaced under the id of the subgraph node being replaced:
+//
+//   - Node.ID
+//   - Node.Join.Wait, the predecessors a wait-mode join holds for
+//   - Edge.From
+//   - Edge.Routes values, the ids each label leads to
+//   - Graph.Entry, which becomes the id the subgraph node is replaced by
+//
+// Channel names. A channel the subgraph declares is the subgraph's own:
+// mapped, it becomes the parent's channel, and unmapped it becomes a
+// private channel under the namespace. A name a node references that the
+// subgraph does not declare is left alone and means the parent's channel
+// of that name, which is the deliberate exception the last paragraph but
+// one explains.
+//
+//   - Graph.Channels, the declarations themselves
+//   - FunctionNode.Args values
+//   - ToolNode.Args values
+//   - ModelNode.Inputs values
+//   - ModelNode.Outputs values
+//
+// Names that look like references and are not, so rewriting them would
+// be a bug:
+//
+//   - Node.Routes, and the keys of Edge.Routes, are labels local to the
+//     node that emits them. Two subgraphs may both emit "done".
+//   - FunctionNode.Fn, ToolNode.Tool, ModelNode.Model, AgentNode.Model
+//     and AgentNode.Tools name implementations in the registries rather
+//     than anything in the graph.
+//   - ModelNode.OutputSchema property names belong to the model call.
+//     ModelNode.Outputs is what maps them onto channels.
+//   - The keys of an Args, Inputs or Outputs map are the node's own
+//     names for its values. Only the values are channels.
+//   - Graph.Version, Name, Description and Retention are the whole
+//     definition's, so a pasted subgraph's copies are dropped rather
+//     than merged. Retention is a policy for a run, and a run has one
+//     graph.
+//
+// What inlining cannot reach, and will not be able to: the channel names
+// a tool's or a builtin's handler returns in engine.Writes. Those are
+// hardcoded Go strings that never appear in the definition, so no
+// rewrite here can find them, and a node inside a subgraph whose handler
+// writes "attempts" writes "attempts" whatever the subgraph mapped
+// (agentworker-jws, third instance). Nothing at this layer fixes that,
+// and pretending otherwise is what leaves an author debugging a run that
+// wrote to a channel they never named. Leaving an undeclared reference
+// bare is the escape hatch: a subgraph that has to meet such a handler
+// omits the channel from its own state block and says in its header that
+// the host declares it, which is what internal/subgraphs/ingest.yaml
+// does with the six names its extractor, chunker and memory tool write.
+//
+// One known gap, which fails loudly rather than silently. A wait-mode
+// join in the PARENT that names a subgraph node in its wait list breaks:
+// the node is gone by the time validation runs, so the load fails with
+// "joins on %q, which is not a node". Rewriting it is not the one-for-one
+// substitution the edges get, because a join waits on arrivals and a
+// subgraph arrives from whichever of its exits routes to that join, which
+// may be several of them or none. Deciding what a parent join means
+// across a subgraph boundary is a design question and not a renaming, so
+// it is left to its own change.
+
 // paste namespaces a subgraph's nodes and edges under the id of the node
 // it replaces, applies the parent's channel mapping, and returns the id
 // that now stands in for the subgraph node.
@@ -166,7 +240,7 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 // The contract that makes this predictable: a subgraph meant to be chained
 // declares its exit labels on its terminal nodes and leaves them without
 // edges, and the parent names the same labels on its subgraph node.
-func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, entry string, err error) {
+func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, channels []Channel, entry string, err error) {
 	ns := func(id string) string { return host.ID + NamespaceSeparator + id }
 
 	inputs := host.Subgraph.Inputs
@@ -178,12 +252,12 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 	}
 	for inner := range inputs {
 		if !declared[inner] {
-			return nil, nil, "", fmt.Errorf("node %q maps input %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
+			return nil, nil, nil, "", fmt.Errorf("node %q maps input %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
 		}
 	}
 	for inner := range outputs {
 		if !declared[inner] {
-			return nil, nil, "", fmt.Errorf("node %q maps output %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
+			return nil, nil, nil, "", fmt.Errorf("node %q maps output %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
 		}
 	}
 
@@ -197,8 +271,24 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 		rename[inner] = outer
 	}
 
+	// Everything else the subgraph declares is its own, and comes across
+	// as a private channel under the namespace. Without this the pasted
+	// graph held the parent's declarations alone, so a subgraph channel
+	// the parent had not thought to declare failed to load, and one it had
+	// declared for its own purposes was shared by accident. Two uses of a
+	// subgraph get separate copies for the same reason they get separate
+	// node ids.
+	for _, c := range sub.Channels {
+		if _, mapped := rename[c.Name]; mapped {
+			continue
+		}
+		rename[c.Name] = ns(c.Name)
+		channels = append(channels, Channel{Name: ns(c.Name), Type: c.Type, Reducer: c.Reducer})
+	}
+
 	for _, n := range sub.Nodes {
 		n.ID = ns(n.ID)
+		n.Join = namespaceJoin(n.Join, ns)
 		nodes = append(nodes, renameNodeChannels(n, rename))
 	}
 
@@ -268,7 +358,30 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 		}
 	}
 
-	return nodes, edges, ns(sub.Entry), nil
+	return nodes, edges, channels, ns(sub.Entry), nil
+}
+
+// namespaceJoin moves a wait-mode join's list onto the namespaced ids its
+// predecessors now have. A join names nodes, so it travels with them, and
+// validateJoins compares the list against the node's direct predecessors
+// in the pasted graph, which are namespaced too.
+//
+// The Join is copied rather than rewritten through the pointer because a
+// resolver is free to hand the same *Graph to two uses of one subgraph,
+// and namespacing the second use over the first would leave one of them
+// waiting on ids that do not exist.
+func namespaceJoin(j *Join, ns func(string) string) *Join {
+	if j == nil {
+		return nil
+	}
+	out := *j
+	if len(j.Wait) > 0 {
+		out.Wait = make([]string, len(j.Wait))
+		for i, w := range j.Wait {
+			out.Wait[i] = ns(w)
+		}
+	}
+	return &out
 }
 
 // renameNodeChannels rewrites channel references a node carries so they
