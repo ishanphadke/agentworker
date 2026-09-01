@@ -3,10 +3,31 @@
 // meet agentworker at, per internal/models/README.md.
 package models
 
-// chatMessage is one turn in an OpenAI-compatible chat completion request.
-type chatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+// Message is one turn in an OpenAI-compatible chat completion request.
+//
+// It is exported because a conversation is not this package's to keep. A
+// model node makes one call and forgets it, but an agent loop's whole
+// state is the conversation, and that has to travel: engine.Runner
+// forbids holding a call in flight in memory, so a loop parked on a
+// permission ask carries its conversation across the wait as bytes. The
+// JSON tags are the wire format for both errands, since the request body
+// is the one encoding this package already has to be right about.
+//
+// Role is "user", "assistant" or "tool", which RoleUser, RoleAssistant
+// and RoleTool name.
+//
+// ToolCalls belongs to an assistant turn and holds the calls the model
+// asked for. It has to be sent back verbatim, because the next turn's
+// tool results quote its ids, and a provider handed results for calls it
+// was never shown rejects the request.
+//
+// ToolCallID belongs to a tool turn and names which of those calls this
+// message reports the result of. See ToolResult.
+type Message struct {
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
 }
 
 // chatRequest is the subset of the OpenAI chat completions request body
@@ -18,7 +39,7 @@ type chatMessage struct {
 // first, and tools.go is where that happens.
 type chatRequest struct {
 	Model          string           `json:"model"`
-	Messages       []chatMessage    `json:"messages"`
+	Messages       []Message        `json:"messages"`
 	Tools          []toolDefinition `json:"tools,omitempty"`
 	ResponseFormat *responseFormat  `json:"response_format,omitempty"`
 }
@@ -43,7 +64,7 @@ type jsonSchemaFormat struct {
 // required to declare output_schema either (internal/engine/validate.go
 // only requires one when the other is present); the request then asks for
 // a plain, unconstrained completion.
-func buildRequest(model string, messages []chatMessage, schema map[string]any) chatRequest {
+func buildRequest(model string, messages []Message, schema map[string]any) chatRequest {
 	req := chatRequest{Model: model, Messages: messages}
 	if schema != nil {
 		req.ResponseFormat = &responseFormat{
@@ -66,11 +87,11 @@ func buildRequest(model string, messages []chatMessage, schema map[string]any) c
 // The instruction comes last so a channel's contents cannot trail it with
 // instructions of their own. A node that declares no inputs sends the
 // prompt alone, exactly as before.
-func initialMessages(prompt string, inputs map[string]any) []chatMessage {
+func initialMessages(prompt string, inputs map[string]any) []Message {
 	if len(inputs) == 0 {
-		return []chatMessage{{Role: "user", Content: prompt}}
+		return []Message{{Role: "user", Content: prompt}}
 	}
-	return []chatMessage{
+	return []Message{
 		{Role: "user", Content: renderInputs(inputs)},
 		{Role: "user", Content: prompt},
 	}
@@ -86,9 +107,9 @@ func initialMessages(prompt string, inputs map[string]any) []chatMessage {
 // contents arrive as a user turn labelled data, and installation-wide
 // instructions arrive here. An empty prompt adds nothing, so an
 // installation with none sends the request it sent before.
-func withSystemPrompt(prompt string, messages []chatMessage) []chatMessage {
+func withSystemPrompt(prompt string, messages []Message) []Message {
 	if prompt == "" {
 		return messages
 	}
-	return append([]chatMessage{{Role: "system", Content: prompt}}, messages...)
+	return append([]Message{{Role: "system", Content: prompt}}, messages...)
 }

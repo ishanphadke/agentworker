@@ -351,3 +351,39 @@ nodes:
 		t.Errorf("expiry = %+v, want the global default", n.Human.Expiry)
 	}
 }
+
+// An agent node's prompt is the task, and the whole of what its loop
+// starts from: the node declares no inputs, so nothing else reaches the
+// model. The format has always accepted the field and every shipped sample
+// writes one, so dropping it at load left a loop with nothing to do.
+func TestLoadReadsAnAgentPrompt(t *testing.T) {
+	const def = `
+version: v1
+name: agent-prompt
+entry: work
+
+state:
+  result: string
+
+nodes:
+  work:
+    kind: agent
+    model: smart
+    prompt: |
+      Work out what is failing.
+    tools: [log_search]
+    budget:
+      tokens: 500
+`
+	g, err := Load([]byte(def), nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	n, ok := g.Node("work")
+	if !ok || n.Agent == nil {
+		t.Fatalf("agent node not loaded: %+v", n)
+	}
+	if n.Agent.Prompt != "Work out what is failing.\n" {
+		t.Errorf("prompt = %q, want the one the definition wrote", n.Agent.Prompt)
+	}
+}

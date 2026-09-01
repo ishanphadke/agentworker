@@ -63,7 +63,7 @@ func noParameters() map[string]any {
 // rules is what the agent may do, and it is a parameter rather than
 // something the caller pre-applies, for the reason visibleToolDefinitions
 // gives.
-func buildToolRequest(model string, messages []chatMessage, rules permissions.RuleSet, specs []ToolSpec) chatRequest {
+func buildToolRequest(model string, messages []Message, rules permissions.RuleSet, specs []ToolSpec) chatRequest {
 	req := buildRequest(model, messages, nil)
 	req.Tools = visibleToolDefinitions(rules, specs)
 	return req
@@ -138,7 +138,65 @@ type ToolCall struct {
 	Arguments map[string]any
 }
 
-// toolCallEnvelope is one tool call as it arrives on the wire.
+// MarshalJSON writes a ToolCall in the shape the protocol defines, which
+// is the shape it arrived in: arguments as a JSON string holding JSON,
+// under a function object tagged with the one tool type there is.
+//
+// A ToolCall is encoded for two errands and both want this form. An
+// assistant turn replayed into the next request has to carry the calls
+// back exactly as the server sent them, and an agent loop parked
+// mid-conversation stores that same turn. One encoding for both means a
+// conversation that survived a park is the conversation the provider
+// already accepted, rather than a second rendering that has to be kept in
+// step with the first.
+//
+// Arguments that will not encode fail here rather than silently becoming
+// a call with none.
+func (c ToolCall) MarshalJSON() ([]byte, error) {
+	args := []byte("{}")
+	if c.Arguments != nil {
+		encoded, err := json.Marshal(c.Arguments)
+		if err != nil {
+			return nil, fmt.Errorf("encoding the arguments of tool call %q: %w", c.Name, err)
+		}
+		args = encoded
+	}
+	quoted, err := json.Marshal(string(args))
+	if err != nil {
+		return nil, fmt.Errorf("encoding the arguments of tool call %q: %w", c.Name, err)
+	}
+
+	var env toolCallEnvelope
+	env.ID = c.ID
+	env.Type = "function"
+	env.Function.Name = c.Name
+	env.Function.Arguments = quoted
+	return json.Marshal(env)
+}
+
+// UnmarshalJSON reads back what MarshalJSON wrote, and anything else in
+// the same wire shape, through decodeArguments: the string-holding-JSON
+// form and the bare-object form providers differ on are both read, for
+// the reason decodeArguments gives.
+//
+// A call naming no tool is left to parseToolCalls to reject, which is
+// where the index and the surrounding response are known and the error
+// can say which call was wrong.
+func (c *ToolCall) UnmarshalJSON(data []byte) error {
+	var env toolCallEnvelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return err
+	}
+	args, err := decodeArguments(env.Function.Arguments)
+	if err != nil {
+		return err
+	}
+	c.ID, c.Name, c.Arguments = env.ID, env.Function.Name, args
+	return nil
+}
+
+// toolCallEnvelope is one tool call as it arrives on the wire, and the
+// one it goes back out in: see ToolCall.MarshalJSON.
 type toolCallEnvelope struct {
 	ID       string `json:"id"`
 	Type     string `json:"type"`

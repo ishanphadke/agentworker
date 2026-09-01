@@ -52,7 +52,7 @@ func resolve(
 	outputs map[string]string,
 	routeProp string,
 	routes []string,
-	messages []chatMessage,
+	messages []Message,
 	repairAttempts int,
 ) (map[string]any, string, error) {
 	var lastErr error
@@ -77,8 +77,8 @@ func resolve(
 		}
 
 		messages = append(messages,
-			chatMessage{Role: "assistant", Content: content},
-			chatMessage{Role: "user", Content: repairPrompt(perr)},
+			Message{Role: "assistant", Content: content},
+			Message{Role: "user", Content: repairPrompt(perr)},
 		)
 	}
 }

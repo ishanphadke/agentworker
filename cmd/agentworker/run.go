@@ -18,6 +18,7 @@ import (
 
 	"github.com/goccy/go-yaml"
 
+	"github.com/ishanphadke/agentworker/internal/agents"
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/functions"
 	"github.com/ishanphadke/agentworker/internal/memory"
@@ -349,12 +350,12 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 }
 
 // registryOver builds the dispatch table over the real backends, around
-// the model runner it is given. KindAgent is absent because nothing
-// implements it yet, and a graph using one gets the registry's own error
-// naming the kind rather than a runner that pretends. mem is nil when
-// memory is unconfigured, and nil registers no memory tools. embed is nil
-// when nothing embeds at write time, which is what recordEmbedder returns
-// for a store with no vector tier. docRoot is the one directory
+// the model runner it is given. The agent backend is built over both of
+// the others' pieces, since its loop calls the same model runner and
+// dispatches through the same tool chokepoint a tool node does. mem is nil
+// when memory is unconfigured, and nil registers no memory tools. embed is
+// nil when nothing embeds at write time, which is what recordEmbedder
+// returns for a store with no vector tier. docRoot is the one directory
 // document_extract may read, and empty means it reads nothing.
 func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot string) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
@@ -406,10 +407,16 @@ func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *
 		return nil, err
 	}
 
+	agentRunner, err := agents.NewRunner(model, toolRunner)
+	if err != nil {
+		return nil, err
+	}
+
 	return engine.NewRegistry().
 		Register(engine.KindFunction, functions.NewRunner(functions.Builtins())).
 		Register(engine.KindTool, toolRunner).
-		Register(engine.KindModel, model), nil
+		Register(engine.KindModel, model).
+		Register(engine.KindAgent, agentRunner), nil
 }
 
 // openMemory opens the store the memory flags point at and ensures the

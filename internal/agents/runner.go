@@ -1,0 +1,430 @@
+// Package agents runs the loop where a model chooses what happens next:
+// ask the model, dispatch whatever tools it named, feed the results back,
+// and go round again until it stops asking for tools or the budget runs
+// out.
+//
+// It is its own package because internal/models and internal/tools are
+// independent of each other by design, and the loop is the one thing that
+// needs both: the provider that answers and the chokepoint that acts.
+// Putting it in either would make that package import the other.
+package agents
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/models"
+	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/tools"
+)
+
+// Runner is the engine.Runner backend for KindAgent nodes.
+//
+// It owns no dispatch of its own. Every tool call the loop makes goes
+// through tools.ToolRunner's Dispatch and Finish, the same chokepoint a
+// tool node's Run and Resume go through, so permission evaluation and
+// tracing happen in exactly one place for both. Growing a second path
+// here is the failure internal/tools/README.md's fixed order exists to
+// prevent.
+//
+// The tools array the model is offered is likewise not filtered here.
+// models.Converse builds it through permissions.VisibleTools, so a
+// bare-denied tool is never advertised, and a second filter on this side
+// could only disagree with the first.
+//
+// A Runner holds no state about any loop in flight. Everything a parked
+// loop needs on the way back travels in its Park payload, so the process
+// that resumes an ask need not be the one that raised it (see
+// engine.Runner).
+type Runner struct {
+	// Models makes the calls, and resolves the definition's model name
+	// through its own alias table exactly as a model node's does.
+	Models *models.Runner
+
+	// Tools dispatches what the model asks for. Its Registry is where the
+	// node's declared tool names are looked up, and its RuleSet is the one
+	// the advertised tools array is filtered through, so the rules the
+	// model is told about and the rules its calls are judged by cannot
+	// come apart.
+	Tools *tools.ToolRunner
+}
+
+var (
+	_ engine.Runner  = (*Runner)(nil)
+	_ engine.Resumer = (*Runner)(nil)
+	_ engine.Asker   = (*Runner)(nil)
+)
+
+// NewRunner returns a Runner that calls models through m and dispatches
+// tools through t. Both are required: a loop with no model has nothing to
+// ask and a loop with no dispatcher has no chokepoint to call through,
+// and either missing is a wiring mistake made once at setup, which is
+// where it should be heard about (see engine.Registry.Register).
+func NewRunner(m *models.Runner, t *tools.ToolRunner) (*Runner, error) {
+	if m == nil {
+		return nil, errors.New("agents: NewRunner needs a model runner")
+	}
+	if t == nil {
+		return nil, errors.New("agents: NewRunner needs a tool runner; an agent's calls must go through the same chokepoint a tool node's do")
+	}
+	return &Runner{Models: m, Tools: t}, nil
+}
+
+// BudgetError reports that an agent node's loop stopped because it had
+// spent its token budget with the model still asking for tools.
+//
+// It is an error rather than a quiet completion because a loop cut off
+// mid-task has not done the task, and returning what it had so far would
+// hand the graph a half-finished answer indistinguishable from a finished
+// one. That is why AgentNode is the only kind required to carry a Budget:
+// the ceiling is the only thing bounding a loop the graph does not
+// otherwise control, and hitting it is news. It implements error so the
+// node fails the way any other node failure does, and a graph that wants
+// to carry on regardless can give the node an error route.
+type BudgetError struct {
+	Node   string
+	Budget int
+	Spent  int
+}
+
+func (e *BudgetError) Error() string {
+	return fmt.Sprintf("agents: node %q spent %d of its %d token budget and the model was still working, so the loop stopped unfinished", e.Node, e.Spent, e.Budget)
+}
+
+// Park is what an agent loop hands the engine when one of its tool calls
+// comes back needing a person's decision, and gets back when they have
+// made one. It is the whole of what resume rebuilds from: the loop keeps
+// nothing in memory across the wait, because the process that answers may
+// not be the one that asked (see engine.Runner, and agentworker-cb0 for
+// the bug that rule was written against).
+//
+// Conversation is every turn so far, ending with the assistant turn that
+// asked for Pending. Replaying it is what puts the resumed loop back where
+// it was: the model is not asked again for what it already decided.
+//
+// Pending is what is left of that turn, in order, with the call the ask
+// was raised for at the head. A turn may name several tools, and the ones
+// after the parked call have not run: they are still owed results, and the
+// provider rejects a conversation whose assistant turn has calls nothing
+// answered.
+//
+// Ask is what internal/tools handed back with the park, and travels
+// verbatim so Finish gets the question it actually asked rather than one
+// rebuilt from a rule set that may have changed while the run waited.
+//
+// Spent is the tokens counted against the node's budget so far. Left
+// behind, a run parked overnight would come back with a fresh budget.
+//
+// Writes are what the loop's earlier tool calls produced. They are
+// returned as the node's writes when the loop finishes, so they have to
+// survive the wait; the alternative, re-running those calls, would repeat
+// side effects a person already lived through. They round-trip through
+// JSON like everything else here, which costs the same numeric precision
+// engine.Answer.Writes already costs (agentworker-2bq).
+type Park struct {
+	Conversation []models.Message  `json:"conversation"`
+	Pending      []models.ToolCall `json:"pending"`
+	Ask          tools.Ask         `json:"ask"`
+	Spent        int               `json:"spent"`
+	Writes       engine.Writes     `json:"writes,omitempty"`
+}
+
+// Run implements engine.Runner. It starts the conversation from the
+// node's prompt and runs the loop until the model stops asking for tools,
+// the budget stops it, or a tool call needs a person, which parks the run.
+//
+// The loop runs to its end inside one call rather than returning
+// Result.More between iterations. More keeps the node active for another
+// super-step, but a node has nowhere to leave its conversation between
+// two of them: an agent node declares no outputs, and a checkpoint carries
+// a Runner's own bookkeeping only across a park. Checkpointing every
+// iteration (engine.Result.More, and the Depth field it feeds) waits on
+// somewhere to put that.
+func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engine.Result, error) {
+	a, err := agentNode(n)
+	if err != nil {
+		return engine.Result{}, err
+	}
+	if a.Prompt == "" {
+		return engine.Result{}, fmt.Errorf("agents: node %q has no prompt, so its loop has nothing to start from", n.ID)
+	}
+	return r.loop(ctx, n, Park{
+		Conversation: []models.Message{{Role: models.RoleUser, Content: a.Prompt}},
+	})
+}
+
+// Resume implements engine.Resumer, picking a loop back up where a
+// permission ask stopped it. Everything comes off the answer: the
+// conversation, what has been spent, what the earlier calls wrote, and
+// the call the person was asked about. Nothing is read off the Runner,
+// which is what lets a different process finish what this one started.
+//
+// The person's decision resolves exactly one call, the head of Pending.
+// The rest of that turn is still owed results and the loop dispatches them
+// on the way round, the same as if the ask had never happened.
+func (r *Runner) Resume(ctx context.Context, n *engine.Node, s *engine.State, ans engine.Answer) (engine.Result, error) {
+	if _, err := agentNode(n); err != nil {
+		return engine.Result{}, err
+	}
+	p, err := engine.AnswerPayload[Park](ans)
+	if err != nil {
+		return engine.Result{}, err
+	}
+	if len(p.Pending) == 0 {
+		return engine.Result{}, fmt.Errorf("agents: node %q resumed with no pending call, so which call was approved is unrecoverable", n.ID)
+	}
+
+	call := p.Pending[0]
+	// engine.Approve refuses every route but the two AskRoutes declares,
+	// so the only question left is whether this is the approval. This is
+	// internal/tools' convention rather than one invented here: the
+	// question a parked agent asks is the same question a parked tool
+	// node asks, and answering it should not depend on which one asked.
+	outcome := observability.AskOutcome{Approved: ans.Route == tools.RouteApprove, Latency: ans.Waited}
+	writes, err := r.Tools.Finish(ctx, toolCall(call), p.Ask, outcome)
+	if err != nil {
+		if err := p.reportRefusal(call, err); err != nil {
+			return engine.Result{}, fmt.Errorf("agents: node %q: %w", n.ID, err)
+		}
+	} else {
+		p.record(call, writes)
+	}
+	p.Pending = p.Pending[1:]
+
+	return r.loop(ctx, n, p)
+}
+
+// AskRoutes implements engine.Asker. An agent node parks for one reason,
+// a permission ask on a tool call, and that is the same question with the
+// same two answers a parked tool node offers, so it offers internal/tools'
+// own vocabulary rather than a second one meaning the same thing.
+func (r *Runner) AskRoutes(n *engine.Node) []string {
+	return []string{tools.RouteApprove, tools.RouteDeny}
+}
+
+// loop is the whole of the model-chooses-what-happens-next loop. It takes
+// the Park as a value rather than reading anything off r, so Run's first
+// iteration and Resume's continuation are the same code entered at two
+// points, and neither carries anything the other could not have rebuilt
+// from a checkpoint.
+//
+// The order inside one turn is: check the budget, settle whatever the last
+// assistant turn asked for, ask the model, and stop if it asked for
+// nothing.
+//
+// Settling before the model call is what makes Resume's entry work: it
+// arrives with the rest of a turn still owed results, and the model must
+// not be asked again until they are in the conversation.
+//
+// The budget is checked before that rather than after, so a turn paid for
+// with the last of the budget has its tool calls refused rather than run:
+// a node that is about to fail should not leave side effects behind it. A
+// turn that finished, on the other hand, is not undone by what it cost,
+// which is why the check is at the top of the next iteration and not
+// straight after the call.
+func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Result, error) {
+	specs, err := r.specs(n)
+	if err != nil {
+		return engine.Result{}, err
+	}
+	budget := n.Agent.Budget.Tokens
+
+	for {
+		if p.Spent >= budget {
+			return engine.Result{}, &BudgetError{Node: n.ID, Budget: budget, Spent: p.Spent}
+		}
+
+		parked, err := r.settle(ctx, n, &p)
+		if err != nil {
+			return engine.Result{}, err
+		}
+		if parked {
+			// The surface rides beside the payload as the one thing the
+			// person is shown: the string the rules were matched against,
+			// which is exactly what they are being asked to judge. Same
+			// choice internal/tools makes for a parked tool node, so the
+			// inbox renders an agent's ask and a tool node's ask alike.
+			return engine.ParkFor(p, p.Ask.Surface)
+		}
+
+		turn, err := r.Models.Converse(ctx, n.Agent.Model, p.Conversation, r.Tools.Rules, specs)
+		if err != nil {
+			return engine.Result{}, fmt.Errorf("agents: node %q: %w", n.ID, err)
+		}
+		if turn.Usage == nil {
+			// A budget fed a zero in place of a measurement never
+			// decrements, and this loop's only bound is the budget, so a
+			// server that does not count tokens would turn an agent node
+			// into one that runs until the executor's step ceiling stops
+			// it. See models.Turn.
+			return engine.Result{}, fmt.Errorf("agents: node %q: the model server reported no token usage, so nothing can be counted against the node's %d-token budget", n.ID, budget)
+		}
+		p.Spent += spent(turn.Usage)
+		p.Conversation = append(p.Conversation, turn.Assistant())
+
+		if len(turn.ToolCalls) == 0 {
+			// The model asked for nothing, which is the only way it has
+			// of saying it is finished.
+			return engine.Result{Writes: p.Writes}, nil
+		}
+		p.Pending = turn.ToolCalls
+	}
+}
+
+// settle dispatches what is left of the current turn, in order, until
+// every call has a result in the conversation or one of them parks.
+//
+// A denied call does not fail the node. It is reported back to the model
+// as that call's result and the loop carries on, because a scoped deny is
+// exactly the case internal/permissions designed to leave the tool
+// visible: the tool may be used, these arguments may not, and the model is
+// the only thing that can pick different ones. Failing the whole node
+// instead would throw away the loop's work over one argument and give the
+// model no chance to comply. A bare deny never reaches here, since it
+// hides the tool from the request that would have named it.
+//
+// Every other failure does fail the node: a tool whose handler errored
+// fails a tool node too, and a span that could not be recorded is the one
+// thing that must never be carried on from (see
+// internal/observability/README.md).
+func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bool, err error) {
+	for len(p.Pending) > 0 {
+		call := p.Pending[0]
+		if !r.offered(n, call.Name) {
+			// The model named something this node does not have. It was
+			// never advertised, so this is not a call it could have been
+			// told about, and running it would let a graph's declared tool
+			// list be widened by the model it hired.
+			return false, fmt.Errorf("agents: node %q: the model asked for tool %q, which the node does not declare", n.ID, call.Name)
+		}
+
+		writes, ask, err := r.Tools.Dispatch(ctx, toolCall(call))
+		if err != nil {
+			if err := p.reportRefusal(call, err); err != nil {
+				return false, fmt.Errorf("agents: node %q: %w", n.ID, err)
+			}
+			p.Pending = p.Pending[1:]
+			continue
+		}
+		if ask != nil {
+			p.Ask = *ask
+			return true, nil
+		}
+		p.record(call, writes)
+		p.Pending = p.Pending[1:]
+	}
+	return false, nil
+}
+
+// reportRefusal turns a dispatch failure into the model's next input when
+// it is a denial, and hands it back otherwise. See settle for the split.
+func (p *Park) reportRefusal(call models.ToolCall, err error) error {
+	var denied *tools.DeniedError
+	if !errors.As(err, &denied) {
+		return err
+	}
+	p.Conversation = append(p.Conversation, models.ToolResult(call, denied.Error()))
+	return nil
+}
+
+// record files what one allowed call produced: into the writes the node
+// will return, and into the conversation as the result the model reads
+// next.
+//
+// Later writes to a channel win over earlier ones, because a node returns
+// one value per channel and the engine's reducers run once per node per
+// step. A loop that wrote the same channel twice under an add reducer
+// would lose the first amount, which is the honest limit of an agent node
+// feeding a channel a graph also accumulates into.
+func (p *Park) record(call models.ToolCall, writes engine.Writes) {
+	if len(writes) > 0 {
+		if p.Writes == nil {
+			p.Writes = engine.Writes{}
+		}
+		for channel, v := range writes {
+			p.Writes[channel] = v
+		}
+	}
+	p.Conversation = append(p.Conversation, models.ToolResult(call, renderWrites(writes)))
+}
+
+// specs describes the node's tools to the model, in the order the node
+// declares them. Which of them the model is actually told about is
+// models.Converse's to decide, through permissions.VisibleTools.
+//
+// A name no registry implements fails the node before the first call is
+// paid for, rather than at whatever iteration the model happens to reach
+// for it.
+func (r *Runner) specs(n *engine.Node) ([]models.ToolSpec, error) {
+	out := make([]models.ToolSpec, 0, len(n.Agent.Tools))
+	for _, name := range n.Agent.Tools {
+		t, ok := r.Tools.Tools.Get(name)
+		if !ok {
+			return nil, fmt.Errorf("agents: node %q declares tool %q, which no registry implements", n.ID, name)
+		}
+		out = append(out, models.ToolSpec{Name: t.Name, Description: t.Description, Parameters: t.Parameters})
+	}
+	return out, nil
+}
+
+// offered reports whether the node declared this tool. The model is only
+// ever shown the node's own list, so anything else is a name it invented.
+func (r *Runner) offered(n *engine.Node, name string) bool {
+	for _, declared := range n.Agent.Tools {
+		if declared == name {
+			return true
+		}
+	}
+	return false
+}
+
+// agentNode checks that this really is an agent node. Run and Resume both
+// start here, since neither may assume Validate ran.
+func agentNode(n *engine.Node) (*engine.AgentNode, error) {
+	if n.Kind != engine.KindAgent || n.Agent == nil {
+		return nil, fmt.Errorf("agents: node %q is not an agent node", n.ID)
+	}
+	return n.Agent, nil
+}
+
+// toolCall is one call as the model named it, in the shape the dispatch
+// chokepoint takes. The provider's id does not cross: it pairs a result
+// with the turn that asked for it and says nothing about what runs.
+func toolCall(c models.ToolCall) tools.Call {
+	return tools.Call{Tool: c.Name, Args: c.Arguments}
+}
+
+// spent is what one call cost the budget. A server that filled the two
+// halves and left the total at zero is one that counted, and adding them
+// is the same number it would have reported; models.Runner has already
+// turned a usage object with nothing in it at all into no usage.
+func spent(u *models.Usage) int {
+	if u.TotalTokens > 0 {
+		return u.TotalTokens
+	}
+	return u.PromptTokens + u.CompletionTokens
+}
+
+// renderWrites is what the model is shown of a call's result: the channel
+// writes it produced, as JSON, since that is the shape they already have
+// and the one a model reads most reliably.
+//
+// A tool that wrote nothing produces an empty object rather than an empty
+// message, so the model sees a call that ran and returned nothing rather
+// than a turn that looks truncated.
+func renderWrites(writes engine.Writes) string {
+	if len(writes) == 0 {
+		return "{}"
+	}
+	encoded, err := json.Marshal(writes)
+	if err != nil {
+		// A handler that returned something unencodable is a bug in the
+		// tool, not something to fail the run over: the model is told
+		// what it produced in whatever form Go can render.
+		return fmt.Sprint(map[string]any(writes))
+	}
+	return string(encoded)
+}
