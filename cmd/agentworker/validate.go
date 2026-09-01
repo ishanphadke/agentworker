@@ -11,16 +11,25 @@ import (
 	"path/filepath"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/models"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/permissions"
 )
 
 func runAgentValidate(args []string, stdout, stderr io.Writer) int {
+	var home, modelsPath string
+
 	fset := flag.NewFlagSet("agent validate", flag.ContinueOnError)
 	fset.SetOutput(stderr)
 	fset.Usage = func() {
-		fmt.Fprintln(stderr, "usage: agentworker agent validate <path-to-yaml>")
+		fmt.Fprintln(stderr, "usage: agentworker agent validate [flags] <path-to-yaml>")
+		fset.PrintDefaults()
 	}
+	// The same two flags "agent run" reads its model configuration with,
+	// because the alias check below asks whether this definition will run
+	// on this machine, and that is the machine's configuration.
+	fset.StringVar(&home, "home", "", "directory holding the machine's configuration (default ~/"+homeName+")")
+	fset.StringVar(&modelsPath, "models", "", "model configuration file mapping aliases to installed models (default <home>/"+modelsName+", when it exists)")
 	if err := fset.Parse(args); err != nil {
 		return 2
 	}
@@ -28,23 +37,47 @@ func runAgentValidate(args []string, stdout, stderr io.Writer) int {
 		fset.Usage()
 		return 2
 	}
-	return validateFile(fset.Arg(0), stdout, stderr)
+
+	dir, err := homeDir(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	aliases, source, err := readModels(dir, modelsPath)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return validateWith(fset.Arg(0), aliases, source, stdout, stderr)
 }
 
-// validateFile loads the definition at path and reports the result.
+// validateFile validates the definition at path against the runners alone,
+// with no machine configuration: no alias table, and so every model name
+// reported as one the server will receive as written. validateWith is the
+// same check with a machine's table in hand, and is what the command runs.
+func validateFile(path string, stdout, stderr io.Writer) int {
+	return validateWith(path, nil, "", stdout, stderr)
+}
+
+// validateWith loads the definition at path and reports the result.
 //
-// Two passes, and they answer different questions. engine.Load settles
+// Three passes, and they answer different questions. engine.Load settles
 // whether the graph can be built at all, which needs no runners and is why
 // Load owns it. engine.ValidateContracts settles whether it will run
 // against the runners that would run it, which is a question only
 // something holding those runners can ask, so the command asks it here.
+// aliasDiagnostics settles what each model name will reach the server as,
+// given the alias table read from source, which only something holding
+// that table can ask.
 //
-// The two severities exit differently. A warning is an fn no registered
+// The two severities exit differently. A warning is something that could
+// not be checked rather than something found wrong: an fn no registered
 // runner implements, which is the built-in library being smaller than what
-// the definitions reach for rather than a mistake in the file, so it is
-// reported and the file still counts as valid. An error is a capability
-// that does exist being used wrongly, which will fail the run.
-func validateFile(path string, stdout, stderr io.Writer) int {
+// the definitions reach for, or a model name no alias maps, which the
+// model layer cannot tell from a model named on purpose. Both are reported
+// and the file still counts as valid. An error is a capability that does
+// exist being used wrongly, which will fail the run.
+func validateWith(path string, aliases models.Aliases, source string, stdout, stderr io.Writer) int {
 	g, ok := loadDefinition(path, stderr)
 	if !ok {
 		return 1
@@ -56,23 +89,7 @@ func validateFile(path string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	diags := engine.ValidateContracts(g, registry)
-	failed := false
-	for _, d := range diags {
-		if d.Severity == engine.Error {
-			failed = true
-			break
-		}
-	}
-	if failed {
-		fmt.Fprintf(stderr, "%s: failed contract validation\n", path)
-	} else if len(diags) > 0 {
-		fmt.Fprintf(stderr, "%s: contract warnings, which do not stop a run\n", path)
-	}
-	for _, d := range diags {
-		fmt.Fprintf(stderr, "  %s\n", d)
-	}
-	if failed {
+	if failed := checkContracts(g, registry, aliases, source, path, stderr); failed {
 		return 1
 	}
 
@@ -80,17 +97,55 @@ func validateFile(path string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// aliasDiagnostics reports each model name the alias table leaves unmapped,
+// on model and agent nodes alike, since an agent node's model will resolve
+// through the same table once it has a runner.
+//
+// A warning rather than an error, by the definition engine.Warning gives:
+// the model layer sends an unmapped name to the server as written, because
+// it cannot tell an alias nobody defined from a model named directly (see
+// models.Aliases), so this is something that could not be checked rather
+// than something found wrong. Saying what the server will receive, and
+// where an alias for it would go, is what lets the author tell the two
+// apart before a run finds out from the server.
+func aliasDiagnostics(g *engine.Graph, aliases models.Aliases, source string) []engine.Diagnostic {
+	var out []engine.Diagnostic
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		var name string
+		switch {
+		case n.Model != nil:
+			name = n.Model.Model
+		case n.Agent != nil:
+			name = n.Agent.Model
+		default:
+			continue
+		}
+		if _, aliased := aliases.Resolve(name); aliased {
+			continue
+		}
+		msg := fmt.Sprintf("names model %q, which no alias maps, so the server receives it as written", name)
+		if source != "" {
+			msg = fmt.Sprintf("names model %q, which is not an alias in %s, so the server receives it as written", name, source)
+		}
+		out = append(out, engine.Diagnostic{Severity: engine.Warning, Node: n.ID, Message: msg})
+	}
+	return out
+}
+
 // validationRegistry builds the dispatch table "agent run" builds, so what
 // validate checks against is what would run. Building the whole table
 // rather than the subset that declares a contract today is the point: the
 // day a backend gains one, this picks it up instead of quietly not.
 //
-// The two collaborators a run supplies are stubbed out because validation
+// The collaborators a run supplies are stubbed out because validation
 // dispatches nothing. No permission is consulted, so an empty rule set
-// changes no answer, and no call happens, so there is no span to record.
-// Memory is nil for the same reason an unconfigured run registers no
-// memory tools: validate takes no memory configuration, so it checks the
-// table such a run would dispatch against.
+// changes no answer, and no call happens, so there is no span to record
+// and no model runner to configure: the alias table is checked by
+// aliasDiagnostics directly rather than through a runner that never
+// sends. Memory is nil for the same reason an unconfigured run registers
+// no memory tools: validate takes no memory configuration, so it checks
+// the table such a run would dispatch against.
 func validationRegistry() (*engine.Registry, error) {
 	return newRegistry(permissions.RuleSet{}, discardRecorder{}, "", nil)
 }
@@ -164,4 +219,32 @@ func (r fsResolver) Resolve(source string) (*engine.Graph, error) {
 		return nil, err
 	}
 	return engine.Parse(data)
+}
+
+// checkContracts runs the runner-aware pass and reports what it found,
+// returning whether anything was an error. It is one function rather than
+// a loop in each command so that validate and run cannot drift: the defect
+// agentworker-78 was filed against was that a graph validate accepted died
+// mid-run, and the fix for that is worth nothing if run is allowed to skip
+// the same check. Warnings print and do not stop anything; an error prints
+// and the caller refuses to go on.
+func checkContracts(g *engine.Graph, r engine.Runner, aliases models.Aliases, source, path string, stderr io.Writer) bool {
+	diags := engine.ValidateContracts(g, r)
+	diags = append(diags, aliasDiagnostics(g, aliases, source)...)
+	failed := false
+	for _, d := range diags {
+		if d.Severity == engine.Error {
+			failed = true
+			break
+		}
+	}
+	if failed {
+		fmt.Fprintf(stderr, "%s: failed contract validation\n", path)
+	} else if len(diags) > 0 {
+		fmt.Fprintf(stderr, "%s: contract warnings, which do not stop a run\n", path)
+	}
+	for _, d := range diags {
+		fmt.Fprintf(stderr, "  %s\n", d)
+	}
+	return failed
 }

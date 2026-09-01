@@ -79,6 +79,15 @@ type Result struct {
 	// the Runner remembered in a field of its own is gone by then. It is
 	// ignored unless Park is set.
 	ParkPayload json.RawMessage
+
+	// ParkSurface is what the parked call would do, in the Runner's own
+	// words, for a person to judge. The engine stores it on the checkpoint
+	// beside ParkPayload and never interprets it: it is a display field
+	// for whatever renders the wait, not a decoded payload. internal/tools
+	// passes the permission surface here, the one string its rules were
+	// matched against. A Runner with nothing to show leaves it empty, as a
+	// human node's park does. Ignored unless Park is set.
+	ParkSurface string
 }
 
 // Executor runs a graph to a terminal state.
@@ -153,7 +162,7 @@ func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error
 			// adjacent, so the copied time is only microseconds stale, but
 			// that makes it right by coincidence rather than by rule.
 			cur.CreatedAt = time.Time{}
-			return e.Checkpointer.Save(ctx, cur)
+			return e.save(ctx, cur)
 		}
 
 		next, err := e.step(ctx, cur)
@@ -230,7 +239,7 @@ func (e *Executor) Start(ctx context.Context, threadID string, initial Writes) (
 	if err != nil {
 		return nil, err
 	}
-	return e.Checkpointer.Save(ctx, seed)
+	return e.save(ctx, seed)
 }
 
 // start returns the checkpoint a run continues from, creating the first one
@@ -270,6 +279,18 @@ func (e *Executor) seed(threadID string, initial Writes) (*Checkpoint, error) {
 
 // step runs one super-step and saves the checkpoint that results.
 func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, error) {
+	// An answer reaches its Runner one step after Approve accepted it, and
+	// nothing pins the definition across that gap either: Approve may run
+	// in one process and the step that delivers the answer in another,
+	// later, with the YAML edited between them. Same check, same refusal,
+	// made before any node runs so an error route the edit may also have
+	// changed cannot absorb it.
+	if cur.Answer != nil {
+		if err := checkDefinition(cur, e.Graph); err != nil {
+			return nil, &nodeError{node: cur.Answer.Node, err: err}
+		}
+	}
+
 	state := cur.State.Clone()
 	attempts := cloneAttempts(cur.Attempts)
 
@@ -317,7 +338,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			// whatever side effect it had, but its Result is discarded
 			// here and it runs again on resume; see internal/tools' README
 			// for why that is a known limitation rather than a solved one.
-			return e.park(ctx, cur, id, res.ParkPayload)
+			return e.park(ctx, cur, id, res.ParkPayload, res.ParkSurface)
 		}
 
 		if len(res.Writes) > 0 {
@@ -359,7 +380,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 		out.Node = cur.Next[0]
 	}
 
-	return e.Checkpointer.Save(ctx, out)
+	return e.save(ctx, out)
 }
 
 // runNode runs one node, retrying inside the entry until it succeeds or the
@@ -683,12 +704,15 @@ func (e *Executor) parkedOn(active []string) string {
 // by attaching an Answer for id and handing the step to Run again.
 //
 // payload is the Runner's own bookkeeping for the parked call, kept here
-// so it can be handed back on the Answer (see Result.ParkPayload).
-func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload json.RawMessage) (*Checkpoint, error) {
+// so it can be handed back on the Answer (see Result.ParkPayload), and
+// surface is what the call would do, kept for whoever renders the wait
+// (see Result.ParkSurface).
+func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload json.RawMessage, surface string) (*Checkpoint, error) {
 	out := cur.Clone()
 	out.Status = StatusAwaitingApproval
 	out.Node = id
 	out.ParkPayload = payload
+	out.ParkSurface = surface
 	// Cleared because Clone carries forward the Answer this step already
 	// consumed, and a checkpoint waiting on a person must not look like
 	// one a person has answered. Approve overwrites it before it could be
@@ -701,7 +725,7 @@ func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload
 	// date the park to before the work that discovered it and report every
 	// wait for a person as instant.
 	out.CreatedAt = time.Time{}
-	return e.Checkpointer.Save(ctx, out)
+	return e.save(ctx, out)
 }
 
 func (e *Executor) hasErrorRoute(id string) bool {
@@ -724,6 +748,17 @@ type nodeError struct {
 func (e *nodeError) Error() string { return e.err.Error() }
 func (e *nodeError) Unwrap() error { return e.err }
 
+// save is the one way the executor writes a checkpoint. It stamps the
+// graph's name and fingerprint on every one, not only on a park, so any
+// checkpoint can say which definition wrote it: a resume reads the newest
+// one, whatever kind it is, and a park that inherited an unstamped
+// checkpoint through Clone would otherwise carry nothing.
+func (e *Executor) save(ctx context.Context, c *Checkpoint) (*Checkpoint, error) {
+	c.GraphName = e.Graph.Name
+	c.Fingerprint = e.Graph.Fingerprint()
+	return e.Checkpointer.Save(ctx, c)
+}
+
 // finish writes the terminal checkpoint for a run.
 func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus) (*Checkpoint, error) {
 	out := cur.Clone()
@@ -732,7 +767,7 @@ func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus
 	// A terminal checkpoint marks the end of the run, not another turn of an
 	// agent loop, so it must not be counted as one.
 	out.Depth = 0
-	return e.Checkpointer.Save(ctx, out)
+	return e.save(ctx, out)
 }
 
 // fail records a failed run and returns the error alongside the checkpoint,
@@ -754,7 +789,7 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 		out.Node = ""
 	}
 
-	saved, err := e.Checkpointer.Save(ctx, out)
+	saved, err := e.save(ctx, out)
 	if err != nil {
 		return nil, errors.Join(cause, err)
 	}
@@ -772,7 +807,9 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 // route is the label the person chose. A review step that can send work
 // back offers more than one, and there is no sensible default between
 // "approved" and "rework", so the caller has to say. It may be empty when
-// the node has a single way out, which covers a plain acknowledgement.
+// the node has a single way out, which covers a plain acknowledgement. One
+// the node does not offer is refused (see checkRoute), as is any answer
+// once the definition has changed under the park (see checkDefinition).
 //
 // writes are any values the person supplied, and may be empty.
 //
@@ -808,6 +845,12 @@ func (e *Executor) Approve(ctx context.Context, threadID string, at int, route s
 	if !ok {
 		return nil, fmt.Errorf("approving thread %q: node %q no longer exists in the graph", threadID, cur.Node)
 	}
+	if err := checkDefinition(cur, e.Graph); err != nil {
+		return nil, err
+	}
+	if err := e.checkRoute(cur, n, route); err != nil {
+		return nil, err
+	}
 
 	if n.Kind != KindHuman {
 		// One reading of the clock, used both to stamp this checkpoint and
@@ -824,7 +867,7 @@ func (e *Executor) Approve(ctx context.Context, threadID string, at int, route s
 			Payload: cur.ParkPayload,
 			Waited:  now.Sub(cur.CreatedAt),
 		}
-		return e.Checkpointer.Save(ctx, out)
+		return e.save(ctx, out)
 	}
 
 	state := cur.State.Clone()
@@ -839,7 +882,7 @@ func (e *Executor) Approve(ctx context.Context, threadID string, at int, route s
 		return nil, fmt.Errorf("approving %q on thread %q: %w", cur.Node, threadID, err)
 	}
 
-	return e.Checkpointer.Save(ctx, &Checkpoint{
+	return e.save(ctx, &Checkpoint{
 		ThreadID:  threadID,
 		Status:    StatusRunning,
 		Node:      cur.Node,
@@ -865,6 +908,68 @@ func checkStale(cur *Checkpoint, at int) error {
 	}
 	return fmt.Errorf("answer for thread %q is stale: it was given at checkpoint %d and the thread is now at %d",
 		cur.ThreadID, at, cur.Seq)
+}
+
+// checkDefinition is what Approve asks next, once checkStale has shown the
+// answer is to the question the thread is parked on now: the definition
+// that question was asked under has to be the one it will be resumed
+// under. Approve re-reads the node from the live graph, and a Runner
+// re-reads its tool, its arguments and its routes from there too, so a
+// node edited in the YAML while the person decided would otherwise run as
+// edited under an approval given for what was shown. It comes before
+// checkRoute because the routes are read off that same live node, and a
+// changed definition makes them choices the person was never offered.
+//
+// A checkpoint with no fingerprint was written before the field existed.
+// That is unknown rather than changed, and it passes: refusing it would
+// strand every run parked before the upgrade, about which nothing is known
+// to be wrong. The remedy for a refusal is to run the new definition, not
+// to approve something the person was not shown.
+func checkDefinition(cur *Checkpoint, g *Graph) error {
+	if cur.Fingerprint == "" || cur.Fingerprint == g.Fingerprint() {
+		return nil
+	}
+	return fmt.Errorf("answer for thread %q is for node %q of a definition that has changed since the run parked: it would resume against a node the person was not shown, so the run has to be started again under the new definition",
+		cur.ThreadID, cur.Node)
+}
+
+// checkRoute is what Approve asks last, once checkStale has shown the
+// answer is to the question the thread is parked on now and
+// checkDefinition that the question still reads as it did: route has to be
+// one of the choices that question offered. For a human node those are
+// n.Routes. For any other parked kind they are whatever the Runner
+// declares through Asker, and a Runner that declares nothing leaves the
+// route to its own Resume, which is then the only thing that can judge it.
+//
+// The choices are read off the current node, which is why this cannot come
+// before checkStale: a stale answer makes them choices the person was
+// never shown. Refusing here, at the moment of choosing and naming what
+// was offered, is what lets a Runner drop its own check at resume, one
+// step later and with a worse error.
+//
+// An empty route stands for the one way out of a node that has at most
+// one, the plain acknowledgement Approve allows.
+func (e *Executor) checkRoute(cur *Checkpoint, n *Node, route string) error {
+	offered := n.Routes
+	if n.Kind != KindHuman {
+		asker, ok := e.Runner.(Asker)
+		if !ok {
+			return nil
+		}
+		if offered = asker.AskRoutes(n); offered == nil {
+			return nil
+		}
+	}
+	if route == "" && len(offered) <= 1 {
+		return nil
+	}
+	for _, o := range offered {
+		if o == route {
+			return nil
+		}
+	}
+	return fmt.Errorf("answer for thread %q chose route %q, which node %q does not offer: the choices are %q",
+		cur.ThreadID, route, n.ID, offered)
 }
 
 func cloneAttempts(in map[string]int) map[string]int {

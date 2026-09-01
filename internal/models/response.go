@@ -15,10 +15,41 @@ type chatResponse struct {
 			Refusal string `json:"refusal"`
 		} `json:"message"`
 	} `json:"choices"`
+	Usage *Usage `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
 	} `json:"error"`
+}
+
+// Usage is what a server reported one completion cost, in the
+// OpenAI-compatible shape. It exists for the agent loop, which counts each
+// call against AgentNode.Budget.Tokens and fails the node when the budget
+// is spent (internal/engine/DESIGN.md section 7), and the accumulating is
+// the loop's to do: a model node makes one call and carries no budget.
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+// completion is one round trip's answer: the assistant's raw content and
+// what the server said it cost.
+//
+// usage is nil when the server reported nothing a budget could be counted
+// against: no usage object at all, or one with every count at zero, which
+// is a server that does not count tokens saying so in a different way. An
+// OpenAI-compatible server is not required to send usage, and a budget
+// fed a zero in place of a measurement never decrements, so the absence is
+// kept distinct from a count rather than defaulted to one, and a budgeted
+// caller that meets nil must fail the call rather than count zero. Ollama
+// sends usage on every non-streaming chat completion (its openai package
+// fills prompt_tokens and completion_tokens from the prompt_eval_count and
+// eval_count metrics), so against Ollama nil is an anomaly rather than the
+// ordinary case.
+type completion struct {
+	content string
+	usage   *Usage
 }
 
 // content pulls the assistant's raw text out of an envelope, or explains
@@ -61,7 +92,7 @@ func decodeOutput(content string) (map[string]any, error) {
 }
 
 // checkRequired reports the first property output_schema lists in required
-// that the response left out.
+// that the response left out or set to null.
 //
 // extractRoute already insists on the route property, and a field a code
 // node reads next deserves the same treatment: the seam this package sits
@@ -70,6 +101,13 @@ func decodeOutput(content string) (map[string]any, error) {
 // model having answered with one. Constrained decoding is supposed to make
 // this impossible, which is exactly the assumption repair.go was written
 // not to trust.
+//
+// An explicit null is the same failure with the key named. No channel type
+// has a null to hold (engine.NewState seeds each one with a zero value so a
+// reader never meets nil), so a nil written through would be the next
+// reader's to fail on, under that reader's name, after this node was
+// reported as having succeeded and with the repair loop never having had a
+// turn.
 func checkRequired(schema map[string]any, values map[string]any) error {
 	required, _ := schema["required"].([]any)
 	for _, raw := range required {
@@ -77,8 +115,12 @@ func checkRequired(schema map[string]any, values map[string]any) error {
 		if !isString {
 			continue
 		}
-		if _, present := values[name]; !present {
+		v, present := values[name]
+		if !present {
 			return fmt.Errorf("response is missing required field %q", name)
+		}
+		if v == nil {
+			return fmt.Errorf("response set required field %q to null, which is not a value", name)
 		}
 	}
 	return nil
@@ -176,10 +218,15 @@ func extractRoute(values map[string]any, routeProp string, routes []string) (str
 // also stored; contract-review.yaml's assess node maps its risk_level so
 // a later node can read it back, and nothing here has to know that.
 //
-// A property the response left out produces no write at all. output_schema
-// already draws the line: repair.go re-prompts for a missing required one,
-// and an optional one the model omitted is the model declining to answer,
-// which leaves a replace channel holding what it held before.
+// A property the response left out, or set to null, produces no write at
+// all. output_schema already draws the line: repair.go re-prompts for a
+// missing or null required one (see checkRequired), and an optional one the
+// model omitted is the model declining to answer, which leaves a replace
+// channel holding what it held before. An explicit null on an optional one
+// is the same declining with the key named, which is how a constrained
+// decoder tends to spell a field it has nothing for, and no channel type
+// has a null to hold: written through, the nil would fail at the next
+// reader under that reader's name.
 //
 // Two properties cannot name one channel, because writes are keyed by
 // channel and Go's map iteration order would pick the winner. validate.go
@@ -191,7 +238,7 @@ func buildWrites(outputs map[string]string, values map[string]any) map[string]an
 
 	writes := make(map[string]any, len(outputs))
 	for prop, channel := range outputs {
-		if v, ok := values[prop]; ok {
+		if v, ok := values[prop]; ok && v != nil {
 			writes[channel] = v
 		}
 	}

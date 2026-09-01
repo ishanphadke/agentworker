@@ -33,10 +33,10 @@ func TestRunDispatch(t *testing.T) {
 			wantStderr: `unknown command "bogus"`,
 		},
 		{
-			name:       "init not implemented",
-			args:       []string{"init"},
-			wantCode:   1,
-			wantStderr: "agentworker init: not implemented yet",
+			name:       "init takes no positional arguments",
+			args:       []string{"init", "--home", t.TempDir(), "extra"},
+			wantCode:   2,
+			wantStderr: "usage: agentworker init",
 		},
 		{
 			name:       "chat not implemented",
@@ -63,10 +63,16 @@ func TestRunDispatch(t *testing.T) {
 			wantStderr: `unknown subcommand "bogus"`,
 		},
 		{
-			name:       "agent list not implemented",
+			name:       "agent list with no definition",
 			args:       []string{"agent", "list"},
-			wantCode:   1,
-			wantStderr: "agentworker agent list: not implemented yet",
+			wantCode:   2,
+			wantStderr: "usage: agentworker agent list",
+		},
+		{
+			name:       "agent resume with too few args",
+			args:       []string{"agent", "resume", "def.yaml", "thread"},
+			wantCode:   2,
+			wantStderr: "usage: agentworker agent resume",
 		},
 		{
 			name:       "agent run with no path",

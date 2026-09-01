@@ -5,15 +5,17 @@ An open-source agentic framework for local enthusiasts running their own intelli
 ## Layout
 
 ```
-cmd/agentworker/          CLI entrypoint (init, chat, up)
-internal/engine/          State graph engine + SQLite checkpointer
-internal/models/          Provider layer (OpenAI-compatible client, capability registry)
-internal/tools/           Tool registry, MCP client, sandboxed code executor
+cmd/agentworker/          CLI entrypoint: agent validate and agent run work, init/chat/up are stubs
+internal/engine/          State graph engine: YAML loader, validator, executor, SQLite checkpointer, retention
+internal/sqlitestore/     Connection setup and schema migration shared by the SQLite-backed stores
+internal/functions/       Built-in function library backing function nodes
+internal/models/          Provider layer: OpenAI-compatible chat and embeddings client, model-node runner
+internal/tools/           Native tool registry and permission-gated dispatch for tool nodes (MCP client and code executor: planned)
 internal/permissions/     Rules engine gating every tool call (deny -> ask -> allow)
-internal/memory/          Memory blocks, archival store, sleep-time consolidation
-internal/scheduler/       Persistent cron scheduling for standing agent jobs
-internal/observability/   OpenTelemetry GenAI tracing
-internal/server/          HTTP API, SSE streaming, approval dashboard
+internal/memory/          Cross-run memory on embedded Dolt: groups, run branches, blocks, archival records, memory tools
+internal/observability/   Tool-call span recording to SQLite (trace tree and OTLP export: planned)
+internal/scheduler/       Persistent cron scheduling for standing agent jobs (README only, no code yet)
+internal/server/          HTTP API, SSE streaming, approval dashboard (README only, no code yet)
 agents/                   User-space agent definitions (YAML)
 ```
 
@@ -23,7 +25,20 @@ Four primitives carry the design: a **serializable state graph** (engine) that b
 
 ## Status
 
-The permission engine (`internal/permissions`) is implemented and tested — rule parsing, pattern matching, and evaluation, with no dependencies beyond the standard library. Every other package is still scaffolding; each folder has a README describing what will live there.
+`agentworker agent run` is the entry point, and it works end to end. It loads a YAML definition, runs `function`, `tool`, and `model` nodes through the engine with every step checkpointed to SQLite, gates every tool call through the permission engine, records a span per call, and parks the run (exit code 3) on a permission ask or a `human` node. `agentworker agent validate` checks a definition the way `agent run` would load it.
+
+```bash
+go build ./cmd/agentworker
+./agentworker agent run --set 'who=["hello, world"]' agents/hello-world.yaml
+```
+
+That first run parks: `uppercase` matches no permission rule, and no rule means ask. Add `--allow 'uppercase(hello*)'` and it finishes with `result = "HELLO, WORLD"`. State lives in `~/.agentworker/`, and `cmd/agentworker/README.md` documents the flags.
+
+What is real and what is not:
+
+- **Implemented and tested**: `engine`, `memory`, `models`, `functions`, `tools`, `permissions`, `observability`, `sqlitestore`, and `cmd/agentworker`. Each package's README or doc comment says how much of its own design is built, and the ones with aspirational sections label them as such.
+- **A README and nothing else**: `scheduler` and `server`. There is no daemon, no HTTP API, and no dashboard yet.
+- **Not implemented, and they say so**: `init`, `chat`, and `up` print "not implemented yet". `agent` nodes have no runner, the MCP client and sandboxed code executor `internal/tools` describes do not exist, and `internal/observability` records tool-call spans only.
 
 ```bash
 go test ./...
