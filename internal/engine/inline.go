@@ -103,12 +103,13 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 		// with the node it belonged to.
 		onward, _ := g.Edge(n.ID)
 
-		nodes, edges, entry, err := paste(n, sub, onward)
+		nodes, edges, channels, entry, err := paste(n, sub, onward)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		out.Nodes = append(out.Nodes, nodes...)
+		out.Channels = append(out.Channels, channels...)
 		collected = append(collected, edges...)
 		rewrites[n.ID] = entry
 	}
@@ -173,18 +174,18 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 //   - Edge.Routes values, the ids each label leads to
 //   - Graph.Entry, which becomes the id the subgraph node is replaced by
 //
-// Channel names, renamed to the parent's channel wherever the parent
-// maps them:
+// Channel names. A channel the subgraph declares is the subgraph's own:
+// mapped, it becomes the parent's channel, and unmapped it becomes a
+// private channel under the namespace. A name a node references that the
+// subgraph does not declare is left alone and means the parent's channel
+// of that name, which is the deliberate exception the last paragraph but
+// one explains.
 //
+//   - Graph.Channels, the declarations themselves
 //   - FunctionNode.Args values
 //   - ToolNode.Args values
 //   - ModelNode.Inputs values
 //   - ModelNode.Outputs values
-//   - Graph.Channels, the declarations themselves. NOT HANDLED: the
-//     pasted graph is built from the parent's declarations alone, so a
-//     subgraph has no private state, and a channel it declares either
-//     fails to load or binds to whatever the parent happens to have
-//     named the same (agentworker-jws).
 //
 // Names that look like references and are not, so rewriting them would
 // be a bug:
@@ -210,7 +211,11 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 // writes "attempts" writes "attempts" whatever the subgraph mapped
 // (agentworker-jws, third instance). Nothing at this layer fixes that,
 // and pretending otherwise is what leaves an author debugging a run that
-// wrote to a channel they never named.
+// wrote to a channel they never named. Leaving an undeclared reference
+// bare is the escape hatch: a subgraph that has to meet such a handler
+// omits the channel from its own state block and says in its header that
+// the host declares it, which is what internal/subgraphs/ingest.yaml
+// does with the six names its extractor, chunker and memory tool write.
 //
 // One known gap, which fails loudly rather than silently. A wait-mode
 // join in the PARENT that names a subgraph node in its wait list breaks:
@@ -235,7 +240,7 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 // The contract that makes this predictable: a subgraph meant to be chained
 // declares its exit labels on its terminal nodes and leaves them without
 // edges, and the parent names the same labels on its subgraph node.
-func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, entry string, err error) {
+func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, channels []Channel, entry string, err error) {
 	ns := func(id string) string { return host.ID + NamespaceSeparator + id }
 
 	inputs := host.Subgraph.Inputs
@@ -247,12 +252,12 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 	}
 	for inner := range inputs {
 		if !declared[inner] {
-			return nil, nil, "", fmt.Errorf("node %q maps input %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
+			return nil, nil, nil, "", fmt.Errorf("node %q maps input %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
 		}
 	}
 	for inner := range outputs {
 		if !declared[inner] {
-			return nil, nil, "", fmt.Errorf("node %q maps output %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
+			return nil, nil, nil, "", fmt.Errorf("node %q maps output %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
 		}
 	}
 
@@ -264,6 +269,21 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 	}
 	for inner, outer := range outputs {
 		rename[inner] = outer
+	}
+
+	// Everything else the subgraph declares is its own, and comes across
+	// as a private channel under the namespace. Without this the pasted
+	// graph held the parent's declarations alone, so a subgraph channel
+	// the parent had not thought to declare failed to load, and one it had
+	// declared for its own purposes was shared by accident. Two uses of a
+	// subgraph get separate copies for the same reason they get separate
+	// node ids.
+	for _, c := range sub.Channels {
+		if _, mapped := rename[c.Name]; mapped {
+			continue
+		}
+		rename[c.Name] = ns(c.Name)
+		channels = append(channels, Channel{Name: ns(c.Name), Type: c.Type, Reducer: c.Reducer})
 	}
 
 	for _, n := range sub.Nodes {
@@ -338,7 +358,7 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, ent
 		}
 	}
 
-	return nodes, edges, ns(sub.Entry), nil
+	return nodes, edges, channels, ns(sub.Entry), nil
 }
 
 // namespaceJoin moves a wait-mode join's list onto the namespaced ids its
