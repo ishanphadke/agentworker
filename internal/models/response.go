@@ -11,8 +11,9 @@ import (
 type chatResponse struct {
 	Choices []struct {
 		Message struct {
-			Content string `json:"content"`
-			Refusal string `json:"refusal"`
+			Content   string             `json:"content"`
+			Refusal   string             `json:"refusal"`
+			ToolCalls []toolCallEnvelope `json:"tool_calls"`
 		} `json:"message"`
 	} `json:"choices"`
 	Usage *Usage `json:"usage"`
@@ -47,30 +48,62 @@ type Usage struct {
 // fills prompt_tokens and completion_tokens from the prompt_eval_count and
 // eval_count metrics), so against Ollama nil is an anomaly rather than the
 // ordinary case.
+//
+// toolCalls are the calls the model asked for, and are empty on every
+// request that offered it no tools. A model node offers none, so the
+// field is the agent loop's to read: it is what the loop dispatches and
+// then feeds back.
 type completion struct {
-	content string
-	usage   *Usage
+	content   string
+	usage     *Usage
+	toolCalls []ToolCall
 }
 
 // content pulls the assistant's raw text out of an envelope, or explains
 // why there isn't any. These are protocol-level problems distinct from the
 // content failing to match the schema, so callers treat them as immediate
 // failures rather than something a repair re-prompt could fix.
+//
+// Text is the whole answer here, so a response carrying tool calls and no
+// text is still an empty one. reply is what a caller offering tools reads
+// instead.
 func (r chatResponse) content() (string, error) {
+	content, _, err := r.reply()
+	if err != nil {
+		return "", err
+	}
+	if content == "" {
+		return "", fmt.Errorf("response has empty content")
+	}
+	return content, nil
+}
+
+// reply reads what the assistant answered with: its text, the tool calls
+// it asked for, or the reason there is neither.
+//
+// A model that chooses a tool usually sends no text at all, so emptiness
+// is only a failure when nothing was asked for either. That is the one
+// way this differs from content, and it is why a response is read through
+// exactly one of the two rather than both.
+func (r chatResponse) reply() (string, []ToolCall, error) {
 	if r.Error != nil {
-		return "", fmt.Errorf("server returned an error (%s): %s", r.Error.Type, r.Error.Message)
+		return "", nil, fmt.Errorf("server returned an error (%s): %s", r.Error.Type, r.Error.Message)
 	}
 	if len(r.Choices) == 0 {
-		return "", fmt.Errorf("response has no choices")
+		return "", nil, fmt.Errorf("response has no choices")
 	}
 	msg := r.Choices[0].Message
 	if msg.Refusal != "" {
-		return "", fmt.Errorf("model refused: %s", msg.Refusal)
+		return "", nil, fmt.Errorf("model refused: %s", msg.Refusal)
 	}
-	if msg.Content == "" {
-		return "", fmt.Errorf("response has empty content")
+	calls, err := parseToolCalls(msg.ToolCalls)
+	if err != nil {
+		return "", nil, err
 	}
-	return msg.Content, nil
+	if len(calls) == 0 && msg.Content == "" {
+		return "", nil, fmt.Errorf("response has empty content")
+	}
+	return msg.Content, calls, nil
 }
 
 // decodeOutput parses one attempt's content as a JSON object. A malformed

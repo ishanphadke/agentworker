@@ -192,10 +192,11 @@ func (r *Runner) send(ctx context.Context, req chatRequest) (string, error) {
 	return c.content, err
 }
 
-// complete is one HTTP round trip, returning the assistant's raw content
-// and the usage the server reported, or a protocol-level error (a network
-// failure, a non-2xx status, or an envelope this package cannot make sense
-// of). None of these are what the repair loop exists for.
+// complete is one HTTP round trip, returning the assistant's raw content,
+// the tool calls it asked for, and the usage the server reported, or a
+// protocol-level error (a network failure, a non-2xx status, or an
+// envelope this package cannot make sense of). None of these are what the
+// repair loop exists for.
 func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -227,7 +228,7 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 	if err := json.Unmarshal(respBody, &envelope); err != nil {
 		return completion{}, fmt.Errorf("decoding response envelope: %w", err)
 	}
-	content, err := envelope.content()
+	content, calls, err := envelope.reply()
 	if err != nil {
 		return completion{}, err
 	}
@@ -237,5 +238,5 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 		// count, whatever shape it said so in. See completion.
 		usage = nil
 	}
-	return completion{content: content, usage: usage}, nil
+	return completion{content: content, usage: usage, toolCalls: calls}, nil
 }

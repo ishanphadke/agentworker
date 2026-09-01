@@ -12,10 +12,15 @@ type chatMessage struct {
 // chatRequest is the subset of the OpenAI chat completions request body
 // this package needs. A model node makes exactly one call and reads the
 // whole answer back, so nothing here concerns streaming.
+//
+// Tools is set through buildToolRequest and never assembled in place: the
+// array a request advertises has to pass through permissions.VisibleTools
+// first, and tools.go is where that happens.
 type chatRequest struct {
-	Model          string          `json:"model"`
-	Messages       []chatMessage   `json:"messages"`
-	ResponseFormat *responseFormat `json:"response_format,omitempty"`
+	Model          string           `json:"model"`
+	Messages       []chatMessage    `json:"messages"`
+	Tools          []toolDefinition `json:"tools,omitempty"`
+	ResponseFormat *responseFormat  `json:"response_format,omitempty"`
 }
 
 // responseFormat asks the server to constrain generation to a JSON schema.
