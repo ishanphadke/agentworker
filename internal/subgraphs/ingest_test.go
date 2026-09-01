@@ -234,9 +234,16 @@ func newInstallation(t *testing.T, def string, failChunk int) *installation {
 // ingestion atomic, so a test of the failed half has to perform it.
 func (in *installation) run(t *testing.T, thread string) (*engine.Checkpoint, error) {
 	t.Helper()
+	return in.runDoc(t, thread, document)
+}
+
+// runDoc is run over a caller-supplied document, for the cases where what
+// the chunker is handed is the thing under test.
+func (in *installation) runDoc(t *testing.T, thread, doc string) (*engine.Checkpoint, error) {
+	t.Helper()
 	ctx := context.Background()
 
-	if _, err := in.exec.Start(ctx, thread, engine.Writes{"contract": document, "group": group}); err != nil {
+	if _, err := in.exec.Start(ctx, thread, engine.Writes{"contract": doc, "group": group}); err != nil {
 		t.Fatalf("starting the run: %v", err)
 	}
 	final, runErr := in.exec.Run(ctx, thread)
@@ -544,4 +551,39 @@ func recordsOf(hits []memory.VectorHit) []memory.Record {
 		out[i] = h.Record
 	}
 	return out
+}
+
+// A document whose paragraphs are identical extracts to identical content,
+// and a record id is a hash of (thread, seq, content). With seq pinned at
+// zero those chunks collapse onto one id and a repeating header silently
+// costs the corpus every copy but the first (agentworker-1q5).
+//
+// This is the first place the two halves of that fix meet. ingest.yaml
+// passing seq: ingest_cursor and update_memory reading a seq argument were
+// built on separate branches, and neither could see the other, so each was
+// proven alone and the join was not.
+func TestIngestKeepsRepeatedBoilerplateApart(t *testing.T) {
+	ctx := context.Background()
+	const boilerplate = `CONFIDENTIAL - DO NOT DISTRIBUTE
+
+CONFIDENTIAL - DO NOT DISTRIBUTE
+
+CONFIDENTIAL - DO NOT DISTRIBUTE`
+
+	in := newInstallation(t, hostDef, 0)
+	final, err := in.runDoc(t, "ingest-boilerplate", boilerplate)
+	if err != nil {
+		t.Fatalf("the run failed: %v", err)
+	}
+	if final.Status != engine.StatusSucceeded {
+		t.Fatalf("run ended %s, want succeeded", final.Status)
+	}
+
+	recs, err := in.store.Records(ctx, group)
+	if err != nil {
+		t.Fatalf("Records: %v", err)
+	}
+	if len(recs) != 3 {
+		t.Fatalf("group holds %d records for 3 identical chunks, want one per chunk: %v", len(recs), contents(recs))
+	}
 }
