@@ -28,8 +28,8 @@ func runAgentList(args []string, stdout, stderr io.Writer) int {
 	if err := fset.Parse(args); err != nil {
 		return 2
 	}
-	// The definition is required because a checkpoint does not record which
-	// graph wrote it, so resolving a waiting thread's prompt and routes
+	// The definition is required because a waiting thread's prompt and
+	// routes live on the graph, not the checkpoint, so resolving them
 	// needs the graph in hand, the same way "agent run" takes it.
 	if fset.NArg() != 1 {
 		fset.Usage()
@@ -104,16 +104,25 @@ func listInbox(path, homeFlag string, stdout, stderr io.Writer) int {
 // whether the node is still in the definition at all. A thread parked on a
 // node this definition no longer has is listed with a note rather than
 // hidden, since the thread is still waiting whatever the graph now says.
+// So is a thread another graph parked, with the engine's note, and the
+// graph is not consulted for it: a node here by the same name is a
+// different node.
 func writeAsk(w io.Writer, g *engine.Graph, a engine.PendingAsk) {
 	kind := "unknown"
-	note := ""
-	if n, found := g.Node(a.Node); found {
+	note := a.Note
+	if n, found := g.Node(a.Node); !found {
+		// Both reasons can hold at once, and for two unrelated graphs
+		// sharing a store both usually do. The engine's note is the one
+		// that explains it, since it names the graph the thread belongs
+		// to, so a missing node only speaks when nothing else has.
+		if note == "" {
+			note = "this node is not in the given definition, so only what the checkpoint recorded is shown"
+		}
+	} else if note == "" {
 		kind = n.Kind.String()
 		if n.Kind == engine.KindTool && n.Tool != nil {
 			kind = fmt.Sprintf("tool %s", n.Tool.Tool)
 		}
-	} else {
-		note = "this node is not in the given definition, so only what the checkpoint recorded is shown"
 	}
 	writeWaiting(w, a.ThreadID, a.Node, kind, a.Surface, a.Seq, a.Routes, strings.TrimSpace(a.Prompt), note)
 }

@@ -155,12 +155,21 @@ func Retain(ctx context.Context, cp Checkpointer, threadID string, policy Retent
 	return cp.Prune(ctx, threadID, []int{last})
 }
 
-// ExpireApprovals sweeps threads parked for a person and marks the ones
-// that have waited too long, returning the thread ids it changed.
+// ExpireApprovals sweeps the threads g parked for a person and marks the
+// ones that have waited too long, returning the thread ids it changed.
 //
 // The limit is DefaultApprovalExpiry unless the human node the run stopped
 // on overrides it. A node set to never is skipped, which is how a standing
 // review step survives a sweep meant for unattended prompts.
+//
+// A thread another graph parked is left alone entirely, override or
+// default: its checkpoint says which graph wrote it, by fingerprint, and
+// g's nodes say nothing about that graph's limits. A node of g's by the
+// same name is a different node, and the default is no better a guess,
+// since the other graph may have said never. That graph's own sweep is the
+// one that knows. Until the sweep runs from something that holds every
+// graph, a thread whose graph is never run again is left waiting, which
+// is the honest cost of not guessing.
 //
 // now is passed in so the sweep is testable without waiting three days.
 func ExpireApprovals(ctx context.Context, cp Checkpointer, g *Graph, now time.Time) ([]string, error) {
@@ -169,13 +178,18 @@ func ExpireApprovals(ctx context.Context, cp Checkpointer, g *Graph, now time.Ti
 		return nil, err
 	}
 
+	var fp string
+	if g != nil {
+		fp = g.Fingerprint()
+	}
+
 	var expired []string
 	for _, id := range threads {
 		latest, err := cp.Latest(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		if latest.Status != StatusAwaitingApproval {
+		if latest.Status != StatusAwaitingApproval || ofAnotherGraph(latest, fp) {
 			continue
 		}
 
@@ -215,6 +229,12 @@ type PendingAsk struct {
 	Node     string
 	Kind     NodeKind
 
+	// Graph is the Name of the graph that parked the thread, as its
+	// checkpoint recorded it, and empty for one parked before that was
+	// recorded. It is how an inbox over a store several agents share says
+	// which one each thread belongs to.
+	Graph string
+
 	// Prompt is what the author wrote on a human node. Empty for a
 	// permission ask, which has a Surface instead.
 	Prompt string
@@ -236,8 +256,20 @@ type PendingAsk struct {
 	Since time.Time
 
 	// Expires is when the sweep will abandon the ask, and zero for a human
-	// node set to never.
+	// node set to never or for a thread another graph parked, whose limit
+	// only that graph's definition can say.
 	Expires time.Time
+
+	// Note says what this description leaves out and why, for a renderer
+	// to show beside the thread, and is empty when everything above was
+	// resolved. It is set for a thread another graph parked, which the
+	// checkpoint says by fingerprint: that graph's definition, not the one
+	// in hand, holds the node's kind, prompt, routes and expiry, so those
+	// are left unset and the thread is listed with what the checkpoint
+	// alone knows. A node by the same name in the graph in hand is a
+	// different node, and reading the thread through it would offer
+	// choices the run was never given.
+	Note string
 }
 
 // Pending sweeps the store for threads parked for a person and describes
@@ -253,17 +285,28 @@ type PendingAsk struct {
 // that parked any other kind, usually a Registry, and its Asker says what
 // choices that kind offers. A node g no longer has is still listed, with
 // what the checkpoint alone knows, since the thread is still waiting and
-// hiding it would be worse than describing it thinly.
+// hiding it would be worse than describing it thinly. So is a thread
+// another graph parked, which the checkpoint says by fingerprint: it is
+// waiting on a person whatever graph is in hand, but only that graph can
+// say what it asks and when it expires, so it carries its Graph and a
+// Note in place of what g cannot resolve (see ofAnotherGraph).
 //
 // now decides what is still pending. An ask past the limit approvalLimit
 // gives it is left out: ExpireApprovals abandons it on its next sweep, and
 // an inbox that showed it would invite an answer to a question the run is
 // about to be given up on. It is left out rather than abandoned here
-// because reading the inbox must not write to the store.
+// because reading the inbox must not write to the store. Another graph's
+// thread is never left out for its age, since the sweep under g leaves it
+// alone and g cannot say what its limit is.
 func Pending(ctx context.Context, cp Checkpointer, g *Graph, r Runner, now time.Time) ([]PendingAsk, error) {
 	threads, err := cp.Threads(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	var fp string
+	if g != nil {
+		fp = g.Fingerprint()
 	}
 
 	var out []PendingAsk
@@ -280,9 +323,15 @@ func Pending(ctx context.Context, cp Checkpointer, g *Graph, r Runner, now time.
 			ThreadID: id,
 			Seq:      latest.Seq,
 			Node:     latest.Node,
+			Graph:    latest.GraphName,
 			Surface:  latest.ParkSurface,
 			Payload:  latest.ParkPayload,
 			Since:    latest.CreatedAt,
+		}
+		if ofAnotherGraph(latest, fp) {
+			ask.Note = fmt.Sprintf("parked by graph %q, not the given definition, so only what the checkpoint recorded is shown", latest.GraphName)
+			out = append(out, ask)
+			continue
 		}
 		if limit, never := approvalLimit(g, latest.Node); !never {
 			if now.Sub(latest.CreatedAt) >= limit {
@@ -317,6 +366,24 @@ func askChoices(n *Node, r Runner) (prompt string, routes []string) {
 		return "", nil
 	}
 	return "", asker.AskRoutes(n)
+}
+
+// ofAnotherGraph reports whether a parked checkpoint was written by a graph
+// other than the one with the given fingerprint, which makes it that
+// graph's to judge and describe rather than this one's.
+//
+// A checkpoint with no fingerprint was written before the field existed.
+// That is unknown rather than another's, the reading checkDefinition gives
+// the same field, and it is taken as this graph's and read by node name,
+// as every sweep and inbox did until the field existed. Taking only the
+// default for it would have the first run after the upgrade abandon a
+// standing review parked before it, the very harm a graph-aware sweep is
+// for, and the executor stamps every checkpoint now, so the unknowns are
+// the parks from before the upgrade and nothing newer. With no graph in
+// hand at all, the fingerprint is empty and every stamped checkpoint reads
+// as another's.
+func ofAnotherGraph(c *Checkpoint, fingerprint string) bool {
+	return c.Fingerprint != "" && c.Fingerprint != fingerprint
 }
 
 // approvalLimit returns how long the run parked on a node may wait, and

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
 )
 
 // listCLI drives "agent list" the way main does, with a home of its own.
@@ -90,10 +92,17 @@ func TestAgentListShowsAWaitingThread(t *testing.T) {
 	}
 }
 
-// A thread parked on a node the given definition does not have is still
-// listed, since the thread is still waiting, with a note that the graph
-// could not say more.
-func TestAgentListNotesAThreadNotInTheDefinition(t *testing.T) {
+// A thread another definition parked is still listed, since the thread is
+// still waiting whatever definition is in hand, with a note naming the
+// graph that parked it so a shared store's inbox says whose each thread
+// is.
+//
+// This is the case a checkpoint's fingerprint now catches. Since the
+// fingerprint covers node ids, a stamped checkpoint whose node is missing
+// here is always another graph's, and the thinner "not in the given
+// definition" note is left for the parks written before the field
+// existed (see TestWriteAskKeepsTheEngineNoteWhenTheNodeIsAlsoAbsent).
+func TestAgentListNotesAThreadAnotherGraphParked(t *testing.T) {
 	home := t.TempDir()
 	shout := write(t, "shout.yaml", shoutDef)
 	if code, _, stderr := runCLI(t, home,
@@ -112,8 +121,11 @@ func TestAgentListNotesAThreadNotInTheDefinition(t *testing.T) {
 	if !strings.Contains(stdout, "thread parked-1 is waiting") {
 		t.Errorf("list dropped a thread whose node is not in the given graph:\n%s", stdout)
 	}
-	if !strings.Contains(stdout, "not in the given definition") {
-		t.Errorf("list does not note that the node is not in the given graph:\n%s", stdout)
+	if !strings.Contains(stdout, `parked by graph "shout"`) {
+		t.Errorf("list does not name the graph that parked the thread:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "not the given definition") {
+		t.Errorf("list does not note that the thread is not this definition's:\n%s", stdout)
 	}
 }
 
@@ -320,5 +332,63 @@ func TestAgentResumeDenyStillWinsOverAGrant(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "denied") {
 		t.Errorf("stderr does not say the granted-but-denied call was denied:\n%s", stderr)
+	}
+}
+
+// writeAsk has two reasons to say more than the checkpoint holds, and they
+// overlap: a node the definition does not have, and a thread another graph
+// parked. When both are true the engine's note is the one that explains
+// it, since it names the graph the thread belongs to, and the weaker note
+// must not displace it.
+func TestWriteAskKeepsTheEngineNoteWhenTheNodeIsAlsoAbsent(t *testing.T) {
+	g := &engine.Graph{Nodes: []engine.Node{{ID: "here", Kind: engine.KindHuman}}}
+
+	cases := []struct {
+		name string
+		ask  engine.PendingAsk
+		want string
+		kind string
+	}{
+		{
+			name: "own graph, node present",
+			ask:  engine.PendingAsk{ThreadID: "t", Node: "here"},
+			want: "",
+			kind: "human",
+		},
+		{
+			name: "own graph, node gone",
+			ask:  engine.PendingAsk{ThreadID: "t", Node: "vanished"},
+			want: "not in the given definition",
+			kind: "unknown",
+		},
+		{
+			name: "another graph, node name collides",
+			ask:  engine.PendingAsk{ThreadID: "t", Node: "here", Note: `parked by graph "other"`},
+			want: `parked by graph "other"`,
+			kind: "unknown",
+		},
+		{
+			name: "another graph, node absent too",
+			ask:  engine.PendingAsk{ThreadID: "t", Node: "elsewhere", Note: `parked by graph "other"`},
+			want: `parked by graph "other"`,
+			kind: "unknown",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf strings.Builder
+			writeAsk(&buf, g, tc.ask)
+			out := buf.String()
+			if tc.want != "" && !strings.Contains(out, tc.want) {
+				t.Errorf("note is missing %q:\n%s", tc.want, out)
+			}
+			if tc.want == "" && strings.Contains(out, "note") {
+				t.Errorf("wrote a note for a fully resolved ask:\n%s", out)
+			}
+			if !strings.Contains(out, "("+tc.kind+")") {
+				t.Errorf("kind is not %q:\n%s", tc.kind, out)
+			}
+		})
 	}
 }
