@@ -17,9 +17,9 @@ import (
 // Runner is an engine backend for model nodes, while embeddings are
 // called directly by whoever needs a vector, not through the graph.
 //
-// Model names are sent literally, exactly as the chat path sends
-// n.Model.Model. The embed alias the memory README describes is mapped to
-// a concrete model by the caller, since this package has no alias table.
+// Model names resolve through Aliases exactly as the chat path resolves
+// n.Model.Model, so the embed alias internal/memory/README.md describes is
+// one entry in the same table rather than something each caller maps.
 //
 // Like the chat path, no Authorization header is sent: local servers do
 // not need one, and cloud key handling is tracked as agentworker-11w.
@@ -31,6 +31,11 @@ type Embedder struct {
 	// HTTPClient sends the request. Nil defaults to a client bounded by
 	// DefaultRequestTimeout.
 	HTTPClient *http.Client
+
+	// Aliases maps the names callers use to the models this machine runs,
+	// the same table Runner reads (see Aliases). Nil sends every name as
+	// written.
+	Aliases Aliases
 }
 
 // NewEmbedder returns an Embedder pointed at baseURL, or DefaultBaseURL
@@ -63,9 +68,10 @@ func (e *Embedder) httpClient() *http.Client {
 // memory layer enforces that using what this carries.
 type EmbedResult struct {
 	// Model is the name the server reports having embedded with, or the
-	// requested name when the server leaves its model field empty. The
-	// server's report wins because the index identity should follow what
-	// actually produced the vectors, not what the request called it.
+	// name that was sent when the server leaves its model field empty:
+	// the concrete model, never the alias it was asked for by. The index
+	// identity should follow what actually produced the vectors, and an
+	// alias can be repointed while the vectors it produced cannot.
 	Model string
 
 	// Dimension is the length every vector in Vectors shares.
@@ -126,6 +132,7 @@ func (e *Embedder) EmbedBatch(ctx context.Context, model string, texts []string)
 // There is no repair loop to hand a bad body to: every failure here is
 // protocol-level and returns immediately.
 func (e *Embedder) embed(ctx context.Context, model string, input any, count int) (EmbedResult, error) {
+	model, _ = e.Aliases.Resolve(model)
 	body, err := json.Marshal(embeddingsRequest{Model: model, Input: input})
 	if err != nil {
 		return EmbedResult{}, fmt.Errorf("models: embeddings: encoding request: %w", err)

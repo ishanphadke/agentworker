@@ -17,10 +17,14 @@ type WriteKind int
 
 const (
 	// WriteAbsolute is a value that stands on its own: it means the same
-	// thing whatever the channel already holds, so any reducer can take
-	// it. The failures one check found are absolute even under an append
-	// reducer, since accumulating them is the channel's decision and the
-	// write does not assume it.
+	// thing whatever the channel already holds. replace takes it as the
+	// new value and append collects it alongside the others, so under
+	// either the channel holds exactly what was written: the failures one
+	// check found are absolute even under an append reducer, since
+	// collecting them is the channel's decision and the write does not
+	// assume it. add cannot take one. It folds the write into a running
+	// total, so a value that means "exactly this" compounds with every
+	// write and the channel ends up holding something nobody wrote.
 	WriteAbsolute WriteKind = iota
 
 	// WriteDelta is an amount to combine with what is already there, so
@@ -63,6 +67,24 @@ type Contract interface {
 	Writes(n *Node) map[string]WriteKind
 }
 
+// Describer answers the question Contract cannot: whether the Runner has
+// an implementation that can describe a node's kind at all.
+//
+// Contract's methods return one nil for two silences a dispatching Runner
+// can tell apart: a backend that describes its kind was asked about a
+// capability it does not have, and a kind whose backend declares no
+// Contract, or has no backend yet. The first is worth a warning, because
+// the definition names something nobody has written. The second says
+// nothing about the definition, only about the state of the runners, and
+// warning on it would tag every human node in every graph. Optional and
+// checked by type assertion, the way Contract itself is. A Runner without
+// it is taken to describe everything, which is right for the single-kind
+// Contract a test hands in directly, and Registry implements it so a full
+// dispatch table stays silent about the kinds no backend describes.
+type Describer interface {
+	Describes(n *Node) bool
+}
+
 // Severity separates a problem the author can fix from one they may not be
 // able to yet.
 type Severity int
@@ -76,7 +98,10 @@ const (
 	Warning Severity = iota
 
 	// Error is a capability that does exist being used wrongly. That is a
-	// mistake in the definition, and it will fail the run.
+	// mistake in the definition. Some fail the run outright, a missing arg
+	// for one. Others corrupt state and let the run go on, a delta or an
+	// absolute value into a reducer that cannot take it, which is the worse
+	// outcome and the reason these are errors rather than warnings.
 	Error
 )
 
@@ -121,6 +146,7 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 	if !ok || g == nil {
 		return nil
 	}
+	describer, _ := r.(Describer)
 
 	var out []Diagnostic
 	add := func(s Severity, id, format string, args ...any) {
@@ -132,12 +158,12 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 
 		required, writes := c.RequiredArgs(n), c.Writes(n)
 		if required == nil && writes == nil {
-			// Only a function node says this out loud. Nothing in this
-			// build declares a contract for a model, tool or agent node,
-			// so warning on each of those would report the state of the
-			// runners rather than anything about the graph, and would
-			// bury the fn warnings an author can act on.
-			if n.Kind == KindFunction {
+			// Any kind the runner describes says this out loud, whatever
+			// the kind is. A kind it does not describe is skipped in
+			// silence: that nil reports the state of the runners rather
+			// than anything about the graph, and would bury the warnings
+			// an author can act on. See Describer.
+			if describer == nil || describer.Describes(n) {
 				add(Warning, n.ID, "calls %q, which no registered runner implements, so how it is called cannot be checked", nodeCapability(n))
 			}
 			continue
@@ -156,8 +182,11 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 				add(Error, n.ID, "writes channel %q, which the graph does not declare", name)
 				continue
 			}
-			if writes[name] == WriteDelta && ch.Reducer != ReducerAdd {
+			switch {
+			case writes[name] == WriteDelta && ch.Reducer != ReducerAdd:
 				add(Error, n.ID, "writes a delta into channel %q, whose %s reducer cannot apply one: only add can", name, ch.Reducer)
+			case writes[name] == WriteAbsolute && ch.Reducer == ReducerAdd:
+				add(Error, n.ID, "writes an absolute value into channel %q, whose add reducer cannot hold one: add accumulates, so the value would compound with every write", name)
 			}
 		}
 	}
@@ -172,20 +201,23 @@ func nodeArgs(n *Node) map[string]string {
 		return n.Function.Args
 	case n.Tool != nil:
 		return n.Tool.Args
+	case n.Model != nil:
+		return n.Model.Inputs
 	}
 	return nil
 }
 
 // nodeCapability names what a node calls, so a diagnostic can say which
-// implementation reads the argument that is missing.
+// implementation reads the argument that is missing. A model node has no
+// case here on purpose: it calls its kind's one runner, and the model
+// name only says which server-side model that runner asks for, so the
+// kind is the honest name.
 func nodeCapability(n *Node) string {
 	switch {
 	case n.Function != nil:
 		return n.Function.Fn
 	case n.Tool != nil:
 		return n.Tool.Tool
-	case n.Model != nil:
-		return n.Model.Model
 	}
 	return n.Kind.String()
 }

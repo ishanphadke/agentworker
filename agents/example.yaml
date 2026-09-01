@@ -19,7 +19,11 @@ permissions:
   allow:
     - web_fetch # bare rule: every call to this tool
   deny:
-    - shell(rm *) # scoped rule: tool stays available, matching calls blocked
+    # Scoped rule: the tool stays available and only matching calls are blocked.
+    # update_memory's surface is group/tier/label, so this blocks every block
+    # write in the daily-briefing memory group (the persona and human blocks
+    # below) and leaves record writes alone.
+    - update_memory(daily-briefing/block/*)
 
 memory:
   blocks: [persona, human]

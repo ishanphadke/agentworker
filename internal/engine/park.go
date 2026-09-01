@@ -81,23 +81,50 @@ type Resumer interface {
 	Resume(ctx context.Context, n *Node, s *State, a Answer) (Result, error)
 }
 
+// Asker is a Runner that can park for a person's decision, and says which
+// choices that person is being offered. Declared rather than discovered at
+// park time, so Approve can validate an answer and an inbox can render the
+// choices without waiting for a park to have recorded them.
+//
+// It is optional and checked by type assertion, the way Resumer and
+// Contract are. Registry implements it by delegating to the backend
+// registered for the node's kind, which is why AskRoutes takes a *Node
+// rather than being a property of the type. A nil result says the Runner
+// declares nothing, and Approve then leaves the route to Resume.
+//
+// The vocabulary is per Runner rather than per park, so it cannot vary
+// with the question. That is right for internal/tools, which always
+// offers approve or deny. A Runner that needs "one of these three" would
+// have to carry the choices with the question instead, and nothing here
+// precludes adding that.
+type Asker interface {
+	AskRoutes(n *Node) []string
+}
+
 // ParkFor returns the Result a Runner hands back to stop the run and wait
 // for a person, carrying question as the ParkPayload the engine keeps for
-// it (see Result.ParkPayload).
+// it (see Result.ParkPayload) and surface as what the call would do, for
+// the person to read (see Result.ParkSurface).
 //
 // T is whatever the Runner needs back to finish the call and cannot rebuild
 // from the node and the state. The engine never looks inside it, and
 // AnswerPayload is how the Runner reads it again on the way back.
 //
+// surface is the other half of the same split: the one thing the Runner
+// says about the call that is for the person rather than for itself. It
+// is carried as a string the engine never interprets, so every channel
+// that renders the wait can show it without decoding a payload only the
+// Runner understands. A Runner with nothing to show passes "".
+//
 // A question that will not encode fails here rather than parking, since a
 // park saving nothing the Runner can read back would stop the run for a
 // person whose answer could not then be acted on.
-func ParkFor[T any](question T) (Result, error) {
+func ParkFor[T any](question T, surface string) (Result, error) {
 	payload, err := json.Marshal(question)
 	if err != nil {
 		return Result{}, fmt.Errorf("engine: encoding the park payload: %w", err)
 	}
-	return Result{Park: true, ParkPayload: payload}, nil
+	return Result{Park: true, ParkPayload: payload, ParkSurface: surface}, nil
 }
 
 // AnswerPayload decodes what a Runner parked with out of the answer that

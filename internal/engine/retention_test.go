@@ -2,7 +2,10 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -397,6 +400,290 @@ func TestExpireApprovalsIgnoresRunsThatAreNotWaiting(t *testing.T) {
 	}
 	if len(expired) != 0 {
 		t.Errorf("expired %v, want only parked runs touched", expired)
+	}
+}
+
+// otherGraph is a different definition run against the same store. Its
+// human nodes are named like reviewGraph's standing step and inboxGraph's
+// review step, with no expiry override and other prompts and routes, which
+// is the collision a sweep or an inbox reading the wrong graph would be
+// fooled by.
+const otherGraph = `
+version: v1
+name: other
+entry: draft
+nodes:
+  draft: { kind: function, fn: write, routes: [standing, ship] }
+  weekly: { kind: human, prompt: Still fine? }
+  review: { kind: human, prompt: Merge it?, routes: [merge, hold] }
+  done: { kind: function, fn: noop }
+edges:
+  draft:
+    standing: weekly
+    ship: review
+  review:
+    merge: done
+    hold: done
+`
+
+// The bead's reproduction: graph A parks on a review step set to never,
+// and a later run of graph B against the same store sweeps. B's graph
+// has a node by that name with no override, so a sweep that read the
+// override through B would take the default and abandon A's standing
+// review. A thread another graph wrote is not B's to judge at all, by
+// fingerprint, so B's sweep leaves it alone: A's own sweep knows its
+// limits, and a thread past the default under A is left for A too rather
+// than given a limit its own graph may not have set.
+func TestExpireApprovalsLeavesAnotherGraphsThreadsAlone(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	a := mustGraph(t, reviewGraph)
+	b := mustGraph(t, otherGraph)
+	longAgo := time.Now().Add(-100 * 24 * time.Hour)
+
+	save(t, cp, &Checkpoint{ThreadID: "standing", Status: StatusAwaitingApproval, Node: "weekly", GraphName: a.Name, Fingerprint: a.Fingerprint()}, longAgo)
+	save(t, cp, &Checkpoint{ThreadID: "routine", Status: StatusAwaitingApproval, Node: "quick", GraphName: a.Name, Fingerprint: a.Fingerprint()}, longAgo)
+
+	expired, err := ExpireApprovals(ctx, cp, b, time.Now())
+	if err != nil {
+		t.Fatalf("ExpireApprovals: %v", err)
+	}
+	if len(expired) != 0 {
+		t.Errorf("a sweep under graph %q expired %v, want another graph's threads left alone", b.Name, expired)
+	}
+	for _, id := range []string{"standing", "routine"} {
+		latest, _ := cp.Latest(ctx, id)
+		if latest.Status != StatusAwaitingApproval {
+			t.Errorf("thread %s parked under %q is %v after a sweep under %q, want it still awaiting_approval", id, a.Name, latest.Status, b.Name)
+		}
+	}
+}
+
+// The mirror: the same threads swept by the graph that wrote them. The
+// standing review survives on its own override and the routine ask past
+// the default is abandoned, so leaving another graph's threads alone has
+// not switched the sweep off.
+func TestExpireApprovalsStillJudgesItsOwnGraphsThreads(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	a := mustGraph(t, reviewGraph)
+	longAgo := time.Now().Add(-100 * 24 * time.Hour)
+
+	save(t, cp, &Checkpoint{ThreadID: "standing", Status: StatusAwaitingApproval, Node: "weekly", GraphName: a.Name, Fingerprint: a.Fingerprint()}, longAgo)
+	save(t, cp, &Checkpoint{ThreadID: "routine", Status: StatusAwaitingApproval, Node: "quick", GraphName: a.Name, Fingerprint: a.Fingerprint()}, longAgo)
+
+	expired, err := ExpireApprovals(ctx, cp, a, time.Now())
+	if err != nil {
+		t.Fatalf("ExpireApprovals: %v", err)
+	}
+	if len(expired) != 1 || expired[0] != "routine" {
+		t.Fatalf("expired = %v, want [routine]", expired)
+	}
+	if latest, _ := cp.Latest(ctx, "standing"); latest.Status != StatusAwaitingApproval {
+		t.Errorf("standing review is %v after its own graph's sweep, want it kept on its never override", latest.Status)
+	}
+	if latest, _ := cp.Latest(ctx, "routine"); latest.Status != StatusApprovalAbandoned {
+		t.Errorf("routine ask is %v after its own graph's sweep, want approval_abandoned", latest.Status)
+	}
+}
+
+// inboxGraph has both ways a run stops for a person: a human node the
+// author placed, with its own prompt, routes and expiry, and a tool node
+// that parks from inside its Runner on a permission ask.
+const inboxGraph = `
+version: v1
+name: inbox
+entry: draft
+nodes:
+  draft:  { kind: function, fn: write, routes: [review, ship] }
+  review: { kind: human, prompt: Ship the release?, routes: [approve, rework], expires: 30d }
+  ship:   { kind: tool, tool: deploy }
+  done:   { kind: function, fn: noop }
+edges:
+  draft:
+    review: review
+    ship: ship
+  review:
+    approve: done
+    rework: done
+`
+
+// Pending is the inbox: every thread waiting on a person, described the way
+// a renderer needs it. A human node's prompt and routes come off the graph,
+// a parked tool node's choices come from the Runner that parked it through
+// Asker (reached here through a Registry, as a real run would), and the
+// surface and payload come off the checkpoint. Threads that are running or
+// finished are not in it, and a thread parked on a node this graph does
+// not have is still listed, with what the checkpoint alone knows.
+func TestPendingListsEveryThreadWaitingOnAPerson(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	g := mustGraph(t, inboxGraph)
+	now := time.Now()
+	r := NewRegistry().Register(KindTool, askingRunner{routes: []string{"approve", "deny"}})
+
+	human := save(t, cp, &Checkpoint{ThreadID: "h", Status: StatusAwaitingApproval, Node: "review"}, now.Add(-time.Hour))
+	tool := save(t, cp, &Checkpoint{
+		ThreadID:    "p",
+		Status:      StatusAwaitingApproval,
+		Node:        "ship",
+		ParkSurface: "deploy prod",
+		ParkPayload: json.RawMessage(`{"tool":"deploy","surface":"deploy prod"}`),
+	}, now.Add(-2*time.Hour))
+	save(t, cp, &Checkpoint{ThreadID: "r", Status: StatusRunning, Node: "draft"}, now.Add(-time.Hour))
+	save(t, cp, &Checkpoint{ThreadID: "d", Status: StatusSucceeded, Node: "done"}, now.Add(-time.Hour))
+	gone := save(t, cp, &Checkpoint{ThreadID: "u", Status: StatusAwaitingApproval, Node: "gone"}, now.Add(-time.Hour))
+
+	asks, err := Pending(ctx, cp, g, r, now)
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	if len(asks) != 3 {
+		t.Fatalf("Pending returned %d asks, want 3 (the two parks and the orphan):\n%+v", len(asks), asks)
+	}
+
+	h := asks[0]
+	if h.ThreadID != "h" || h.Seq != human.Seq || h.Node != "review" || h.Kind != KindHuman {
+		t.Errorf("human ask = %+v, want thread h at seq %d on review (human)", h, human.Seq)
+	}
+	if h.Prompt != "Ship the release?" {
+		t.Errorf("human Prompt = %q, want the node's prompt", h.Prompt)
+	}
+	if !reflect.DeepEqual(h.Routes, []string{"approve", "rework"}) {
+		t.Errorf("human Routes = %v, want the node's own routes", h.Routes)
+	}
+	if h.Surface != "" || h.Payload != nil {
+		t.Errorf("human ask carries surface %q and payload %s, want neither", h.Surface, h.Payload)
+	}
+	if !h.Since.Equal(human.CreatedAt) || !h.Expires.Equal(human.CreatedAt.Add(30*24*time.Hour)) {
+		t.Errorf("human Since/Expires = %v/%v, want parked at %v and the node's 30d expiry", h.Since, h.Expires, human.CreatedAt)
+	}
+
+	p := asks[1]
+	if p.ThreadID != "p" || p.Seq != tool.Seq || p.Node != "ship" || p.Kind != KindTool {
+		t.Errorf("tool ask = %+v, want thread p at seq %d on ship (tool)", p, tool.Seq)
+	}
+	if p.Prompt != "" {
+		t.Errorf("tool Prompt = %q, want none", p.Prompt)
+	}
+	if !reflect.DeepEqual(p.Routes, []string{"approve", "deny"}) {
+		t.Errorf("tool Routes = %v, want AskRoutes from the runner that parked it", p.Routes)
+	}
+	if p.Surface != "deploy prod" {
+		t.Errorf("tool Surface = %q, want the surface carried on the park", p.Surface)
+	}
+	if string(p.Payload) != `{"tool":"deploy","surface":"deploy prod"}` {
+		t.Errorf("tool Payload = %s, want the runner's payload verbatim", p.Payload)
+	}
+	if !p.Expires.Equal(tool.CreatedAt.Add(DefaultApprovalExpiry)) {
+		t.Errorf("tool Expires = %v, want the default expiry from %v", p.Expires, tool.CreatedAt)
+	}
+
+	u := asks[2]
+	if u.ThreadID != "u" || u.Seq != gone.Seq || u.Node != "gone" || u.Kind != KindInvalid {
+		t.Errorf("orphan ask = %+v, want thread u at seq %d on gone with no kind", u, gone.Seq)
+	}
+	if u.Prompt != "" || u.Routes != nil {
+		t.Errorf("orphan ask = %+v, want no prompt and no routes: the graph cannot say", u)
+	}
+	if !u.Expires.Equal(gone.CreatedAt.Add(DefaultApprovalExpiry)) {
+		t.Errorf("orphan Expires = %v, want the default expiry", u.Expires)
+	}
+}
+
+// Expires follows the same computation the sweep uses: a node set to never
+// has no expiry, a node with its own limit takes it, and an ask already
+// past its limit at now is not pending, since the sweep is about to abandon
+// it and an inbox showing it would invite an answer to a question the run
+// has been given up on.
+func TestPendingExpiryAgreesWithTheSweep(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	g := mustGraph(t, reviewGraph)
+	now := time.Now()
+
+	save(t, cp, &Checkpoint{ThreadID: "never", Status: StatusAwaitingApproval, Node: "weekly"}, now.Add(-100*24*time.Hour))
+	slow := save(t, cp, &Checkpoint{ThreadID: "slow", Status: StatusAwaitingApproval, Node: "slow"}, now.Add(-10*24*time.Hour))
+	save(t, cp, &Checkpoint{ThreadID: "stale", Status: StatusAwaitingApproval, Node: "quick"}, now.Add(-4*24*time.Hour))
+
+	asks, err := Pending(ctx, cp, g, nil, now)
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	got := map[string]PendingAsk{}
+	for _, a := range asks {
+		got[a.ThreadID] = a
+	}
+	if len(got) != 2 {
+		t.Fatalf("Pending returned %v, want never and slow only", asks)
+	}
+	if !got["never"].Expires.IsZero() {
+		t.Errorf("never Expires = %v, want zero for a node set to never", got["never"].Expires)
+	}
+	if !got["slow"].Expires.Equal(slow.CreatedAt.Add(30 * 24 * time.Hour)) {
+		t.Errorf("slow Expires = %v, want the node's 30d limit from %v", got["slow"].Expires, slow.CreatedAt)
+	}
+	if _, listed := got["stale"]; listed {
+		t.Error("an ask past its expiry is still listed, and the sweep is about to abandon it")
+	}
+}
+
+// A thread another graph parked is still waiting on a person, so the
+// inbox lists it, but its kind, prompt, routes and expiry live on that
+// graph's definition, not the one in hand: a node here by the same name is
+// a different node, and describing the thread by it would offer choices
+// the run was never given. It carries what the checkpoint alone knows, the
+// graph's name among it, and a note saying why that is all. It is listed
+// however long it has waited, since the sweep under this graph leaves it
+// alone and only its own graph can say when it expires.
+func TestPendingListsAnotherGraphsThreadByWhatTheCheckpointKnows(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	a := mustGraph(t, inboxGraph)
+	b := mustGraph(t, otherGraph)
+	now := time.Now()
+
+	parked := save(t, cp, &Checkpoint{ThreadID: "h", Status: StatusAwaitingApproval, Node: "review", GraphName: a.Name, Fingerprint: a.Fingerprint()}, now.Add(-100*24*time.Hour))
+
+	asks, err := Pending(ctx, cp, b, nil, now)
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	if len(asks) != 1 {
+		t.Fatalf("Pending under %q returned %d asks, want the one thread %q parked:\n%+v", b.Name, len(asks), a.Name, asks)
+	}
+	got := asks[0]
+	if got.ThreadID != "h" || got.Seq != parked.Seq || got.Node != "review" || got.Graph != a.Name {
+		t.Errorf("ask = %+v, want thread h at seq %d on review, parked by graph %q", got, parked.Seq, a.Name)
+	}
+	if got.Kind != KindInvalid || got.Prompt != "" || got.Routes != nil {
+		t.Errorf("ask = %+v, want no kind, prompt or routes: the graph in hand cannot say, and its own review node is a different one", got)
+	}
+	if !got.Expires.IsZero() {
+		t.Errorf("Expires = %v, want zero: only the graph that parked it knows its limit", got.Expires)
+	}
+	if got.Note == "" || !strings.Contains(got.Note, a.Name) {
+		t.Errorf("Note = %q, want a note naming graph %q as the one that parked the thread", got.Note, a.Name)
+	}
+}
+
+// A Runner that declares no choices leaves Routes nil, which is the same
+// silence checkRoute reads as "the Runner's own Resume judges the route".
+func TestPendingLeavesRoutesNilWhenTheRunnerDeclaresNone(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	g := mustGraph(t, inboxGraph)
+	now := time.Now()
+	silent := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) { return Result{}, nil })
+
+	save(t, cp, &Checkpoint{ThreadID: "p", Status: StatusAwaitingApproval, Node: "ship", ParkSurface: "deploy prod"}, now.Add(-time.Hour))
+
+	asks, err := Pending(ctx, cp, g, silent, now)
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	if len(asks) != 1 || asks[0].Routes != nil {
+		t.Errorf("Pending = %+v, want the one park with no routes", asks)
 	}
 }
 
