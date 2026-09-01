@@ -245,7 +245,7 @@
           "inputs": {
             "type": "object",
             "additionalProperties": { "type": "string" },
-            "description": "Maps the subgraph's declared input channels onto the parent's, so a reusable flow does not read state it should not see."
+            "description": "Maps the subgraph's declared input channels onto the parent's, so a reusable flow does not read state it should not see. A channel the subgraph declares and this does not name stays private to the subgraph, under the node's id."
           },
           "outputs": {
             "type": "object",

@@ -200,7 +200,8 @@ This does not reopen the decision to defer dynamic subgraphs. Static composition
 The work sits in the composition interface:
 
 - A subgraph declares its input and output channels, and the parent maps its own channels onto them. Without that mapping, a reusable flow either collides with parent channel names or reads state it should not see.
-- Node ids are namespaced on inline, so two uses of the same subgraph do not collide.
+- Node ids are namespaced on inline, so two uses of the same subgraph do not collide. So are the channels the subgraph declares and the parent does not map, which is what makes them private rather than shared with whatever the parent happened to name the same.
+- A channel a node references that its subgraph does not declare is left as written and means the parent's. That is the escape hatch for a tool or builtin whose handler writes a hardcoded channel name, which is a Go string no rewrite at load time can see.
 - Cycle detection runs at load, so a subgraph including itself reports a clear error instead of inlining forever.
 - Declared exit labels feed the parent's edges, using the same route-label mechanism as any other node.
 
