@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -64,6 +65,11 @@ type Runner struct {
 	// runs, per Aliases. Nil sends every name as written.
 	Aliases Aliases
 }
+
+var (
+	_ engine.Runner   = (*Runner)(nil)
+	_ engine.Contract = (*Runner)(nil)
+)
 
 // NewRunner returns a Runner pointed at baseURL, or DefaultBaseURL when
 // baseURL is empty.
@@ -132,6 +138,49 @@ func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engi
 	}
 
 	return engine.Result{Route: route, Writes: writes}, nil
+}
+
+// RequiredArgs implements engine.Contract: the keys of a model node's
+// inputs map, which are the names Run reads out of the state. A builtin's
+// arguments live in the library, so a node can leave one unmapped, which
+// is what the check exists to catch. A model node's arguments live on the
+// node itself, so its declaration and its mapping cannot drift apart, and
+// no diagnostic ever comes from these. They are declared anyway because
+// nil is how a Contract says it has no implementation for a node at all,
+// and a model node is one this Runner implements. Sorted, so anything
+// reporting them is deterministic.
+func (r *Runner) RequiredArgs(n *engine.Node) []string {
+	if n.Model == nil {
+		return nil
+	}
+	args := make([]string, 0, len(n.Model.Inputs))
+	for name := range n.Model.Inputs {
+		args = append(args, name)
+	}
+	sort.Strings(args)
+	return args
+}
+
+// Writes implements engine.Contract, naming the channels a model node's
+// outputs map onto. Every write is absolute: a model answers with the
+// value a property should hold, never an amount to fold into what is
+// already there, so add, the one reducer that folds a write into a
+// running total, is a reducer no model node can feed. Declaring that is
+// what lets engine.ValidateContracts reject an outputs entry aimed at an
+// add channel before the call is paid for, the same check builtins get.
+//
+// Built fresh, so a routing-only node with empty outputs comes back empty
+// and non-nil, which says the node writes nothing rather than that
+// nothing implements it.
+func (r *Runner) Writes(n *engine.Node) map[string]engine.WriteKind {
+	if n.Model == nil {
+		return nil
+	}
+	out := make(map[string]engine.WriteKind, len(n.Model.Outputs))
+	for _, channel := range n.Model.Outputs {
+		out[channel] = engine.WriteAbsolute
+	}
+	return out
 }
 
 // send is the completer this Runner gives to resolve: complete's content

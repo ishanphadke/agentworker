@@ -294,3 +294,25 @@ func TestRegistryReportsNothingWhereNoBackendDeclaresAContract(t *testing.T) {
 		})
 	}
 }
+
+// A Registry answers for many kinds, and its silence about a kind no
+// backend describes is the state of the runners rather than the graph:
+// warning on it would tag every human node in every definition. Silence
+// about a capability its function backend really lacks is the graph
+// naming something nobody has written, and still says so.
+func TestValidateContractsSkipsKindsNoBackendDescribes(t *testing.T) {
+	reg := NewRegistry().Register(KindFunction, knownFn(nil, nil))
+	g := contractGraph(nil,
+		functionNode("step", "not_written_yet", nil),
+		Node{ID: "gate", Kind: KindHuman, Human: &HumanNode{Prompt: "ok?"}},
+		Node{ID: "ask", Kind: KindModel, Model: &ModelNode{Model: "fast", Prompt: "hi"}},
+	)
+
+	d := onlyDiagnostic(t, ValidateContracts(g, reg))
+	if d.Severity != Warning || d.Node != "step" {
+		t.Errorf("got %v, want only the warning for %q", d, "step")
+	}
+	if !strings.Contains(d.Message, "not_written_yet") {
+		t.Errorf("message = %q, want it to name the fn", d.Message)
+	}
+}
