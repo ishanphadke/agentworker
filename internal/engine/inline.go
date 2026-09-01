@@ -153,6 +153,78 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 	return out, nil
 }
 
+// The rewrite list: everything a paste has to re-point, and what it
+// cannot reach.
+//
+// Pasting a subgraph into a parent moves every name it contains into a
+// graph that already has names of its own, so each one either has to be
+// re-pointed or deliberately left alone. That set was never written
+// down, and three separate misses were each found by whoever hit them
+// rather than by anyone reading (agentworker-jws, agentworker-m6b). This
+// is the list. A field added to Node, Edge or Graph that carries a node
+// id or a channel name belongs on it, and paste has to handle it before
+// that field ships.
+//
+// Node ids, namespaced under the id of the subgraph node being replaced:
+//
+//   - Node.ID
+//   - Edge.From
+//   - Edge.Routes values, the ids each label leads to
+//   - Graph.Entry, which becomes the id the subgraph node is replaced by
+//   - Node.Join.Wait, the predecessors a wait-mode join holds for. NOT
+//     HANDLED: a subgraph containing a wait-mode join fails to load,
+//     because the wait list still names the ids the nodes had before
+//     they were namespaced (agentworker-m6b).
+//
+// Channel names, renamed to the parent's channel wherever the parent
+// maps them:
+//
+//   - FunctionNode.Args values
+//   - ToolNode.Args values
+//   - ModelNode.Inputs values
+//   - ModelNode.Outputs values
+//   - Graph.Channels, the declarations themselves. NOT HANDLED: the
+//     pasted graph is built from the parent's declarations alone, so a
+//     subgraph has no private state, and a channel it declares either
+//     fails to load or binds to whatever the parent happens to have
+//     named the same (agentworker-jws).
+//
+// Names that look like references and are not, so rewriting them would
+// be a bug:
+//
+//   - Node.Routes, and the keys of Edge.Routes, are labels local to the
+//     node that emits them. Two subgraphs may both emit "done".
+//   - FunctionNode.Fn, ToolNode.Tool, ModelNode.Model, AgentNode.Model
+//     and AgentNode.Tools name implementations in the registries rather
+//     than anything in the graph.
+//   - ModelNode.OutputSchema property names belong to the model call.
+//     ModelNode.Outputs is what maps them onto channels.
+//   - The keys of an Args, Inputs or Outputs map are the node's own
+//     names for its values. Only the values are channels.
+//   - Graph.Version, Name, Description and Retention are the whole
+//     definition's, so a pasted subgraph's copies are dropped rather
+//     than merged. Retention is a policy for a run, and a run has one
+//     graph.
+//
+// What inlining cannot reach, and will not be able to: the channel names
+// a tool's or a builtin's handler returns in engine.Writes. Those are
+// hardcoded Go strings that never appear in the definition, so no
+// rewrite here can find them, and a node inside a subgraph whose handler
+// writes "attempts" writes "attempts" whatever the subgraph mapped
+// (agentworker-jws, third instance). Nothing at this layer fixes that,
+// and pretending otherwise is what leaves an author debugging a run that
+// wrote to a channel they never named.
+//
+// One known gap, which fails loudly rather than silently. A wait-mode
+// join in the PARENT that names a subgraph node in its wait list breaks:
+// the node is gone by the time validation runs, so the load fails with
+// "joins on %q, which is not a node". Rewriting it is not the one-for-one
+// substitution the edges get, because a join waits on arrivals and a
+// subgraph arrives from whichever of its exits routes to that join, which
+// may be several of them or none. Deciding what a parent join means
+// across a subgraph boundary is a design question and not a renaming, so
+// it is left to its own change.
+
 // paste namespaces a subgraph's nodes and edges under the id of the node
 // it replaces, applies the parent's channel mapping, and returns the id
 // that now stands in for the subgraph node.
