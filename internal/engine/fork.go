@@ -1,0 +1,147 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Fork continues a run a second time from a step it already took, by
+// copying the checkpoint at seq into a thread of its own and returning the
+// checkpoint written there.
+//
+// into is the caller's to choose rather than the engine's to invent. Start,
+// Run and Approve all name the thread they act on, nothing in this package
+// generates an id, and a fork under an id the caller could not predict is
+// one nothing can be asked about afterwards. A thread that already has
+// checkpoints is refused with ErrThreadExists for the reason Start gives:
+// a second first step would bury the run already there rather than replace
+// it, and Latest would then read the newer one.
+//
+// The source thread is not touched. It is read through Get and never
+// written, so the same step can be forked again and again, which is what
+// retention already assumes when it keeps the last checkpoint of a
+// successful run so the thread can still be continued or forked.
+//
+// The copy is verbatim apart from its thread id and its timestamp, so a
+// fork of a parked thread is parked too, on the same node, carrying the
+// same ParkPayload and ParkSurface. That is not a courtesy. A Runner is
+// required to keep nothing about a call in flight in memory, so the
+// payload on the checkpoint is the only thing that can finish that call
+// (see Runner and Answer.Payload), and a fork that dropped it would be an
+// ask Pending lists and Approve cannot resolve. From there the two threads
+// are separate questions, since checkStale keys an answer by ThreadID and
+// Seq and the store numbers the fork from its own thread.
+//
+// A fork of a terminal checkpoint is terminal too. Next is empty on one,
+// and neither the checkpoint nor the graph says which node a finished run
+// would take up again, so picking one would be the engine inventing a
+// resume point rather than continuing a run. What the fork carries is the
+// state the run ended with, under an id of its own.
+func (e *Executor) Fork(ctx context.Context, threadID string, at int, into string) (*Checkpoint, error) {
+	if e.Graph == nil || e.Checkpointer == nil {
+		return nil, errors.New("fork needs a graph and a checkpointer")
+	}
+	if threadID == "" || into == "" {
+		return nil, errors.New("fork needs a thread id to read and one to write")
+	}
+	if into == threadID {
+		return nil, fmt.Errorf("cannot fork thread %q into itself: that appends to the run the fork was meant to leave alone, which is what Rewind does", threadID)
+	}
+
+	// Start's check, for Start's reason, against the thread being written
+	// rather than the one being read. It reads the store and then writes
+	// without a transaction across the two, so it catches the mistake a
+	// person makes and not one two writers make at the same microsecond.
+	switch _, err := e.Checkpointer.Latest(ctx, into); {
+	case err == nil:
+		return nil, fmt.Errorf("%w: %q", ErrThreadExists, into)
+	case !errors.Is(err, ErrNoCheckpoint):
+		return nil, err
+	}
+
+	from, err := e.branchPoint(ctx, threadID, at, "fork")
+	if err != nil {
+		return nil, err
+	}
+
+	out := from.Clone()
+	out.ThreadID = into
+	// Cleared so the store stamps when the fork was taken. A store only
+	// fills this in when it is unset, so carrying the source's time would
+	// date the new thread's first step to whenever the step it copied ran,
+	// and a forked park would reach the inbox already older than its
+	// expiry (see ExpireApprovals and Pending).
+	out.CreatedAt = time.Time{}
+	return e.save(ctx, out)
+}
+
+// Rewind takes a thread back to an earlier step, by writing the state at
+// seq back as the thread's newest checkpoint and returning it. The next
+// call to Run carries on from there.
+//
+// The steps after seq are kept rather than pruned. Retention keeps every
+// checkpoint of a run that failed, was cancelled or ran out of budget
+// exactly because that is when someone wants to rewind and look, and a
+// rewind that deleted the tail would destroy the record on its way to
+// reading it. Prune is retention's, which is the thing that decides what a
+// finished run is worth keeping, and both stores are built to survive it:
+// each assigns the next sequence from the highest already in use rather
+// than from a count, and Prune keeps the numbers of what it spares so a
+// reference held elsewhere still points at the same step. So a rewind
+// appends, and the thread reads as what it did, followed by where it went
+// back to. BuildReport counts the abandoned steps, which is honest, since
+// the run did take them.
+//
+// Rewinding to a terminal checkpoint writes a terminal one, for the reason
+// Fork gives. Rewinding to a step that is not the thread's newest is the
+// ordinary case, and rewinding to the newest is allowed and writes a copy
+// of it.
+func (e *Executor) Rewind(ctx context.Context, threadID string, at int) (*Checkpoint, error) {
+	if e.Graph == nil || e.Checkpointer == nil {
+		return nil, errors.New("rewind needs a graph and a checkpointer")
+	}
+	if threadID == "" {
+		return nil, errors.New("rewind needs a thread id")
+	}
+
+	from, err := e.branchPoint(ctx, threadID, at, "rewind")
+	if err != nil {
+		return nil, err
+	}
+
+	out := from.Clone()
+	// Cleared for the reason Fork clears it, and for park's: the new head
+	// is written now, not when the step it copies ran, and a store only
+	// stamps the field when it is unset.
+	out.CreatedAt = time.Time{}
+	return e.save(ctx, out)
+}
+
+// branchPoint reads the checkpoint a fork or a rewind carries on from, and
+// refuses one a different definition wrote.
+//
+// Both land on a stored checkpoint and then run it, which is the hazard
+// checkDefinition guards on the approval path. The nodes come from the
+// graph in hand, so a checkpoint another definition wrote would resume
+// against nodes its run was never given, and a node of the same name here
+// is a different node. The reading of the field is ofAnotherGraph's, the
+// one ExpireApprovals and Pending already use and the one checkDefinition
+// applies, so an empty fingerprint is unknown rather than another's and
+// passes here as it does everywhere else. Only the wording differs, since
+// there is no answer and no person to name.
+//
+// The remedy is the remedy checkDefinition names. Run the branch under the
+// definition that wrote the checkpoint, or start a new run under this one.
+func (e *Executor) branchPoint(ctx context.Context, threadID string, at int, act string) (*Checkpoint, error) {
+	c, err := e.Checkpointer.Get(ctx, threadID, at)
+	if err != nil {
+		return nil, err
+	}
+	if ofAnotherGraph(c, e.Graph.Fingerprint()) {
+		return nil, fmt.Errorf("cannot %s thread %q at checkpoint %d, which graph %q wrote under a definition other than the one in hand: continuing it here would run it against nodes the run was never given, so run it under the definition that wrote it or start a new run under this one",
+			act, threadID, at, c.GraphName)
+	}
+	return c, nil
+}
