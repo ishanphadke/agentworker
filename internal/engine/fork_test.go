@@ -488,3 +488,75 @@ func TestForkAndRewindRefuseAStepThatIsNotThere(t *testing.T) {
 		t.Errorf("rewinding to a step that is not there returned %v, want ErrNoCheckpoint", err)
 	}
 }
+
+// Rewinding a thread back past a step it parked on takes the question with
+// it. The ask stops being pending because Pending reads the thread's latest
+// checkpoint, and an answer already in a person's hands for it is refused
+// by checkStale, since the thread has moved past the checkpoint it names.
+//
+// Neither is fork.go's doing. Both fall out of Rewind appending rather than
+// pruning, and the test is here so a change to either side has to keep them
+// agreeing.
+func TestRewindPastAParkTakesTheQuestionWithIt(t *testing.T) {
+	const def = `
+version: v1
+name: ask
+entry: first
+state:
+  outcome: string
+nodes:
+  first:   { kind: function, fn: noop, routes: [on] }
+  guarded: { kind: tool, tool: risky, routes: [done] }
+  after:   { kind: function, fn: noop }
+edges:
+  first:
+    on: guarded
+  guarded:
+    done: after
+`
+	run := parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			switch n.ID {
+			case "first":
+				return Result{Route: "on"}, nil
+			case "guarded":
+				return ParkFor(parkQuestion{Call: "rm -rf /"}, "run rm -rf /")
+			}
+			return Result{}, nil
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			return Result{Route: "done"}, nil
+		},
+	}
+
+	ctx := context.Background()
+	e, cp := newExec(t, def, run)
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != StatusAwaitingApproval {
+		t.Fatalf("the run is %v, want it parked, so this test proves nothing", parked.Status)
+	}
+	askSeq := parked.Seq
+
+	if pend, err := Pending(ctx, cp, e.Graph, e.Runner, time.Now()); err != nil {
+		t.Fatalf("Pending: %v", err)
+	} else if len(pend) != 1 {
+		t.Fatalf("Pending returned %d asks before the rewind, want the 1 the run parked", len(pend))
+	}
+
+	if _, err := e.Rewind(ctx, "t1", 0); err != nil {
+		t.Fatalf("Rewind past the park: %v", err)
+	}
+
+	if pend, err := Pending(ctx, cp, e.Graph, e.Runner, time.Now()); err != nil {
+		t.Fatalf("Pending after the rewind: %v", err)
+	} else if len(pend) != 0 {
+		t.Errorf("Pending still lists %d ask(s) after the thread rewound past the park, want none: %v", len(pend), pend)
+	}
+
+	if _, err := e.Approve(ctx, "t1", askSeq, "done", nil); err == nil {
+		t.Error("an answer for the rewound-past checkpoint was accepted, want it refused as stale")
+	}
+}
