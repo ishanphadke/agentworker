@@ -170,10 +170,12 @@ func TestValidateContractsAcceptsADeltaIntoAnAddChannel(t *testing.T) {
 	}
 }
 
-// An absolute write is a value that stands on its own, so every reducer
-// can take one and none of them is worth reporting.
-func TestValidateContractsAcceptsAnAbsoluteWriteUnderAnyReducer(t *testing.T) {
-	for _, reducer := range []Reducer{ReducerReplace, ReducerAppend, ReducerAdd} {
+// An absolute write is a value that stands on its own. replace takes it as
+// the new value and append collects it alongside the others, so under
+// either the channel holds exactly what was written and neither is worth
+// reporting. add is the one that does not, below.
+func TestValidateContractsAcceptsAnAbsoluteWriteUnderReplaceAndAppend(t *testing.T) {
+	for _, reducer := range []Reducer{ReducerReplace, ReducerAppend} {
 		t.Run(reducer.String(), func(t *testing.T) {
 			g := contractGraph(
 				[]Channel{{Name: "failures", Type: TypeArray, Reducer: reducer}},
@@ -185,6 +187,29 @@ func TestValidateContractsAcceptsAnAbsoluteWriteUnderAnyReducer(t *testing.T) {
 				t.Errorf("got %v, want nothing", diags)
 			}
 		})
+	}
+}
+
+// This is agentworker-jet, the mirror of the delta case. pick_cheapest
+// declares price as an absolute write, and pointed at an add channel it
+// passed this check with nothing to say while price went 12.5, 25, 37.5
+// across entries: add folds the write into what is there, so a value that
+// means "exactly this" compounds.
+func TestValidateContractsErrorsOnAnAbsoluteWriteIntoAnAddChannel(t *testing.T) {
+	g := contractGraph(
+		[]Channel{{Name: "price", Type: TypeNumber, Reducer: ReducerAdd}},
+		functionNode("compare", "known", nil),
+	)
+
+	d := onlyDiagnostic(t, ValidateContracts(g, knownFn(nil, map[string]WriteKind{"price": WriteAbsolute})))
+	if d.Severity != Error {
+		t.Errorf("severity = %v, want an error", d.Severity)
+	}
+	if d.Node != "compare" {
+		t.Errorf("node = %q, want %q", d.Node, "compare")
+	}
+	if !strings.Contains(d.Message, "price") || !strings.Contains(d.Message, "absolute") || !strings.Contains(d.Message, "accumulates") {
+		t.Errorf("message = %q, want it to name the channel, say the write is absolute, and say why add cannot take one", d.Message)
 	}
 }
 
@@ -267,5 +292,27 @@ func TestRegistryReportsNothingWhereNoBackendDeclaresAContract(t *testing.T) {
 				t.Errorf("Writes = %v, want nil", got)
 			}
 		})
+	}
+}
+
+// A Registry answers for many kinds, and its silence about a kind no
+// backend describes is the state of the runners rather than the graph:
+// warning on it would tag every human node in every definition. Silence
+// about a capability its function backend really lacks is the graph
+// naming something nobody has written, and still says so.
+func TestValidateContractsSkipsKindsNoBackendDescribes(t *testing.T) {
+	reg := NewRegistry().Register(KindFunction, knownFn(nil, nil))
+	g := contractGraph(nil,
+		functionNode("step", "not_written_yet", nil),
+		Node{ID: "gate", Kind: KindHuman, Human: &HumanNode{Prompt: "ok?"}},
+		Node{ID: "ask", Kind: KindModel, Model: &ModelNode{Model: "fast", Prompt: "hi"}},
+	)
+
+	d := onlyDiagnostic(t, ValidateContracts(g, reg))
+	if d.Severity != Warning || d.Node != "step" {
+		t.Errorf("got %v, want only the warning for %q", d, "step")
+	}
+	if !strings.Contains(d.Message, "not_written_yet") {
+		t.Errorf("message = %q, want it to name the fn", d.Message)
 	}
 }

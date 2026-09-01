@@ -92,7 +92,7 @@ func decodeOutput(content string) (map[string]any, error) {
 }
 
 // checkRequired reports the first property output_schema lists in required
-// that the response left out.
+// that the response left out or set to null.
 //
 // extractRoute already insists on the route property, and a field a code
 // node reads next deserves the same treatment: the seam this package sits
@@ -101,6 +101,13 @@ func decodeOutput(content string) (map[string]any, error) {
 // model having answered with one. Constrained decoding is supposed to make
 // this impossible, which is exactly the assumption repair.go was written
 // not to trust.
+//
+// An explicit null is the same failure with the key named. No channel type
+// has a null to hold (engine.NewState seeds each one with a zero value so a
+// reader never meets nil), so a nil written through would be the next
+// reader's to fail on, under that reader's name, after this node was
+// reported as having succeeded and with the repair loop never having had a
+// turn.
 func checkRequired(schema map[string]any, values map[string]any) error {
 	required, _ := schema["required"].([]any)
 	for _, raw := range required {
@@ -108,8 +115,12 @@ func checkRequired(schema map[string]any, values map[string]any) error {
 		if !isString {
 			continue
 		}
-		if _, present := values[name]; !present {
+		v, present := values[name]
+		if !present {
 			return fmt.Errorf("response is missing required field %q", name)
+		}
+		if v == nil {
+			return fmt.Errorf("response set required field %q to null, which is not a value", name)
 		}
 	}
 	return nil
@@ -207,10 +218,15 @@ func extractRoute(values map[string]any, routeProp string, routes []string) (str
 // also stored; contract-review.yaml's assess node maps its risk_level so
 // a later node can read it back, and nothing here has to know that.
 //
-// A property the response left out produces no write at all. output_schema
-// already draws the line: repair.go re-prompts for a missing required one,
-// and an optional one the model omitted is the model declining to answer,
-// which leaves a replace channel holding what it held before.
+// A property the response left out, or set to null, produces no write at
+// all. output_schema already draws the line: repair.go re-prompts for a
+// missing or null required one (see checkRequired), and an optional one the
+// model omitted is the model declining to answer, which leaves a replace
+// channel holding what it held before. An explicit null on an optional one
+// is the same declining with the key named, which is how a constrained
+// decoder tends to spell a field it has nothing for, and no channel type
+// has a null to hold: written through, the nil would fail at the next
+// reader under that reader's name.
 //
 // Two properties cannot name one channel, because writes are keyed by
 // channel and Go's map iteration order would pick the winner. validate.go
@@ -222,7 +238,7 @@ func buildWrites(outputs map[string]string, values map[string]any) map[string]an
 
 	writes := make(map[string]any, len(outputs))
 	for prop, channel := range outputs {
-		if v, ok := values[prop]; ok {
+		if v, ok := values[prop]; ok && v != nil {
 			writes[channel] = v
 		}
 	}

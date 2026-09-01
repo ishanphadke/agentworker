@@ -58,6 +58,11 @@ type runOptions struct {
 	memoryDir   string
 	memoryGroup string
 
+	// grantThread names the thread whose durable grants ruleSet layers in,
+	// set only on "agent resume", where a thread has grants to layer. A
+	// fresh run has none, so "agent run" leaves it empty.
+	grantThread string
+
 	set   stringList
 	deny  stringList
 	ask   stringList
@@ -153,7 +158,7 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	aliases, _, err := readModels(home, o.models)
+	aliases, aliasSource, err := readModels(home, o.models)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -204,6 +209,14 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	// The same runner-aware pass agent validate runs, against the registry
+	// this run will actually dispatch through. Until this was here the
+	// guard was opt-in, and the one command that runs a graph skipped it,
+	// so a miscalled builtin that validate refused still died mid-run.
+	if failed := checkContracts(g, registry, aliases, aliasSource, o.path, stderr); failed {
+		return 1
+	}
+
 	threadID := o.thread
 	if threadID == "" {
 		if threadID, err = newThreadID(g.Name); err != nil {
@@ -226,15 +239,28 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "running %q as thread %s\n", g.Name, threadID)
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
+	return driveToCompletion(ctx, e, mem, threadID, stdout, stderr)
+}
+
+// driveToCompletion runs a thread the executor has already been seeded
+// for, all the way to a terminal state or a park, and turns that outcome
+// into an exit code and a report. It is the run loop "agent run" reaches
+// after Start and "agent resume" reaches after Approve, shared so the two
+// cannot drift in how they report a success, a failure, or a re-park.
+//
+// The run has ended every way it can and the memory store is still open,
+// so each exit settles the thread's run branches before returning: merged
+// into the group on success, discarded on failure, and left alone while
+// parked, since a parked run is still alive and a later resume continues
+// it. Completion reports after the run's own report, so a completion
+// problem appends to the story and never replaces it. See mergeRunMemory
+// and discardRunMemory for the ordering, conflict, and crash-replay
+// decisions. A nil mem settles nothing, which is what an unconfigured run
+// wants.
+func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
+	g := e.Graph
+
 	final, err := e.Run(ctx, threadID)
-	// The run has now ended every way it can and the memory store is
-	// still open, so each exit below settles the thread's run branches
-	// before returning: merged into the group on success, discarded on
-	// failure, and left alone while parked, since a parked run is still
-	// alive and a later invocation resumes it. Completion reports after
-	// the run's own report, so a completion problem appends to the story
-	// and never replaces it. See mergeRunMemory and discardRunMemory for
-	// the ordering, conflict, and crash-replay decisions.
 	if err != nil {
 		// Run hands back the failed checkpoint alongside the cause, so
 		// where it stopped is reportable even though the run is over.
@@ -274,13 +300,11 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 // interim agentworker-bo2 settled on until the engine's housekeeping has
 // a scheduler (agentworker-xrs, agentworker-4c9).
 //
-// The sweep sees every thread in the store, not only this graph's, and
-// ExpireApprovals reads human-node expiry overrides from the one graph it
-// is handed. A checkpoint does not record which graph wrote it, so a
-// thread another graph parked on a human node takes the default limit
-// unless a node of the same name in this graph says otherwise. That is a
-// known gap of running the sweep from here rather than from something
-// that holds every graph.
+// The sweep judges only this graph's threads. A checkpoint records which
+// graph wrote it, and ExpireApprovals leaves another graph's thread alone
+// rather than read its limit off this graph's nodes or guess the default,
+// so a thread parked under a definition that is never run again waits
+// until something that holds every graph runs the sweep.
 //
 // A failing sweep is reported and the run goes ahead: a broken store
 // surfaces again at Start if it is real, and housekeeping is not a
@@ -586,6 +610,22 @@ func ruleSet(home string, o runOptions) (permissions.RuleSet, error) {
 		rs.Ask = append(rs.Ask, def.Ask...)
 		rs.Allow = append(rs.Allow, def.Allow...)
 	}
+	// A thread's durable grants layer in last, appended to the Allow slice
+	// exactly as the memory defaults are, so the engine's deny beats ask
+	// beats allow does the rest: a grant lets a surface a person once said
+	// yes to run again on this thread, and a user's deny still wins over
+	// it the same way it wins over any other allow.
+	if o.grantThread != "" {
+		grants, err := readGrants(home, o.grantThread)
+		if err != nil {
+			return permissions.RuleSet{}, err
+		}
+		granted, err := permissions.ParseRuleSet(nil, nil, grants)
+		if err != nil {
+			return permissions.RuleSet{}, fmt.Errorf("thread %q grants: %w", o.grantThread, err)
+		}
+		rs.Allow = append(rs.Allow, granted.Allow...)
+	}
 	return rs, nil
 }
 
@@ -811,8 +851,6 @@ func writeState(w io.Writer, g *engine.Graph, s *engine.State) {
 // picks between: for a tool node that is internal/tools' own approve or
 // deny.
 func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
-	fmt.Fprintf(w, "thread %s is waiting for a person\n", cp.ThreadID)
-
 	kind := "unknown"
 	prompt := ""
 	var choices []string
@@ -829,8 +867,28 @@ func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
 		}
 	}
 
-	fmt.Fprintf(w, "  node       %s (%s)\n", cp.Node, kind)
-	fmt.Fprintf(w, "  checkpoint %d\n", cp.Seq)
+	writeWaiting(w, cp.ThreadID, cp.Node, kind, cp.ParkSurface, cp.Seq, choices, prompt, "")
+	route := "<route>"
+	if len(choices) > 0 {
+		route = choices[0]
+	}
+	fmt.Fprintf(w, "answer it with: agentworker agent resume <definition> %s %s --at %d\n", cp.ThreadID, route, cp.Seq)
+}
+
+// writeWaiting renders one waiting thread the way both a parked run's
+// report and the inbox listing show it, so the two cannot drift: the
+// thread, the node and what it is, what the call would do (the surface a
+// permission ask carries; a human node has a prompt instead), the
+// checkpoint an answer is given against, and the choices. note carries
+// anything the graph could not resolve, such as a node the definition no
+// longer has.
+func writeWaiting(w io.Writer, threadID, node, kind, surface string, seq int, choices []string, prompt, note string) {
+	fmt.Fprintf(w, "thread %s is waiting for a person\n", threadID)
+	fmt.Fprintf(w, "  node       %s (%s)\n", node, kind)
+	if surface != "" {
+		fmt.Fprintf(w, "  surface    %s\n", surface)
+	}
+	fmt.Fprintf(w, "  checkpoint %d\n", seq)
 	if len(choices) > 0 {
 		fmt.Fprintf(w, "  answer     %s\n", strings.Join(choices, " | "))
 	}
@@ -839,5 +897,7 @@ func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
 			fmt.Fprintf(w, "  | %s\n", line)
 		}
 	}
-	fmt.Fprintln(w, "answering a parked thread is not implemented yet; the thread and checkpoint above are what it will take.")
+	if note != "" {
+		fmt.Fprintf(w, "  note       %s\n", note)
+	}
 }

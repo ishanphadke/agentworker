@@ -1,0 +1,53 @@
+# The first thing to run on a new installation, and the smallest definition
+# "agentworker agent run" executes end to end.
+#
+#   agentworker agent run --set 'who=["hello, world"]' agents/hello-world.yaml
+#
+# That first run stops without doing anything:
+#
+#   thread hello-world-... is waiting for a person
+#     node       shout (tool uppercase)
+#     checkpoint 2
+#     answer     approve | deny
+#
+# which is the point. "uppercase" matches no permission rule, and no rule
+# means ask, so an unfamiliar graph tells you what it wanted to do instead
+# of doing it. Allow that one call for this run:
+#
+#   agentworker agent run --set 'who=["hello, world"]' \
+#     --allow 'uppercase(hello*)' agents/hello-world.yaml
+#
+# and it finishes with result = "HELLO, WORLD". Put the same rule in
+# ~/.agentworker/permissions.yaml to keep it.
+#
+# Both steps come from what internal/ ships: assemble_brief is a function
+# from the builtin library, uppercase is one of the two illustrative native
+# tools. Neither shells out, reaches the network, or touches a file.
+version: v1
+name: hello-world
+description: Greets, then shouts the greeting.
+
+entry: greet
+
+state:
+  who:      { type: array }
+  brief:    string
+  result:   string
+
+nodes:
+  greet:
+    kind: function
+    fn: assemble_brief
+    args:
+      parts: who
+    routes: [greeted]
+
+  shout:
+    kind: tool
+    tool: uppercase
+    args:
+      text: brief
+
+edges:
+  greet:
+    greeted: shout

@@ -580,6 +580,68 @@ func TestDispatchAskResumesThroughAFreshToolRunnerAndApproves(t *testing.T) {
 	}
 }
 
+// A parked ask carries its surface on the checkpoint, where a person can
+// read what the call would do without decoding the payload, and the span
+// the resume records names that same string: what was shown and what was
+// approved are one field, written once at the park. The restart shape, so
+// the surface read back at resume can only have come from the store.
+func TestAskParksWithItsSurfaceAndTheResumeSpanRecordsIt(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "checkpoints.db")
+	rec := &spyRecorder{}
+	rules := mustRuleSet(t, nil, []string{"uppercase(hel*)"}, nil)
+
+	first, err := engine.OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	seedText(t, first, "t1", "hello")
+
+	parked, err := executorOver(t, uppercaseGraph, freshRunner(t, rules, rec), first).Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != engine.StatusAwaitingApproval {
+		t.Fatalf("status = %v, want awaiting_approval", parked.Status)
+	}
+	if parked.ParkSurface != "hello" {
+		t.Fatalf("ParkSurface = %q, want the surface the ask was raised for, hello", parked.ParkSurface)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("closing the store: %v", err)
+	}
+
+	second, err := engine.OpenSQLite(path)
+	if err != nil {
+		t.Fatalf("reopening the store: %v", err)
+	}
+	t.Cleanup(func() { second.Close() })
+
+	stored, err := second.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if stored.ParkSurface != "hello" {
+		t.Fatalf("stored ParkSurface = %q, want hello to survive the restart", stored.ParkSurface)
+	}
+
+	e := executorOver(t, uppercaseGraph, freshRunner(t, rules, rec), second)
+	if _, err := e.Approve(ctx, "t1", parked.Seq, RouteApprove, nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if _, err := e.Run(ctx, "t1"); err != nil {
+		t.Fatalf("run after approval in a fresh process: %v", err)
+	}
+
+	spans := rec.all()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want exactly 1", len(spans))
+	}
+	if spans[0].Surface != stored.ParkSurface {
+		t.Errorf("span surface = %q, want the surface the park carried, %q", spans[0].Surface, stored.ParkSurface)
+	}
+}
+
 // The deny half of the restart, which fails differently: the tool must not
 // run, the span still has to be recorded with the rule that raised the
 // ask, and the *DeniedError has to route around rather than crash the run.

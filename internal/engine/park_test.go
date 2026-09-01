@@ -14,16 +14,20 @@ type parkedQuestion struct {
 
 // ParkFor and AnswerPayload are the two halves of one round trip: what a
 // Runner parked with is what it reads back, and neither half is a place a
-// Runner should be hand-rolling a codec.
+// Runner should be hand-rolling a codec. The surface rides beside the
+// payload, uninterpreted, for the person rather than the Runner.
 func TestParkForAndAnswerPayloadRoundTrip(t *testing.T) {
 	want := parkedQuestion{Rule: "uppercase(hel*)", Count: 2}
 
-	res, err := ParkFor(want)
+	res, err := ParkFor(want, "hello")
 	if err != nil {
 		t.Fatalf("ParkFor: %v", err)
 	}
 	if !res.Park {
 		t.Error("ParkFor produced a Result that does not park")
+	}
+	if res.ParkSurface != "hello" {
+		t.Errorf("ParkSurface = %q, want the surface the Runner parked with", res.ParkSurface)
 	}
 
 	got, err := AnswerPayload[parkedQuestion](Answer{Node: "guarded", Payload: res.ParkPayload})
@@ -52,7 +56,7 @@ func TestAnswerPayloadRejectsAMissingPayload(t *testing.T) {
 // stopping the run for a person and only then finding it saved nothing the
 // Runner could read back.
 func TestParkForRejectsAQuestionThatWillNotEncode(t *testing.T) {
-	res, err := ParkFor(make(chan int))
+	res, err := ParkFor(make(chan int), "")
 	if err == nil {
 		t.Fatal("a question that cannot be encoded should not produce a park")
 	}

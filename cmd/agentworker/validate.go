@@ -90,24 +90,7 @@ func validateWith(path string, aliases models.Aliases, source string, stdout, st
 		return 1
 	}
 
-	diags := engine.ValidateContracts(g, registry)
-	diags = append(diags, aliasDiagnostics(g, aliases, source)...)
-	failed := false
-	for _, d := range diags {
-		if d.Severity == engine.Error {
-			failed = true
-			break
-		}
-	}
-	if failed {
-		fmt.Fprintf(stderr, "%s: failed contract validation\n", path)
-	} else if len(diags) > 0 {
-		fmt.Fprintf(stderr, "%s: contract warnings, which do not stop a run\n", path)
-	}
-	for _, d := range diags {
-		fmt.Fprintf(stderr, "  %s\n", d)
-	}
-	if failed {
+	if failed := checkContracts(g, registry, aliases, source, path, stderr); failed {
 		return 1
 	}
 
@@ -239,4 +222,32 @@ func (r fsResolver) Resolve(source string) (*engine.Graph, error) {
 		return nil, err
 	}
 	return engine.Parse(data)
+}
+
+// checkContracts runs the runner-aware pass and reports what it found,
+// returning whether anything was an error. It is one function rather than
+// a loop in each command so that validate and run cannot drift: the defect
+// agentworker-78 was filed against was that a graph validate accepted died
+// mid-run, and the fix for that is worth nothing if run is allowed to skip
+// the same check. Warnings print and do not stop anything; an error prints
+// and the caller refuses to go on.
+func checkContracts(g *engine.Graph, r engine.Runner, aliases models.Aliases, source, path string, stderr io.Writer) bool {
+	diags := engine.ValidateContracts(g, r)
+	diags = append(diags, aliasDiagnostics(g, aliases, source)...)
+	failed := false
+	for _, d := range diags {
+		if d.Severity == engine.Error {
+			failed = true
+			break
+		}
+	}
+	if failed {
+		fmt.Fprintf(stderr, "%s: failed contract validation\n", path)
+	} else if len(diags) > 0 {
+		fmt.Fprintf(stderr, "%s: contract warnings, which do not stop a run\n", path)
+	}
+	for _, d := range diags {
+		fmt.Fprintf(stderr, "  %s\n", d)
+	}
+	return failed
 }
