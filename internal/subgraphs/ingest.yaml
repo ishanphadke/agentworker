@@ -52,8 +52,8 @@
 #   outputs:
 #     ingest_digest:   <a string channel to receive the digest>
 #
-# and it has to declare, verbatim, the six channels that a hardcoded Go
-# write key names and a mapping therefore cannot reach:
+# and it has to declare, verbatim, the six channels this subgraph
+# references without declaring:
 #
 #   ingest_text:   string
 #   ingest_chunks: { type: array }
@@ -62,43 +62,49 @@
 #   ingest_chunk:  string
 #   memory_write:  object
 #
-# ingest_extraction and ingest_summaries are deliberately not on that list.
+# Those six are the host's, and the file above says so by leaving them out
+# of its own state block. Each is named by a hardcoded Go write key, in the
+# extractor, in chunk_document, in next_chunk and in update_memory, and a
+# write key never appears in a definition, so no rename inlining performs
+# can reach one (agentworker-jws, third instance). Everything a subgraph
+# does declare is now private to it, under the namespace of the node that
+# inlined it, so declaring these here would namespace the references while
+# the Go handlers went on writing the bare names, and the pipeline would
+# stop at the first node. An undeclared reference is left bare by inlining
+# and means the host's channel of that name, which is the one mechanism
+# that lets a hardcoded write key meet a node inside a subgraph. The
+# "ingest_" prefix is what keeps names the host never chose from colliding
+# with its own.
+#
+# The six cannot be mapped. The subgraph does not declare them, so a
+# parent naming one in inputs or outputs is refused at load:
+#
+#   node "ingest" maps output "ingest_chunks", which subgraph
+#   "builtin:ingest" does not declare
+#
+# That refusal is new, and it closes the trap this header used to describe
+# at length. The names read as internal, so renaming them looked like
+# tidying up, and mapping ingest_chunks while still declaring it used to
+# run to a clean success having ingested nothing at all: the chunker filled
+# ingest_chunks and the loop read the parent's empty channel. Mapping
+# ingest_chunk stored one record with no extracted text, mapping
+# ingest_cursor gave every record the same sequence number, so identical
+# extractions from different chunks collapsed into one record before the
+# run reached the step ceiling, and mapping memory_write changed nothing
+# because nothing reads it. All of those are load errors now.
+#
+# ingest_extraction and ingest_summaries are deliberately not on the list.
 # Every reference to either is one inlining rewrites: both are written by
 # the key_parts node's outputs, and read by a tool arg and a model input.
 # So a parent may map them under whatever names suit it, exactly as it maps
-# ingest_digest. Mapping ingest_summaries means carrying its reducer
-# across. Declared as a bare array rather than
+# ingest_digest, and a parent that maps neither keeps them as this
+# subgraph's private state rather than sharing them with whatever it
+# happened to name the same. Mapping ingest_summaries means carrying its
+# reducer across. Declared as a bare array rather than
 # { type: array, reducer: append }, each summary replaces the last, the run
 # still succeeds, and the digest covers only the document's final passage.
 # That one costs nothing to get wrong and reports nothing when it is, so it
 # is worth checking against a document of more than one paragraph.
-#
-# Mapping one of the six is the trap, and the "ingest_" prefix is what
-# leads people into it: the names read as internal, so renaming them looks
-# like tidying up. Nothing refuses it at load time. A parent that maps one
-# and drops the verbatim declaration does fail, either at
-# engine.ValidateContracts or on the first write, which is the good case.
-# A parent that maps one and keeps the declaration, which is what copying
-# the list above and then renaming produces, gets no such warning:
-#
-#   - ingest_chunks mapped: the run succeeds and ingests nothing at all.
-#     The chunker fills ingest_chunks, the loop reads the parent's empty
-#     channel instead, and a digest of no passages comes back.
-#   - ingest_chunk mapped: the run succeeds, the group ends up holding one
-#     record with no extracted text in it, and the digest still reads as
-#     though every passage were covered.
-#   - memory_write mapped: nothing reads it, so nothing changes.
-#   - ingest_text, ingest_tier and ingest_cursor mapped: the run fails, on
-#     an empty document, on an unknown tier "", and at the step ceiling
-#     respectively.
-#
-# That six-line list is a real cost and it is not by design. Inlining
-# builds the pasted graph from the parent's channels alone, so a subgraph
-# has no private state to hide these in (agentworker-jws), and a builtin's
-# write keys are hardcoded Go strings that renaming cannot reach. The
-# "ingest_" prefix is there to keep names the parent never chose from
-# colliding with its own. When jws is fixed these six lines go away and
-# nothing else here changes.
 #
 # Two things this subgraph does not ship and expects from the
 # installation:
@@ -106,7 +112,7 @@
 #   - A tool named "document_extract", taking a "document" argument and
 #     writing the channel "ingest_text". Extraction is format work, so it
 #     is an ordinary tool rather than anything this pipeline owns. The
-#     channel name is fixed for the same reason the list above is.
+#     channel name is fixed for the same reason the six are.
 #   - An embedder wired into update_memory. Without one the records land
 #     with no vectors, the run still succeeds, and nothing afterwards can
 #     find them to fix (agentworker-78h). Establish the store's embedding
@@ -196,6 +202,15 @@ nodes:
   # the group untouched and a successful one lands its whole corpus at
   # merge. That atomicity is inherited from the branching design, not
   # arranged here.
+  #
+  # seq is what keeps two chunks apart. A record's id is derived from its
+  # thread, its sequence number and its content, so without a sequence
+  # every record of one ingestion shares seq 0, and two passages whose
+  # extraction came out byte-identical hash to the same id and collapse
+  # into one record (agentworker-1q5). ingest_cursor is the position the
+  # loop is at. next_chunk writes it as a delta in the same super-step
+  # that hands out the chunk, so by the time this node reads it, it holds
+  # chunkIndex + 1 and is distinct for every chunk of the document.
   store:
     kind: tool
     tool: update_memory
