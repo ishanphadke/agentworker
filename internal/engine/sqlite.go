@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -413,8 +414,8 @@ func (s *SQLiteCheckpointer) loadState(ctx context.Context, c *Checkpoint) error
 		if err := rows.Scan(&name, &raw); err != nil {
 			return err
 		}
-		var v any
-		if err := json.Unmarshal(raw, &v); err != nil {
+		v, err := decodeChannelValue(raw)
+		if err != nil {
 			return fmt.Errorf("decoding channel %q: %w", name, err)
 		}
 		values[name] = v
@@ -428,6 +429,88 @@ func (s *SQLiteCheckpointer) loadState(ctx context.Context, c *Checkpoint) error
 	// State on every step.
 	c.State = &State{values: values}
 	return nil
+}
+
+// maxExactFloat is the largest integer a float64 holds exactly, 2^53. Past
+// it consecutive integers share one float64, so a value that goes through
+// a float64 can come back as its neighbour.
+const maxExactFloat = 1 << 53
+
+// decodeChannelValue decodes one channel's stored JSON.
+//
+// The decoder is asked for UseNumber so a number arrives as the digits
+// that were written rather than as a float64 the decode has already
+// rounded. Without it an integer past 2^53 comes back as its neighbour: a
+// run that saved 9007199254740993 resumes holding 9007199254740992, and a
+// node that renders that channel then sends a different prompt than it
+// sent before the checkpoint. Nothing reports it, and the whole durability
+// model rests on re-running a node being safe.
+//
+// A json.Number never leaves this function. Every reader of state expects
+// the Go shapes an ordinary decode produces, and a string-backed number
+// would reach them as neither a number nor anything they handle. So a
+// number becomes a float64, which is what those readers already see and
+// what leaves every value a float64 holds exactly as it was. The exception
+// is an integer past 2^53, which becomes an int64. The files that read
+// numbers out of state, internal/models/inputs.go and
+// internal/functions/args.go, already take an int64 alongside a float64.
+func decodeChannelValue(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	return decodedNumbers(v)
+}
+
+// decodedNumbers replaces every json.Number in a decoded value, at any
+// depth, since a channel of counts is as ordinary as a bare count. The
+// tree has just been decoded and nothing else holds it, so it is rewritten
+// in place.
+func decodedNumbers(v any) (any, error) {
+	switch t := v.(type) {
+	case json.Number:
+		return numberValue(t)
+
+	case []any:
+		for i, e := range t {
+			converted, err := decodedNumbers(e)
+			if err != nil {
+				return nil, err
+			}
+			t[i] = converted
+		}
+
+	case map[string]any:
+		for k, e := range t {
+			converted, err := decodedNumbers(e)
+			if err != nil {
+				return nil, err
+			}
+			t[k] = converted
+		}
+	}
+	return v, nil
+}
+
+// numberValue picks the Go type that holds one stored number. See
+// decodeChannelValue for why float64 is the default and int64 the
+// exception.
+//
+// A whole number too large for an int64 falls through to float64, which
+// cannot hold it either. Nothing can, so this is the loss the store
+// already had rather than one this introduces.
+func numberValue(n json.Number) (any, error) {
+	if i, err := n.Int64(); err == nil && (i > maxExactFloat || i < -maxExactFloat) {
+		return i, nil
+	}
+	f, err := n.Float64()
+	if err != nil {
+		return nil, fmt.Errorf("%s is not a number a channel can hold: %w", n, err)
+	}
+	return f, nil
 }
 
 func scanCheckpoint(row *sql.Row, threadID string, seq int) (*Checkpoint, error) {
