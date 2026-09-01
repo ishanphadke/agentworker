@@ -318,6 +318,17 @@ func TestCloneCarriesParkSurface(t *testing.T) {
 	}
 }
 
+// The graph's name and fingerprint ride on the checkpoint the same way, and
+// a clone that dropped either would hand Approve a checkpoint that cannot
+// say which definition it was written under.
+func TestCloneCarriesGraphIdentity(t *testing.T) {
+	c := &Checkpoint{ThreadID: "t1", Status: StatusAwaitingApproval, Node: "guarded", GraphName: "review", Fingerprint: "abc123"}
+	got := c.Clone()
+	if got.GraphName != "review" || got.Fingerprint != "abc123" {
+		t.Errorf("Clone() carries graph %q fingerprint %q, want review and abc123", got.GraphName, got.Fingerprint)
+	}
+}
+
 // The daemon runs jobs while the server reads sessions for the dashboard,
 // so the store has to tolerate that.
 func TestMemoryCheckpointerIsConcurrencySafe(t *testing.T) {

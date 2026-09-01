@@ -140,6 +140,21 @@ type Checkpoint struct {
 	// it. Empty for a human node, which has a prompt instead.
 	ParkSurface string
 
+	// GraphName is the Name of the graph the executor was running when it
+	// wrote this checkpoint, so a thread can say which agent it belongs to
+	// without a store per agent. It is recorded as it stands rather than
+	// hashed into Fingerprint, so renaming an agent does not strand the
+	// runs parked under its old name.
+	GraphName string
+
+	// Fingerprint is Graph.Fingerprint of that same graph: what its nodes
+	// do and how control flows between them, and nothing else. Approve and
+	// the step that delivers an answer compare it against the live graph,
+	// so an answer is refused once the definition has changed under the
+	// park (see checkDefinition). A checkpoint written before the field
+	// existed reads back empty, which means unknown and never changed.
+	Fingerprint string
+
 	CreatedAt time.Time
 }
 
