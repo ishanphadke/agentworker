@@ -436,3 +436,55 @@ nodes:
 		t.Errorf("the model was called %d times, want 1: a failed tool is not reported back for another try", got)
 	}
 }
+
+// A model that names a tool the node did not declare fails the node even
+// when the installation has that tool registered and the rules would allow
+// it. The registry is wider than any one node's list, and the node's list
+// is what bounds this agent: without the check, a node given uppercase
+// could reach whatever else happens to be mounted.
+func TestCallToARegisteredButUndeclaredToolFailsTheNode(t *testing.T) {
+	const def = `
+version: v1
+name: agent-loop
+entry: work
+
+state:
+  result: string
+  sum:    integer
+
+nodes:
+  work:
+    kind: agent
+    model: smart
+    prompt: Upper-case the word hello.
+    tools: [uppercase]
+    budget:
+      tokens: 1000
+`
+	model := &scriptedModel{replies: []string{
+		asksFor(50, call("c1", "add", `{"a":2,"b":3}`)),
+		finishes("never reached", 10),
+	}}
+	rec := &spyRecorder{}
+	e := newExecutor(t, def, newRunner(t, model.start(t), mustRuleSet(t, nil, nil, []string{"uppercase", "add"}), rec), engine.NewMemoryCheckpointer())
+	if _, err := e.Start(context.Background(), "undeclared-1", nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	final, err := e.Run(context.Background(), "undeclared-1")
+	if err == nil {
+		t.Fatalf("Run succeeded with status %v, want the node to fail on a tool it does not declare", final.Status)
+	}
+	if !strings.Contains(err.Error(), `"add"`) || !strings.Contains(err.Error(), "does not declare") {
+		t.Errorf("error = %v, want it to say the node does not declare add", err)
+	}
+	if spans := rec.all(); len(spans) != 0 {
+		t.Errorf("recorded %d spans, want none: the call never reached dispatch", len(spans))
+	}
+	if got := len(model.requests()); got != 1 {
+		t.Errorf("the model was called %d times, want 1: the loop stopped rather than carrying on", got)
+	}
+	if got, want := model.requests()[0].toolNames(), []string{"uppercase"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("advertised tools = %v, want %v: add was never offered", got, want)
+	}
+}
