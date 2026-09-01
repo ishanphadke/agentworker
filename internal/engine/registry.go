@@ -166,6 +166,17 @@ func (r *Registry) contract(n *Node) (Contract, bool) {
 	return c, ok
 }
 
+// Describes implements Describer. RequiredArgs and Writes return one nil
+// for two silences: a backend that declares no Contract for its kind, and
+// a Contract asked about a capability it does not implement. Only the
+// Registry knows which one it is repeating, so it says so here, and
+// ValidateContracts warns on the second without tagging every node of a
+// kind the first covers.
+func (r *Registry) Describes(n *Node) bool {
+	_, ok := r.contract(n)
+	return ok
+}
+
 // backend returns the Runner registered for n.Kind.
 //
 // KindHuman never reaches a Runner in a real run: the executor parks on a

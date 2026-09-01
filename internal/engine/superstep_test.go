@@ -30,7 +30,15 @@ func forkGraph(channel Channel, targets ...Node) *Graph {
 // has: a fixed channel known before the call, written whatever the
 // arguments say.
 func writesTo(channel string) *contractRunner {
-	declared := map[string]map[string]WriteKind{"writer": {channel: WriteAbsolute}}
+	return writesKindTo(channel, WriteAbsolute)
+}
+
+// writesKindTo is writesTo for the cases where the kind of write is the
+// thing under test. An absolute value and a delta are not interchangeable:
+// add accumulates, so only a delta belongs in an add channel, while
+// append collects whatever it is handed.
+func writesKindTo(channel string, kind WriteKind) *contractRunner {
+	declared := map[string]map[string]WriteKind{"writer": {channel: kind}}
 	return &contractRunner{
 		args:   map[string][]string{"writer": nil},
 		writes: declared,
@@ -92,15 +100,22 @@ func TestValidateContractsNamesEveryWriterOfAReplaceChannelOnce(t *testing.T) {
 // leave that advice reading as something to apologise for, so the pass
 // says nothing at all rather than merely not failing.
 func TestValidateContractsAcceptsSeveralWritersOfACombiningChannel(t *testing.T) {
-	for _, c := range []Channel{
-		{Name: "receipt", Type: TypeArray, Reducer: ReducerAppend},
-		{Name: "receipt", Type: TypeInteger, Reducer: ReducerAdd},
+	// Each reducer takes the kind of write it can actually hold. append
+	// collects whatever it is handed, so an absolute value is right there.
+	// add accumulates, so a writer aimed at it declares a delta, and an
+	// absolute value is its own error whatever the number of writers.
+	for _, c := range []struct {
+		channel Channel
+		kind    WriteKind
+	}{
+		{Channel{Name: "receipt", Type: TypeArray, Reducer: ReducerAppend}, WriteAbsolute},
+		{Channel{Name: "receipt", Type: TypeInteger, Reducer: ReducerAdd}, WriteDelta},
 	} {
-		t.Run(c.Reducer.String(), func(t *testing.T) {
-			g := forkGraph(c, writerNode("note_a"), writerNode("note_b"))
-			for _, d := range ValidateContracts(g, writesTo("receipt")) {
+		t.Run(c.channel.Reducer.String(), func(t *testing.T) {
+			g := forkGraph(c.channel, writerNode("note_a"), writerNode("note_b"))
+			for _, d := range ValidateContracts(g, writesKindTo("receipt", c.kind)) {
 				if strings.Contains(d.Message, "receipt") {
-					t.Errorf("%s fan-out reported %s", c.Reducer, d)
+					t.Errorf("%s fan-out reported %s", c.channel.Reducer, d)
 				}
 			}
 		})

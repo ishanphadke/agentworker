@@ -6,15 +6,41 @@ What works today:
 
 - **`agentworker agent run <path>`** runs a definition to a terminal state or to a pause. This is the headline: the whole stack under `internal/` is reachable from this one command, and until the daemon exists it is the only way to execute an agent. Documented below.
 - **`agentworker agent validate <path>`** loads a definition the way `agent run` does (parse, inline subgraphs, validate) and then checks it against the same registry `agent run` would dispatch to, so a graph that validates is a graph that will run. An `fn` no builtin implements is a warning and the file still counts as valid. A capability that exists being used wrongly is an error and exits 1.
+- **`agentworker agent list <definition>`** shows every thread waiting for a person, one block per thread in the same shape a run prints when it parks. It takes the definition because a checkpoint does not record which graph wrote it, so resolving a waiting thread's prompt and routes needs the graph in hand. A thread parked on a node the definition no longer has is still listed, with a note. An empty inbox says so and exits 0. Documented below.
+- **`agentworker agent resume <definition> <thread> <route>`** answers a parked thread and continues it through the same run loop `agent run` uses. `--at` defaults to the thread's latest checkpoint and is accepted explicitly so a stale callback is refused, `--set` supplies the values a human node takes, and `--grant` also allows the exact surface on this thread from then on. Documented below.
+- **`agentworker init`** creates `~/.agentworker/` and writes a starter `permissions.yaml`, a starter `models.yaml`, and a copy of `agents/hello-world.yaml`, never overwriting a file that is already there. It looks for a local Ollama at `localhost:11434` and probes each model it lists with a handful of fixed requests, reporting per model whether structured output works, whether tool calling works, and whether the model holds back when no tool is warranted, and it says only what it measured. Documented below.
 
 Not yet, and each prints "not implemented yet" rather than pretending:
 
-- **`agentworker init`**: creating `~/.agentworker/` with a config and a starter agent, detecting a local Ollama at `localhost:11434`, and reporting honestly what the model it finds can do (tool calling? structured output?).
 - **`agentworker chat`**: an interactive session with an agent, no daemon required.
 - **`agentworker up`**: the worker daemon (scheduler, HTTP server, dashboard), the mode where agentworker is a persistent worker rather than a chatbot. Neither `internal/scheduler` nor `internal/server` has code yet.
-- **`agentworker agent list`**: listing the definitions in `agents/`.
 
 This package does wiring only: flag parsing, config loading, and constructing the objects defined in `internal/`. No business logic lives here.
+
+## `init`
+
+```
+agentworker init [--home DIR] [--model-url URL]
+```
+
+Creates the home directory `agent run` keeps its state in (`~/.agentworker/`, or `--home`), writes three starters into it, and probes the local models so the third starter can name what this machine actually runs. A file that is already there is left alone and reported as kept, so running `init` again on a configured machine changes nothing and exits 0. Refusing to clobber is the point: `permissions.yaml` is what every run on the machine may do, and a second `init` that rewrote it would silently widen or narrow that.
+
+- **`permissions.yaml`**: the rules file `agent run` reads, with `deny:`, `ask:` and `allow:` present and empty, and a comment explaining the grouping, the fail-closed default (no rules means every call is an ask), and where a first rule goes. It reads back through the same `permissions.ParseRuleSet` path a run takes, and an empty rule set is a valid one.
+- **`agents/hello-world.yaml`**: a copy of the shipped sample, the definition the repository documents and tests end to end, and `init` prints the `agent run` line that tries it. It is `hello-world.yaml` and not `example.yaml` on purpose: `example.yaml` reaches for capabilities nothing implements yet and does not load (agentworker-98s), and a starter that does not run is worse than none.
+- **`models.yaml`**: the `aliases:` table `agent run` and `agent validate` read. When the probe below found models, `fast` is the smallest that returned valid structured output, `smart` is the largest that also called tools and held back when none was warranted (or, when no model did all three, the largest that returned structured output, and the file says so), and `embed` is a model that embeds and does not chat. Each alias sits under the one-line reason it was chosen, and an alias nothing qualified for is commented out with what would fill it. When nothing was probed the file is a commented template that says so.
+
+**Capability detection.** `init` asks the Ollama behind `--model-url` (default `http://localhost:11434/v1`, the same flag `agent run` takes) for its model list at `/api/tags`. No Ollama there is the ordinary state of a machine nobody has set up: `init` says so plainly and still succeeds. For each model listed it runs a short fixed probe through `internal/models.Prober`, which is `spike/tool-calling`'s harness reduced to five requests:
+
+- **structured output**: one `response_format` JSON-schema request, built by the same `buildRequest` a model node uses, asking for an enum-valued route. Yes means the answer parsed and the value was one of the declared enum.
+- **tool calling**: offered `get_weather`, `send_email` and `add`, two prompts one of them answers (the weather in Paris, 17 plus 25). Yes means both came back as the right tool with usable arguments.
+- **holds back**: the same tools, two prompts none of them answers ("Who wrote Pride and Prejudice?", "What is the capital of France?"). Yes means neither produced a tool call. The spike found `llama3.2:3b` calling `get_weather` on both, deterministically, and a model that does that gets a plain-words warning that agent nodes are unsafe on it, because in a run that call is a side effect nobody asked for.
+- **embeddings**: asked only of a model the server refused chat for, so an embedding-only model is reported as what it is rather than as three noes.
+
+Each verdict is reported as yes, no with the reason, or not measured with the reason, and nothing the probe did not ask is claimed: a server that refuses the tool-calling request leaves "holds back" unmeasured rather than a free yes.
+
+**Cache.** Verdicts are written to `<home>/capabilities.json`, keyed by model name and carrying the Ollama digest each was measured on plus the probe version that measured it. A second `init` reuses a verdict whose name and digest both match and says it did (`cached from <date>`). A re-pulled model has a new digest and is probed again. Models Ollama no longer lists drop out of the cache on the next write. A cache that does not parse is reported on stderr and ignored, which costs a re-probe rather than the directory.
+
+Exit codes: `0` the home is ready, whether or not a model server was found, `1` it could not be created or a starter could not be written, `2` the command line was wrong. A model that could not be probed (the server went away mid-way) is reported on stderr and does not change the exit code.
 
 ## `agent run`
 
@@ -29,7 +55,32 @@ Loads the definition, builds a registry over the real backends (`internal/functi
 - **Permission rules** come from `<home>/permissions.yaml` (or `--permissions <path>`) with the `deny:`/`ask:`/`allow:` grouping `agents/README.md` documents, plus repeatable `--deny`, `--ask`, and `--allow` for the run in front of you. The default is no rules at all, which fails closed: a call matching nothing is an ask, and an ask parks the run.
 - **Model nodes** are supported, not required. `--model-url` points at any OpenAI-compatible server; unset means `http://localhost:11434/v1`.
 - **Memory** is opt-in and machine-local, never named in the portable YAML: `--memory-dir` points at the store directory and `--memory-group` names the group the run belongs to (creating it if needed), and both together register `load_memory`, `read_memory`, and `update_memory` in the same registry as the builtins, permission-gated and spanned like everything else. The group's bundled default-allow rules are layered under whatever rules you pass, so own-group memory access runs unattended while a `deny` of yours still wins. Without the flags the tools are not registered, and a graph naming one fails with the ordinary unregistered-tool error. Writes land on a per-thread run branch. When the run succeeds the branch merges into the group, keeping its per-call commits. When it fails the branch is discarded, and while it is parked the branch is left alone for the invocation that resumes it. A merge that conflicts with what the group accumulated in the meantime keeps the branch, reports the conflicting keys on stderr, and exits 4.
-- **A parked run exits** rather than waiting, reporting the thread, the node, the checkpoint an answer is given against, and the choices. Answering one is not implemented yet.
-- **Stale asks expire at startup.** Before the run starts, `agent run` sweeps its own store and marks any thread parked longer than its approval expiry (3 days by default, and a `human` node may set its own, including never) as abandoned, naming on stderr what it changed and saying nothing otherwise. There is no daemon yet to run the sweep, so the CLI's own startup is when it happens, and until then a parked run would otherwise wait forever. The sweep covers every thread in the store, not only this graph's, and it reads human-node expiry overrides from the graph being run, since a checkpoint does not record which graph wrote it.
+- **A parked run exits** rather than waiting, reporting the thread, the node, what the call would do (the surface a permission ask was judged by; a human node has a prompt instead), the checkpoint an answer is given against, and the choices, and then the exact `agent resume` line that answers it.
+- **Stale asks expire at startup.** Before the run starts, `agent run` sweeps its own store and marks any thread parked longer than its approval expiry (3 days by default, and a `human` node may set its own, including never) as abandoned, naming on stderr what it changed and saying nothing otherwise. There is no daemon yet to run the sweep, so the CLI's own startup is when it happens, and until then a parked run would otherwise wait forever. The sweep judges only this graph's threads: a checkpoint records which graph wrote it, and a thread another graph parked is left alone rather than given this graph's expiry overrides or the default, since only its own graph knows its limit and its own graph's next run is what sweeps it.
 
 Exit codes: `0` the run succeeded, `1` it failed or could not start, `2` the command line was wrong, `3` it is waiting for a person, `4` it succeeded but its memory conflicts with the group and needs a person.
+
+## `agent list`
+
+```
+agentworker agent list [--home DIR] <definition>
+```
+
+Reads the inbox: every thread the store holds that is waiting for a person, rendered in the same block `agent run` prints when it parks, so a user sees the same thing from `list` that they saw when the run stopped. It runs no graph and dispatches nothing. The definition is required because a waiting thread's prompt, routes and expiry live on the graph, not the checkpoint, so they are resolved from the graph passed here. A thread another graph parked, or one parked on a node this definition does not have, is still listed, with only what the checkpoint recorded and a note. An ask already past its approval expiry is left out, since the next `agent run` sweep abandons it, except another graph's, which that graph's own sweep judges. An empty inbox prints one line and exits 0.
+
+The scan is `Threads()` plus `Latest()` per thread, filtered on `awaiting_approval` (`engine.Pending`), which is O(threads) and unindexed. An indexed query is a later step taken against a real polling number, not up front.
+
+## `agent resume`
+
+```
+agentworker agent resume [flags] <definition> <thread> <route>
+```
+
+Answers a parked thread and continues it. It calls `Approve(thread, at, route, writes)` and then drives the run through the same loop `agent run` reaches after `Start`, so the two report a success, a failure, or a re-park identically.
+
+- **`<route>`** is the label the person chose: `approve` or `deny` for a permission ask, or one of a human node's own routes.
+- **`--at`** defaults to the thread's latest checkpoint and is accepted explicitly so a stale callback, one answering a checkpoint that is no longer current, is refused rather than silently retargeted at whatever the thread is parked on now.
+- **`--set name=value`** supplies the values a human node takes, read as the type the channel declares, exactly as `agent run` reads them.
+- **`--grant`** also allows this exact surface on this thread from now on. The grant is a thread-scoped, durable `Allow` rule (`tool(surface)`, in the wire format `permissions.yaml` uses), written to `<home>/grants/<thread>.yaml` and layered into the rule set on every resume of the thread by appending to the `Allow` slice, exactly as the memory defaults are layered. The engine's deny beats ask beats allow then does the rest: a granted surface runs unattended on this thread while a `deny` of yours still wins over it. A grant wider than a thread is a `permissions.yaml` edit, out of scope. `--grant` on a human node, which has no surface, is a usage error.
+
+Exit codes match `agent run`'s: `0` the resumed run succeeded, `1` it failed or the answer was refused (a stale `--at`, a route the node does not offer, a definition that changed since the thread parked), `2` the command line was wrong, `3` it parked again on a later ask.

@@ -209,6 +209,12 @@ func validateNode(n Node, channels map[string]bool, errs *[]error) {
 // properties aimed at one channel, where the writes map is keyed by
 // channel and Go's randomized iteration order would decide which value
 // survives.
+//
+// The write-reducer pairing is deliberately not here. Whether a write is
+// a value or a delta is a fact about the runner rather than the graph, so
+// models.Runner declares it through Contract and ValidateContracts checks
+// it, the same pass that checks builtins. This keeps what needs no runner,
+// which is why Load can call it.
 func validateModelIO(n Node, channels map[string]bool, errs *[]error) {
 	add := func(format string, args ...any) {
 		*errs = append(*errs, fmt.Errorf(format, args...))

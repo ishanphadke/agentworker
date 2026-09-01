@@ -320,3 +320,35 @@ func TestBuildWritesIsNilWithNoOutputs(t *testing.T) {
 		t.Errorf("writes = %v, want nil with nothing mapped to a channel", writes)
 	}
 }
+
+// This is agentworker-anw. checkRequired tested presence alone, so a
+// required property the model set to null passed it, buildWrites carried
+// the nil into a typed channel, and the run failed at the next reader
+// with that reader's name on the error and this node already reported as
+// having succeeded.
+func TestCheckRequiredRejectsAnExplicitNull(t *testing.T) {
+	schema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"summary": map[string]any{"type": "string"}},
+		"required":   []any{"summary"},
+	}
+
+	err := checkRequired(schema, map[string]any{"summary": nil})
+	if err == nil {
+		t.Fatal("want an error for a required field set to null")
+	}
+	if !strings.Contains(err.Error(), "summary") || !strings.Contains(err.Error(), "null") {
+		t.Errorf("err = %v, want it to name the field and say it was null", err)
+	}
+}
+
+// An explicit null on an optional property is the model declining with
+// the key named, which is how a constrained decoder tends to spell a
+// field it has nothing for. No channel type has a null to hold, so like
+// an omission it produces no write.
+func TestBuildWritesSkipsAnExplicitNullOnAnOptionalProperty(t *testing.T) {
+	writes := buildWrites(map[string]string{"summary": "digest"}, map[string]any{"summary": nil})
+	if v, ok := writes["digest"]; ok {
+		t.Errorf("writes[digest] = %v (present), want no write: a nil in a string channel fails at the next reader, under that reader's name", v)
+	}
+}
