@@ -185,8 +185,15 @@ nodes:
 // pointed at the scripted server. Nothing between them is a double.
 func newRunner(t *testing.T, url string, rules permissions.RuleSet, rec observability.Recorder) *Runner {
 	t.Helper()
+	return newRunnerWith(t, url, rules, rec, tools.Uppercase, tools.Add)
+}
+
+// newRunnerWith is newRunner over a chosen set of tools, for the tests
+// that need one the shipped samples do not provide.
+func newRunnerWith(t *testing.T, url string, rules permissions.RuleSet, rec observability.Recorder, registered ...tools.Tool) *Runner {
+	t.Helper()
 	reg := tools.NewRegistry()
-	for _, tool := range []tools.Tool{tools.Uppercase, tools.Add} {
+	for _, tool := range registered {
 		if err := reg.Register(tool); err != nil {
 			t.Fatalf("registering %s: %v", tool.Name, err)
 		}

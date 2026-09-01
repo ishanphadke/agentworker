@@ -382,3 +382,57 @@ func TestAskRoutesAreToolsOwnVocabulary(t *testing.T) {
 		t.Errorf("AskRoutes = %v, want %v", got, want)
 	}
 }
+
+// A tool whose handler failed fails the node, the same as it would from a
+// tool node. Only a denial is soft: the permission engine designed a
+// scoped deny to leave the model something to do differently, and nothing
+// else in a dispatch failure is that.
+func TestAToolThatFailsFailsTheNode(t *testing.T) {
+	const def = `
+version: v1
+name: agent-loop
+entry: work
+
+state:
+  result: string
+
+nodes:
+  work:
+    kind: agent
+    model: smart
+    prompt: Go.
+    tools: [breaks]
+    budget:
+      tokens: 1000
+`
+	breaks := tools.Tool{
+		Name:       "breaks",
+		Parameters: map[string]any{"type": "object", "properties": map[string]any{}},
+		Surface:    func(map[string]any) string { return "breaks" },
+		Handler: func(context.Context, map[string]any) (engine.Writes, error) {
+			return nil, errors.New("the disk is on fire")
+		},
+	}
+	model := &scriptedModel{replies: []string{
+		asksFor(50, call("c1", "breaks", `{}`)),
+		finishes("never reached", 10),
+	}}
+	rec := &spyRecorder{}
+	r := newRunnerWith(t, model.start(t), mustRuleSet(t, nil, nil, []string{"breaks"}), rec, breaks)
+	e := newExecutor(t, def, r, engine.NewMemoryCheckpointer())
+	if _, err := e.Start(context.Background(), "broken-1", nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	if _, err := e.Run(context.Background(), "broken-1"); err == nil {
+		t.Fatal("Run succeeded, want the node to fail on a tool that failed")
+	} else if !strings.Contains(err.Error(), "the disk is on fire") {
+		t.Errorf("error = %v, want the tool's own failure", err)
+	}
+	if spans := rec.all(); len(spans) != 1 {
+		t.Errorf("recorded %d spans, want 1: an allowed call is traced whether or not its handler worked", len(spans))
+	}
+	if got := len(model.requests()); got != 1 {
+		t.Errorf("the model was called %d times, want 1: a failed tool is not reported back for another try", got)
+	}
+}
