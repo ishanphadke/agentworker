@@ -33,10 +33,10 @@ func TestRunDispatch(t *testing.T) {
 			wantStderr: `unknown command "bogus"`,
 		},
 		{
-			name:       "init not implemented",
-			args:       []string{"init"},
-			wantCode:   1,
-			wantStderr: "agentworker init: not implemented yet",
+			name:       "init takes no positional arguments",
+			args:       []string{"init", "--home", t.TempDir(), "extra"},
+			wantCode:   2,
+			wantStderr: "usage: agentworker init",
 		},
 		{
 			name:       "chat not implemented",
