@@ -15,25 +15,45 @@ package memory
 // its branch on success or discarding it on failure, is the composition
 // root's job and no tool's.
 //
-// Origin.Seq is deliberately zero on every tool write. The engine's step
-// and span numbers never reach a tool handler (engine.ThreadID is the
-// only call context the engine exposes), and deriving a sequence from
-// anything that moves, like the run branch's commit count, would hand a
-// crash replay a different key than the original write and defeat the
-// idempotency the key exists for. With Seq constant the record id
-// degrades to hash(thread, 0, content): replaying the same content in
-// the same thread is structurally the same row and no-ops, which is the
-// contract. The one behavior given up is that a thread can never hold
-// two live records with byte-identical content, and the supersession
-// model treats those as one belief anyway. Per-call trace linkage is not
-// lost, it just lives outside the key: every update_memory call records
-// an observability span under the same thread id, and the Dolt commit
-// carries the thread and a timestamp.
+// Origin.Seq is the caller's, and zero unless the call supplies one. The
+// engine's step and span numbers never reach a tool handler
+// (engine.ThreadID is the only call context the engine exposes), and
+// deriving a sequence from anything that moves, like the run branch's
+// commit count, would hand a crash replay a different key than the
+// original write and defeat the idempotency the key exists for. So the
+// sequence arrives the way content does, as an argument resolved from a
+// channel: a replay resolves it from the same restored state and
+// re-derives the same key, because the value is checkpointed run state
+// rather than a fact about when the write ran.
+//
+// That is the precondition on the argument. seq has to be a function of
+// the write's position in the run. A graph's own loop cursor is one. A
+// clock, a retry count, or anything the graph does not checkpoint is
+// not, and passing one of those buys record separation at the price of
+// the crash story.
+//
+// Supplying nothing leaves the id at hash(thread, 0, content), which is
+// what every tool write was before the argument existed: replaying the
+// same content in the same thread is structurally the same row and
+// no-ops, which is the contract. What a constant sequence costs is that
+// a thread cannot hold two live records with byte-identical content. The
+// supersession model treats those as one belief, which is right for an
+// agent asserting the same thing twice and wrong for a pipeline writing
+// one record per chunk of a document, where a repeated boilerplate
+// clause then loses every repeat but the first (agentworker-1q5). That
+// pipeline passes seq, and identical extractions at two positions stay
+// two records.
+//
+// Per-call trace linkage is not in the key either way: every
+// update_memory call records an observability span under the same thread
+// id, and the Dolt commit carries the thread, the sequence and a
+// timestamp.
 
 import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
@@ -259,6 +279,13 @@ func ReadMemoryTool(search Searcher) tools.Tool {
 // a later commit on the branch: a commit whose state carries the write,
 // not necessarily the one that introduced it.
 //
+// A record write takes an optional seq, this write's position in the
+// run, which joins the thread and the content in the record's
+// idempotency key. Absent it is zero, which is what every write was
+// before. The header of this file carries what a caller has to hold true
+// of the value it passes, and why a run that writes many records from
+// one thread has to pass one.
+//
 // embed is optional, and it is what joins the model layer's embeddings
 // client to the vector tier. Wired, a record write stores the record's
 // vector on the same branch, so the record is findable by SearchVector
@@ -267,6 +294,15 @@ func ReadMemoryTool(search Searcher) tools.Tool {
 // is why nil is a composition choice rather than a defect. Blocks are
 // never embedded: the vector tier indexes records, and the intro tier is
 // read whole.
+//
+// Wiring an embedder over a store whose embedding index was never
+// established is a composition mistake, not a degradation mode, and
+// writeRecord refuses every record write with ErrNoEmbeddingIndex rather
+// than writing one. The refusal is per-write because this constructor
+// has neither a context to read the store with nor an error to return,
+// so the check cannot happen here. A composition root that wants to fail
+// at startup asks the store itself, the way cmd/agentworker does before
+// building the embedder it passes.
 func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 	return tools.Tool{
 		Name:        toolUpdateMemory,
@@ -278,6 +314,10 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 				"tier":    map[string]any{"type": "string", "enum": []any{tierBlock, tierRecord}},
 				"label":   map[string]any{"type": "string", "description": "The block's label. Blocks only."},
 				"content": map[string]any{"type": "string", "description": "What to store."},
+				"seq": map[string]any{
+					"type":        "integer",
+					"description": "This write's position in the run, defaulting to 0. Two writes of identical content in one run need different positions to stay two records.",
+				},
 				"supersedes": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string"},
@@ -299,6 +339,10 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 			label := stringArg(args, "label")
 			content := stringArg(args, "content")
 			supersedes, err := stringsArg(args, "supersedes")
+			if err != nil {
+				return nil, err
+			}
+			seq, err := intArg(args, "seq")
 			if err != nil {
 				return nil, err
 			}
@@ -341,7 +385,7 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 				return nil, err
 			}
 
-			id, res, err := write(ctx, run, Origin{Thread: thread})
+			id, res, err := write(ctx, run, Origin{Thread: thread, Seq: seq})
 			if err != nil {
 				return nil, err
 			}
@@ -372,6 +416,15 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 
 // writeRecord performs update_memory's record write: the record, and its
 // embedding when an embedder is wired.
+//
+// The precondition, when embed is non-nil, is that the store has an
+// embedding index: the vector tier's identity, established once by
+// EnsureEmbeddingIndex, is what PutRecordEmbedding writes against. An
+// embedder wired over a store that has none is a composition mistake
+// that no write can recover from, so it is checked here, on the branch
+// being written, before anything is committed. Checking it after the
+// record write is what agentworker-4kd was: the call failed every time
+// and left a bare record on the run branch each time it did.
 //
 // The vector is computed before the record is written, and a failure at
 // either step fails the whole call rather than degrading to a
@@ -409,6 +462,9 @@ func writeRecord(ctx context.Context, s *Store, embed Embedder, run Run, o Origi
 	if embed == nil {
 		return s.PutRecord(ctx, run, o, content, supersedes...)
 	}
+	if err := s.requireEmbeddingIndex(ctx, run.Branch); err != nil {
+		return "", WriteResult{}, err
+	}
 	vec, err := embed.Embed(ctx, content)
 	if err != nil {
 		return "", WriteResult{}, fmt.Errorf("embedding the record: %w", err)
@@ -425,6 +481,26 @@ func writeRecord(ctx context.Context, s *Store, embed Embedder, run Run, o Origi
 		res = stored
 	}
 	return id, res, nil
+}
+
+// requireEmbeddingIndex fails with ErrNoEmbeddingIndex unless ref
+// carries an embedding index identity. It reads the identity where
+// PutRecordEmbedding reads it, on the branch being written, because a
+// crashed migration can leave one branch stamped and another not, and
+// the branch the write lands on is the one whose answer decides that
+// write. Only writeRecord's precondition needs it, so it lives here
+// beside that caller for the reason headCommit does.
+func (s *Store) requireEmbeddingIndex(ctx context.Context, ref string) error {
+	return s.withRef(ctx, ref, func(conn *sql.Conn) error {
+		_, ok, err := readEmbeddingIndex(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNoEmbeddingIndex
+		}
+		return nil
+	})
 }
 
 // headCommit returns the commit hash at ref's head. It lives here rather
@@ -450,6 +526,50 @@ func (s *Store) headCommit(ctx context.Context, ref string) (string, error) {
 func stringArg(args map[string]any, key string) string {
 	s, _ := args[key].(string)
 	return s
+}
+
+// intArg reads args[key] as a position: a whole number of zero or more,
+// with absence meaning zero.
+//
+// One number reaches a handler in more than one shape: an integer
+// channel holds an int, and the same value read back through a JSON
+// checkpoint or handed over by a model's tool call is a float64. The
+// three accepted here are the ones the engine's own arithmetic accepts,
+// so a position means the same thing on both sides of the call.
+//
+// A fractional, negative or oversized value is an error rather than
+// something rounded or wrapped, because this number goes into a record's
+// identity and a silently adjusted key is one nobody can reproduce.
+func intArg(args map[string]any, key string) (int, error) {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return 0, nil
+	}
+	var n int
+	switch t := v.(type) {
+	case int:
+		n = t
+	case int64:
+		n = int(t)
+	case float64:
+		if t != math.Trunc(t) {
+			return 0, fmt.Errorf("argument %s: want a whole number, got %v", key, t)
+		}
+		// The ceiling is exclusive because math.MaxInt rounds up on its
+		// way to a float64, so an inclusive bound would admit one value
+		// no int can hold. internal/functions' argInt bounds the same
+		// conversion the same way.
+		if t < 0 || t >= math.MaxInt {
+			return 0, fmt.Errorf("argument %s: want a position from 0 up, got %v", key, t)
+		}
+		n = int(t)
+	default:
+		return 0, fmt.Errorf("argument %s: want an integer position, got %T", key, v)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("argument %s: want a position from 0 up, got %d", key, n)
+	}
+	return n, nil
 }
 
 // stringsArg reads args[key] as a list of strings. Channels type lists as
