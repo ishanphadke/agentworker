@@ -139,6 +139,28 @@ func (e *Executor) branchPoint(ctx context.Context, threadID string, at int, act
 	if err != nil {
 		return nil, err
 	}
+	// An unstamped checkpoint is refused rather than allowed, which is
+	// where this parts company with checkDefinition over the same field.
+	//
+	// checkDefinition guards a resume: that thread was already going to run
+	// under the graph in hand, a person is waiting on it, and letting an
+	// unknown fingerprint pass is a concession to runs in flight across the
+	// upgrade that stamped them. None of that holds here. The caller of a
+	// fork or a rewind chooses the checkpoint and the graph both, nobody is
+	// waiting, and the remedy costs nothing: run the thread once under the
+	// definition that wrote it, which stamps it, then branch from it.
+	//
+	// The asymmetry that decides it is what happens on the way out. save
+	// stamps the branch with this graph's name and fingerprint, so allowing
+	// an unknown one would not merely run it here, it would convert "nobody
+	// knows what wrote this" into a positive claim that this graph did, and
+	// a rewind writing in place would lock the graph that really wrote it
+	// out of its own thread. That is a door that only opens one way, and no
+	// resume ever opens it.
+	if c.Fingerprint == "" {
+		return nil, fmt.Errorf("cannot %s thread %q at checkpoint %d: it was written before a checkpoint recorded which graph wrote it, so nothing here can say whether %q is that definition, and branching would record that it is. Run the thread under the definition that wrote it first, which stamps it, then %s it",
+			act, threadID, at, e.Graph.Name, act)
+	}
 	if ofAnotherGraph(c, e.Graph.Fingerprint()) {
 		return nil, fmt.Errorf("cannot %s thread %q at checkpoint %d, which graph %q wrote under a definition other than the one in hand: continuing it here would run it against nodes the run was never given, so run it under the definition that wrote it or start a new run under this one",
 			act, threadID, at, c.GraphName)

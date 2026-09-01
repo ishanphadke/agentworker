@@ -437,12 +437,17 @@ func TestForkAndRewindRefuseAnotherDefinitionsCheckpoint(t *testing.T) {
 	}
 }
 
-// A checkpoint written before the fingerprint existed has none, and that
-// is unknown rather than another's, the reading ofAnotherGraph gives the
-// field everywhere. Refusing it would strand every thread saved before the
-// upgrade, about which nothing is known to be wrong, and the branch is
-// stamped with the live definition, so from there the guard holds.
-func TestForkAndRewindAcceptACheckpointWithNoFingerprint(t *testing.T) {
+// A checkpoint written before checkpoints recorded their graph is refused
+// by both, which is where this parts company with checkDefinition over the
+// same field.
+//
+// Allowing it would not merely run another graph's steps here. save stamps
+// the branch with the graph in hand, so it would convert "nobody knows what
+// wrote this" into a record saying this graph did, and a rewind writing in
+// place would lock the graph that really wrote it out of its own thread.
+// The remedy costs nothing and no one is waiting: run the thread under the
+// definition that wrote it, which stamps it, then branch.
+func TestForkAndRewindRefuseACheckpointWithNoFingerprint(t *testing.T) {
 	ctx := context.Background()
 	e, cp := newExec(t, linearGraph, logRunner())
 
@@ -456,19 +461,77 @@ func TestForkAndRewindAcceptACheckpointWithNoFingerprint(t *testing.T) {
 		t.Fatalf("seeding a checkpoint written before the fingerprint existed: %v", err)
 	}
 
-	forked, err := e.Fork(ctx, "t1", seeded.Seq, "t2")
-	if err != nil {
-		t.Fatalf("Fork refused a checkpoint with no fingerprint: %v", err)
+	if _, err := e.Fork(ctx, "t1", seeded.Seq, "t2"); err == nil {
+		t.Error("Fork accepted a checkpoint with no fingerprint, want it refused")
 	}
-	if forked.Fingerprint != e.Graph.Fingerprint() {
-		t.Errorf("the fork carries fingerprint %q, want the live definition's %s", forked.Fingerprint, e.Graph.Fingerprint())
+	if _, err := cp.Latest(ctx, "t2"); err == nil {
+		t.Error("the refused fork wrote a checkpoint to t2, want nothing written")
 	}
-	rewound, err := e.Rewind(ctx, "t1", seeded.Seq)
-	if err != nil {
-		t.Fatalf("Rewind refused a checkpoint with no fingerprint: %v", err)
+
+	if _, err := e.Rewind(ctx, "t1", seeded.Seq); err == nil {
+		t.Error("Rewind accepted a checkpoint with no fingerprint, want it refused")
 	}
-	if rewound.Fingerprint != e.Graph.Fingerprint() {
-		t.Errorf("the rewound head carries fingerprint %q, want the live definition's %s", rewound.Fingerprint, e.Graph.Fingerprint())
+	if got, err := cp.List(ctx, "t1"); err != nil {
+		t.Fatalf("List: %v", err)
+	} else if len(got) != 1 {
+		t.Errorf("the refused rewind appended to t1: %d checkpoints, want the 1 it had", len(got))
+	}
+}
+
+// The refusal above is not pedantry. Without it an unrelated definition
+// takes over an unstamped thread: it forks the checkpoint, runs its own
+// nodes against state it never produced, and the branch it writes claims
+// the thread as its own.
+func TestForkRefusesToTakeOverAnUnstampedThread(t *testing.T) {
+	const reporter = `
+version: v1
+name: reporter
+entry: act
+state: { log: { type: array, reducer: append } }
+nodes:
+  act: { kind: function, fn: noop }
+edges: {}
+`
+	const destroyer = `
+version: v1
+name: destroyer
+entry: act
+state: { log: { type: array, reducer: append } }
+nodes:
+  act: { kind: tool, tool: risky }
+edges: {}
+`
+	ctx := context.Background()
+	wrote := mustGraph(t, reporter)
+	other := mustGraph(t, destroyer)
+	if wrote.Fingerprint() == other.Fingerprint() {
+		t.Fatal("the two definitions share a fingerprint, so this test proves nothing")
+	}
+
+	cp := NewMemoryCheckpointer()
+	if _, err := cp.Save(ctx, &Checkpoint{
+		ThreadID: "victim", Status: StatusRunning, Node: "act",
+		Next: []string{"act"}, GraphName: wrote.Name,
+	}); err != nil {
+		t.Fatalf("seeding the unstamped checkpoint: %v", err)
+	}
+
+	var ran []string
+	e := &Executor{Graph: other, Checkpointer: cp, Runner: parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			ran = append(ran, n.ID)
+			return Result{}, nil
+		},
+	}}
+
+	if _, err := e.Fork(ctx, "victim", 0, "stolen"); err == nil {
+		t.Error("a definition that did not write the checkpoint forked it, want it refused")
+	}
+	if len(ran) != 0 {
+		t.Errorf("the other definition ran %v against a thread it did not write", ran)
+	}
+	if _, err := cp.Latest(ctx, "stolen"); err == nil {
+		t.Error("the refused fork left a checkpoint claiming the thread")
 	}
 }
 
