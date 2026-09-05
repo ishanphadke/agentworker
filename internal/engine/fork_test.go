@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -621,5 +622,172 @@ edges:
 
 	if _, err := e.Approve(ctx, "t1", askSeq, "done", nil); err == nil {
 		t.Error("an answer for the rewound-past checkpoint was accepted, want it refused as stale")
+	}
+}
+
+// flakyGraph is the shape the retry budget exists for: a node whose error
+// route leads back to itself, so a failure is retried until the run-scoped
+// ceiling is spent rather than for ever.
+const flakyGraph = `
+version: v1
+name: flaky
+entry: work
+nodes:
+  work:
+    kind: tool
+    tool: web_fetch
+    routes: [ok]
+    retry: { per_entry: 1, max_entries: 2 }
+  done: { kind: function, fn: noop }
+edges:
+  work:
+    ok: done
+    error: work
+`
+
+// spentRun drives a thread until its node has used every attempt the
+// ceiling allows, and returns the executor, the store, and the checkpoint
+// that still has the node queued with the budget gone. That checkpoint is
+// what a fork or a rewind branches from, and it is the only shape where
+// carrying Attempts changes anything: the node has to be in Next and its
+// count non-zero at once.
+func spentRun(t *testing.T) (*Executor, *MemoryCheckpointer, *Checkpoint) {
+	t.Helper()
+	ctx := context.Background()
+
+	r := newRunner().on("work", scripted{err: errors.New("dependency down")})
+	e, cp := newExec(t, flakyGraph, r)
+	e.MaxSteps = 6
+
+	if _, err := e.Run(ctx, "t1"); err == nil {
+		t.Fatal("want the run to spend its retry budget and fail")
+	}
+	if got := r.count("work"); got != 2 {
+		t.Fatalf("work ran %d times, want the 2 its ceiling allows", got)
+	}
+
+	all, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	for _, c := range all {
+		if len(c.Next) == 1 && c.Next[0] == "work" && c.Attempts["work"] >= 2 {
+			return e, cp, c
+		}
+	}
+	t.Fatal("no checkpoint queues work with its budget spent, so this test proves nothing")
+	return nil, nil, nil
+}
+
+// A fork opens a thread of its own, so the retry budget starts over. The
+// step being forked is one the run could not get past, and a fork that
+// inherited the spent budget could not run the node it was taken to retry.
+func TestForkStartsWithAFreshRetryBudget(t *testing.T) {
+	ctx := context.Background()
+	e, cp, spent := spentRun(t)
+
+	healthy := newRunner().on("work", scripted{res: Result{Route: "ok"}})
+	branch := &Executor{Graph: e.Graph, Runner: healthy, Checkpointer: cp, MaxSteps: 6}
+
+	forked, err := branch.Fork(ctx, "t1", spent.Seq, "t2")
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if n := forked.Attempts["work"]; n != 0 {
+		t.Errorf("the fork carries %d spent attempts for work, want a budget of its own", n)
+	}
+	if len(forked.Next) != 1 || forked.Next[0] != "work" {
+		t.Fatalf("the fork resumes at %v, want work, so this test proves nothing", forked.Next)
+	}
+
+	final, err := branch.Run(ctx, "t2")
+	if err != nil {
+		t.Fatalf("the fork failed with the dependency healthy: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("the fork ended %v, want succeeded", final.Status)
+	}
+	if got := healthy.count("work"); got != 1 {
+		t.Errorf("work ran %d times in the fork, want once: the node the fork was taken to retry has to run", got)
+	}
+
+	// The source keeps its own account of what it spent.
+	source, err := cp.Get(ctx, "t1", spent.Seq)
+	if err != nil {
+		t.Fatalf("Get of the source step: %v", err)
+	}
+	if source.Attempts["work"] != spent.Attempts["work"] {
+		t.Errorf("the source step now reads %v attempts, want the %v it spent", source.Attempts, spent.Attempts)
+	}
+}
+
+// A rewind stays in the thread, so the budget it has spent comes with it.
+// The steps it left behind are kept and BuildReport counts them, so the
+// run's account of itself and its retry budget have to agree about what it
+// has already tried. Fork is the operation that starts both over.
+func TestRewindKeepsTheRetryBudgetTheRunHasSpent(t *testing.T) {
+	ctx := context.Background()
+	e, cp, spent := spentRun(t)
+
+	rewound, err := e.Rewind(ctx, "t1", spent.Seq)
+	if err != nil {
+		t.Fatalf("Rewind: %v", err)
+	}
+	if n := rewound.Attempts["work"]; n != spent.Attempts["work"] {
+		t.Errorf("the rewound head carries %d attempts for work, want the %d the run has spent", n, spent.Attempts["work"])
+	}
+
+	// The consequence, asserted where whoever hits it will look for it:
+	// the node is still out of attempts, so a rewind is not the way to
+	// give it another go even with the dependency healthy. A fork is.
+	healthy := newRunner().on("work", scripted{res: Result{Route: "ok"}})
+	same := &Executor{Graph: e.Graph, Runner: healthy, Checkpointer: cp, MaxSteps: 6}
+	if _, err := same.Run(ctx, "t1"); err == nil {
+		t.Error("the rewound run got past a node whose budget the run had spent, want the ceiling to hold")
+	}
+	if got := healthy.count("work"); got != 0 {
+		t.Errorf("work ran %d times after the rewind, want none: the budget is the run's and this run has spent it", got)
+	}
+}
+
+// The other half of the same decision, since a copy that resets one map
+// invites resetting the rest. Settled, Fired and Abandoned say where the
+// run stands rather than what it spent getting there, so a fork carries
+// them: dropping them would run an any-mode join a second time, or hold
+// the fork waiting on a predecessor that has already gone elsewhere.
+func TestForkCarriesThePositionalBookkeepingItDoesNotReset(t *testing.T) {
+	ctx := context.Background()
+	e, cp := newExec(t, flakyGraph, newRunner())
+
+	from, err := cp.Save(ctx, &Checkpoint{
+		ThreadID:    "t1",
+		Status:      StatusRunning,
+		Next:        []string{"work"},
+		Attempts:    map[string]int{"work": 2},
+		Settled:     map[string][]string{"collate": {"a"}},
+		Fired:       map[string]bool{"notify": true},
+		Abandoned:   map[string]bool{"review": true},
+		GraphName:   e.Graph.Name,
+		Fingerprint: e.Graph.Fingerprint(),
+	})
+	if err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	forked, err := e.Fork(ctx, "t1", from.Seq, "t2")
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if len(forked.Attempts) != 0 {
+		t.Errorf("the fork carries Attempts %v, want a budget of its own", forked.Attempts)
+	}
+	if !reflect.DeepEqual(forked.Settled, from.Settled) {
+		t.Errorf("the fork carries Settled %v, want the source's %v: a join that has an arrival still has it", forked.Settled, from.Settled)
+	}
+	if !reflect.DeepEqual(forked.Fired, from.Fired) {
+		t.Errorf("the fork carries Fired %v, want the source's %v: a join that has run must not run again", forked.Fired, from.Fired)
+	}
+	if !reflect.DeepEqual(forked.Abandoned, from.Abandoned) {
+		t.Errorf("the fork carries Abandoned %v, want the source's %v: a join that can no longer fire still cannot", forked.Abandoned, from.Abandoned)
 	}
 }

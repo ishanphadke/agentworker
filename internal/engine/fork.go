@@ -24,21 +24,38 @@ import (
 // retention already assumes when it keeps the last checkpoint of a
 // successful run so the thread can still be continued or forked.
 //
-// The copy is verbatim apart from its thread id and its timestamp, so a
-// fork of a parked thread is parked too, on the same node, carrying the
-// same ParkPayload and ParkSurface. That is not a courtesy. A Runner is
-// required to keep nothing about a call in flight in memory, so the
-// payload on the checkpoint is the only thing that can finish that call
-// (see Runner and Answer.Payload), and a fork that dropped it would be an
-// ask Pending lists and Approve cannot resolve. From there the two threads
-// are separate questions, since checkStale keys an answer by ThreadID and
-// Seq and the store numbers the fork from its own thread.
+// The copy is verbatim apart from its thread id, its timestamp and its
+// retry budget, so a fork of a parked thread is parked too, on the same
+// node, carrying the same ParkPayload and ParkSurface. That is not a
+// courtesy. A Runner is required to keep nothing about a call in flight
+// in memory, so the payload on the checkpoint is the only thing that can
+// finish that call (see Runner and Answer.Payload), and a fork that
+// dropped it would be an ask Pending lists and Approve cannot resolve.
+// From there the two threads are separate questions, since checkStale
+// keys an answer by ThreadID and Seq and the store numbers the fork from
+// its own thread.
 //
 // A fork of a terminal checkpoint is terminal too. Next is empty on one,
 // and neither the checkpoint nor the graph says which node a finished run
 // would take up again, so picking one would be the engine inventing a
 // resume point rather than continuing a run. What the fork carries is the
 // state the run ended with, under an id of its own.
+//
+// The retry budget starts over, which is where the copy stops being
+// verbatim. Attempts counts the failed runs of each node in one run, and
+// a fork is a run of its own: its own thread, its own sequence numbers,
+// its own report, and its own retention decision at the end of it. The
+// step a fork is taken from is usually one the source could not get past,
+// so a fork that inherited the spent budget could not run the node it was
+// taken to retry, which is what continuing a run a second time is for.
+// Rewind is the other way round and says why on itself.
+//
+// Settled, Fired and Abandoned are carried, because they say where the
+// run stands rather than what it spent getting there: which predecessors
+// of a wait-mode join have arrived, which any-mode joins have already
+// fired, and which joins can no longer fire at all. Dropping those would
+// run a join twice or hold the fork waiting on a branch that has already
+// gone elsewhere, which is a different run from the one being forked.
 func (e *Executor) Fork(ctx context.Context, threadID string, at int, into string) (*Checkpoint, error) {
 	if e.Graph == nil || e.Checkpointer == nil {
 		return nil, errors.New("fork needs a graph and a checkpointer")
@@ -68,6 +85,9 @@ func (e *Executor) Fork(ctx context.Context, threadID string, at int, into strin
 
 	out := from.Clone()
 	out.ThreadID = into
+	// A budget of its own, for the reason above. Empty rather than nil,
+	// which is what seed hands a run starting from the entry node.
+	out.Attempts = map[string]int{}
 	// Cleared so the store stamps when the fork was taken. A store only
 	// fills this in when it is unset, so carrying the source's time would
 	// date the new thread's first step to whenever the step it copied ran,
@@ -98,6 +118,20 @@ func (e *Executor) Fork(ctx context.Context, threadID string, at int, into strin
 // Fork gives. Rewinding to a step that is not the thread's newest is the
 // ordinary case, and rewinding to the newest is allowed and writes a copy
 // of it.
+//
+// The retry budget comes with it, where a fork's starts over. A rewind
+// stays in the thread: the steps it leaves behind are kept, BuildReport
+// counts them, and the run's account of itself therefore includes the
+// failures it has already paid for. Attempts is that same account, and
+// the ceiling it enforces is documented as surviving an error route
+// leading back to a node, which a rewind is the manual form of. A rewind
+// that reset it would let one run spend an unbounded number of attempts
+// while its report still said the ceiling held.
+//
+// The cost is that a rewind past a node whose budget is spent does not
+// give that node another go: the run fails on it again, having called
+// nothing. Someone who wants a clean budget wants a fork, which gives the
+// branch a thread and a report of its own to go with it.
 func (e *Executor) Rewind(ctx context.Context, threadID string, at int) (*Checkpoint, error) {
 	if e.Graph == nil || e.Checkpointer == nil {
 		return nil, errors.New("rewind needs a graph and a checkpointer")
