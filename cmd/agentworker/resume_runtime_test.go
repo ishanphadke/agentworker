@@ -472,3 +472,51 @@ func TestAgentResumeRefusesAChangedChannelReducer(t *testing.T) {
 		t.Errorf("sum = %#v, want 5 unchanged", sum)
 	}
 }
+
+// Memory still takes both halves, but the pairing is judged after the
+// merge: a resume naming only the directory is complete when the thread
+// recorded the group, which is the ordinary way to point a resumed run at
+// a store that moved.
+func TestAgentResumeMemoryFlagsPairAcrossTheMerge(t *testing.T) {
+	home := t.TempDir()
+	memDir := t.TempDir()
+	path := write(t, "memresume.yaml", memResumeDef)
+
+	code, stdout, stderr := runCLI(t, home,
+		append(memoryArgs(memDir, "pair-1", "learned after the gate"), path)...)
+	if code != exitParked {
+		t.Fatalf("setup run exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+
+	code, stdout, stderr = resumeCLI(t, home, "--memory-dir", memDir, path, "pair-1", "keep")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0: the group should have been inherited\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if line := optionLine(t, stdout, "--memory-dir"); !strings.Contains(line, "from the command line") {
+		t.Errorf("--memory-dir is not reported as passed: %q", line)
+	}
+	if line := optionLine(t, stdout, "--memory-group"); !strings.Contains(line, "from the thread") {
+		t.Errorf("--memory-group is not reported as inherited: %q", line)
+	}
+}
+
+// The other half of that pairing: a directory with no group on either side
+// configures nothing, and is a usage error rather than a run with memory
+// half wired.
+func TestAgentResumeMemoryDirWithoutAGroupIsAUsageError(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "shout.yaml", shoutDef)
+
+	code, stdout, stderr := runCLI(t, home, "--thread", "pair-2", "--set", `parts=["ok"]`, path)
+	if code != exitParked {
+		t.Fatalf("setup run exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+
+	code, stdout, stderr = resumeCLI(t, home, "--memory-dir", t.TempDir(), path, "pair-2", "approve")
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2 (usage)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "--memory-dir") || !strings.Contains(stderr, "--memory-group") {
+		t.Errorf("stderr does not name both memory flags:\n%s", stderr)
+	}
+}
