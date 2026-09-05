@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -732,5 +733,111 @@ func TestSystemPromptSpanDoesNotCarryTheCredential(t *testing.T) {
 		if strings.Contains(rendered, testSecret) {
 			t.Errorf("a span carries the credential: %s", rendered)
 		}
+	}
+}
+
+// TestRunRefusesAnOversizedResponseWithoutSpendingARepair proves both
+// halves of the response cap. The caller gets a *ResponseLimitError
+// rather than half an answer, and the repair loop never sees it: a
+// truncated body would have arrived as malformed JSON, which is exactly
+// what repair.go re-prompts for, so it would have spent the node's
+// attempts on a defect no re-prompt can fix.
+func TestRunRefusesAnOversizedResponseWithoutSpendingARepair(t *testing.T) {
+	srv, fs := newFakeServer(t, `{"risk_level":"medium","risks":["`+strings.Repeat("x", 4096)+`"]}`)
+	r := &Runner{BaseURL: srv.URL, MaxResponseBytes: 1024}
+
+	if _, err := r.Run(context.Background(), assessNode(), nil); err == nil {
+		t.Fatal("Run succeeded on a response over the limit, want it to fail")
+	} else {
+		var limitErr *ResponseLimitError
+		if !errors.As(err, &limitErr) {
+			t.Fatalf("err = %v (%T), want a *ResponseLimitError", err, err)
+		}
+		if limitErr.Limit != 1024 {
+			t.Errorf("ResponseLimitError.Limit = %d, want 1024", limitErr.Limit)
+		}
+		if limitErr.Path != chatPath {
+			t.Errorf("ResponseLimitError.Path = %q, want %q", limitErr.Path, chatPath)
+		}
+	}
+	if fs.calls != 1 {
+		t.Errorf("server saw %d calls, want 1: an oversized body must not be repaired", fs.calls)
+	}
+}
+
+// The boundary, both sides of it. A body of exactly the limit is a body
+// that fits, and the byte after it is what proves there was more.
+func TestAResponseExactlyAtTheLimitIsRead(t *testing.T) {
+	body := []byte(`{"choices":[{"message":{"content":"{\"risk_level\":\"medium\",\"risks\":[]}"}}]}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(body)
+	}))
+	defer srv.Close()
+
+	exact := int64(len(body))
+	r := &Runner{BaseURL: srv.URL, MaxResponseBytes: exact}
+	if _, err := r.Run(context.Background(), assessNode(), nil); err != nil {
+		t.Errorf("Run refused a body of exactly %d bytes at a limit of %d: %v", exact, exact, err)
+	}
+
+	r = &Runner{BaseURL: srv.URL, MaxResponseBytes: exact - 1}
+	if _, err := r.Run(context.Background(), assessNode(), nil); err == nil {
+		t.Errorf("Run read %d bytes at a limit of %d", exact, exact-1)
+	}
+}
+
+// A request that cannot be built is not one to pay for. The node fails
+// before the model is called and before the app-wide prompt is read, so
+// there is no span claiming a read on the way to a call that never
+// happened.
+func TestRunRefusesAnOversizedChannelBeforeCallingTheModel(t *testing.T) {
+	srv, fs := newFakeServer(t, `{"risk_level":"medium","risks":[]}`)
+	src := &stubPrompt{prompt: "be careful"}
+	rec := &spyRecorder{}
+	r := &Runner{BaseURL: srv.URL, MaxInputChars: 500, SystemPrompt: src, Recorder: rec}
+
+	s := stateWith(t, []engine.Channel{{Name: "contract", Type: engine.TypeString}},
+		engine.Writes{"contract": strings.Repeat("clause ", 200)})
+	n := assessNode()
+	n.Model.Inputs = map[string]string{"document": "contract"}
+
+	_, err := r.Run(context.Background(), n, s)
+	if err == nil {
+		t.Fatal("Run succeeded on a channel over the limit, want it to fail")
+	}
+	var limitErr *InputLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("err = %v (%T), want an *InputLimitError", err, err)
+	}
+	if limitErr.Input != "document" {
+		t.Errorf("InputLimitError.Input = %q, want the node's name for the channel", limitErr.Input)
+	}
+	if !strings.Contains(err.Error(), `"assess"`) {
+		t.Errorf("err = %v, want it to name the node", err)
+	}
+	if fs.calls != 0 {
+		t.Errorf("server saw %d calls, want 0", fs.calls)
+	}
+	if src.reads != 0 {
+		t.Errorf("the app-wide prompt was read %d times, want 0", src.reads)
+	}
+	if spans := rec.recorded(); len(spans) != 0 {
+		t.Errorf("recorded %d spans, want 0: nothing was read and nothing was called", len(spans))
+	}
+}
+
+// The zero value of each client is the configured one, so a caller that
+// sets neither field still has both limits.
+func TestTheDefaultLimitsApplyWhenUnset(t *testing.T) {
+	r := &Runner{}
+	if got := r.maxResponseBytes(); got != DefaultMaxResponseBytes {
+		t.Errorf("Runner.maxResponseBytes() = %d, want %d", got, DefaultMaxResponseBytes)
+	}
+	if got := r.maxInputChars(); got != DefaultMaxInputChars {
+		t.Errorf("Runner.maxInputChars() = %d, want %d", got, DefaultMaxInputChars)
+	}
+	if got := (&Embedder{}).maxResponseBytes(); got != DefaultMaxResponseBytes {
+		t.Errorf("Embedder.maxResponseBytes() = %d, want %d", got, DefaultMaxResponseBytes)
 	}
 }

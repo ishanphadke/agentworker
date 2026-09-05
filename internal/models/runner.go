@@ -28,6 +28,10 @@ const DefaultBaseURL = "http://localhost:11434/v1"
 // loop when RepairAttempts is unset.
 const DefaultRepairAttempts = 2
 
+// chatPath is the one endpoint a chat completion is sent to, under
+// whatever base URL a client was given.
+const chatPath = "/chat/completions"
+
 // DefaultRequestTimeout bounds one round trip when HTTPClient is unset.
 // http.DefaultClient has none, and nothing else on the model path carries a
 // clock: a node's retry ceiling counts failures rather than seconds, and
@@ -42,6 +46,55 @@ const DefaultRequestTimeout = 5 * time.Minute
 // defaultHTTPClient is shared, matching http.DefaultClient's own reuse of
 // one connection pool across callers.
 var defaultHTTPClient = &http.Client{Timeout: DefaultRequestTimeout}
+
+// DefaultMaxResponseBytes bounds one response body when MaxResponseBytes
+// is unset. Without it the server decides how much memory this process
+// uses, and a model server is exactly the kind of thing that is remote,
+// third-party and occasionally broken.
+//
+// The number is generous on purpose, because refusing a real answer is
+// worse than reading a large one. A chat completion is bounded by the
+// model's output limit, and even a million tokens of prose is about four
+// megabytes. The expensive shape is an embeddings batch: 256 inputs at
+// 3072 dimensions, each float printed as roughly twenty characters of
+// JSON, is about sixteen megabytes. Thirty-two clears both with room
+// left, and still turns an endless body into an error in a few seconds
+// rather than an allocation that ends the process.
+const DefaultMaxResponseBytes = 32 << 20
+
+// ResponseLimitError reports a response body over the client's limit. It
+// names the path rather than the whole URL, which keeps a base URL out of
+// an error for the reasons scrubURL gives.
+//
+// Nothing partial comes back with it. A truncated body would parse as
+// malformed JSON, and malformed JSON is what repair.go re-prompts for, so
+// half an answer would spend the node's repair attempts on a defect no
+// re-prompt can fix. resolve returns a protocol-level error straight
+// through instead, which is what this is.
+type ResponseLimitError struct {
+	Path  string
+	Limit int64
+}
+
+func (e *ResponseLimitError) Error() string {
+	return fmt.Sprintf("the response from %s is over the %d byte limit", e.Path, e.Limit)
+}
+
+// readCapped reads a response body, refusing one larger than limit.
+//
+// It reads one byte past the limit so that a body exactly at the limit is
+// accepted and the byte after it is what proves there was more, which is
+// the only way to tell a full read from a truncated one.
+func readCapped(body io.Reader, limit int64, path string) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, &ResponseLimitError{Path: path, Limit: limit}
+	}
+	return b, nil
+}
 
 // APIKeyEnv is the environment variable CredentialFromEnv reads. Three
 // other places could have held the key and none of them should, which is
@@ -71,6 +124,11 @@ const APIKeyEnv = "AGENTWORKER_MODEL_API_KEY"
 // one identically, and telling those two apart is most of what a person
 // reads a debug line for.
 const credentialPlaceholder = "[redacted]"
+
+// urlRedacted stands in for a query value in a redacted URL. It is not
+// credentialPlaceholder because a query string is percent-encoded on the
+// way out, and brackets come back as %5B and %5D.
+const urlRedacted = "redacted"
 
 // Credential is the secret a client sends as its Authorization header.
 //
@@ -181,11 +239,11 @@ func redactURL(raw string) string {
 	if err != nil {
 		// Unparseable and carrying a query: keep the part that cannot
 		// hold a parameter and drop the rest rather than guess.
-		return raw[:i] + "?" + credentialPlaceholder
+		return raw[:i] + "?" + urlRedacted
 	}
 	q := u.Query()
 	for name := range q {
-		q[name] = []string{credentialPlaceholder}
+		q[name] = []string{urlRedacted}
 	}
 	u.RawQuery = q.Encode()
 	return u.Redacted()
@@ -247,6 +305,16 @@ type Runner struct {
 	// header. The zero value sends no header, which is the
 	// unauthenticated local endpoint. See Credential.
 	APIKey Credential
+
+	// MaxResponseBytes bounds one response body. Unset (<= 0) defaults to
+	// DefaultMaxResponseBytes. A body over it fails with a
+	// *ResponseLimitError and no repair attempt is spent on it.
+	MaxResponseBytes int64
+
+	// MaxInputChars bounds the values message a node's inputs render to,
+	// in characters. Unset (<= 0) defaults to DefaultMaxInputChars. See
+	// inputs.go.
+	MaxInputChars int
 }
 
 var (
@@ -288,6 +356,20 @@ func (r *Runner) httpClient() *http.Client {
 		return defaultHTTPClient
 	}
 	return r.HTTPClient
+}
+
+func (r *Runner) maxResponseBytes() int64 {
+	if r.MaxResponseBytes <= 0 {
+		return DefaultMaxResponseBytes
+	}
+	return r.MaxResponseBytes
+}
+
+func (r *Runner) maxInputChars() int {
+	if r.MaxInputChars <= 0 {
+		return DefaultMaxInputChars
+	}
+	return r.MaxInputChars
 }
 
 func (r *Runner) repairAttempts() int {
@@ -342,12 +424,20 @@ func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engi
 		return engine.Result{}, fmt.Errorf("models: %w", err)
 	}
 
+	// Before the prompt read, because a node whose values will not fit
+	// has no request to make and should not leave a span saying it read
+	// installation-wide instructions on the way to not making one.
+	values, err := renderInputs(inputs, r.maxInputChars())
+	if err != nil {
+		return engine.Result{}, fmt.Errorf("models: node %q: %w", n.ID, err)
+	}
+
 	system, err := r.systemPrompt(ctx)
 	if err != nil {
 		return engine.Result{}, fmt.Errorf("models: node %q: %w", n.ID, err)
 	}
 
-	messages := withSystemPrompt(system, initialMessages(n.Model.Prompt, inputs))
+	messages := withSystemPrompt(system, initialMessages(n.Model.Prompt, values))
 	model, _ := r.Aliases.Resolve(n.Model.Model)
 	writes, route, err := resolve(ctx, r.send, model, schema, n.Model.Outputs, routeProp, n.Routes, messages, r.repairAttempts())
 	if err != nil {
@@ -458,7 +548,7 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 		return completion{}, fmt.Errorf("encoding request: %w", err)
 	}
 
-	url := strings.TrimRight(r.baseURL(), "/") + "/chat/completions"
+	url := strings.TrimRight(r.baseURL(), "/") + chatPath
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return completion{}, fmt.Errorf("building request: %w", err)
@@ -472,7 +562,7 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readCapped(resp.Body, r.maxResponseBytes(), chatPath)
 	if err != nil {
 		return completion{}, fmt.Errorf("reading response: %w", err)
 	}

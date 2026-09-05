@@ -2,8 +2,10 @@ package models
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 )
@@ -183,9 +185,16 @@ func TestRenderValuePassesAStringThrough(t *testing.T) {
 func TestRenderInputsOrdersNamesTheSameEveryTime(t *testing.T) {
 	inputs := map[string]any{"zeta": "z", "alpha": "a", "mid": "m"}
 
-	first := renderInputs(inputs)
+	first, err := renderInputs(inputs, DefaultMaxInputChars)
+	if err != nil {
+		t.Fatalf("renderInputs: %v", err)
+	}
 	for range 20 {
-		if got := renderInputs(inputs); got != first {
+		got, err := renderInputs(inputs, DefaultMaxInputChars)
+		if err != nil {
+			t.Fatalf("renderInputs: %v", err)
+		}
+		if got != first {
 			t.Fatalf("renderInputs is not stable:\n%q\nthen\n%q", first, got)
 		}
 	}
@@ -251,5 +260,104 @@ func TestResolveInputsReportsMissingStateRatherThanPanicking(t *testing.T) {
 	_, err := resolveInputs(n, nil)
 	if err == nil || !strings.Contains(err.Error(), "no state") {
 		t.Errorf("err = %v, want it to say there was no state to read", err)
+	}
+}
+
+// A channel is the part of a prompt that arrives from somewhere else and
+// grows on its own, so it is the part with a limit. Over it, the values
+// message is refused whole rather than shortened: see InputLimitError for
+// why truncating is the worse of the two.
+func TestRenderInputsRefusesAValuesMessageOverTheLimit(t *testing.T) {
+	inputs := map[string]any{"document": strings.Repeat("clause ", 100)}
+
+	got, err := renderInputs(inputs, 200)
+	if err == nil {
+		t.Fatalf("renderInputs returned %d characters, want it to refuse", len(got))
+	}
+	if got != "" {
+		t.Errorf("renderInputs returned %q alongside its error, want nothing: a partial prompt is the outcome this refuses", got)
+	}
+	var limitErr *InputLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("err = %v (%T), want an *InputLimitError", err, err)
+	}
+	if limitErr.Input != "document" {
+		t.Errorf("InputLimitError.Input = %q, want the input that took it over", limitErr.Input)
+	}
+	if limitErr.Limit != 200 {
+		t.Errorf("InputLimitError.Limit = %d, want 200", limitErr.Limit)
+	}
+	if limitErr.Size <= limitErr.Limit {
+		t.Errorf("InputLimitError.Size = %d, want it over the limit of %d", limitErr.Size, limitErr.Limit)
+	}
+}
+
+// The name in the error is the input that crossed the line, and sorted
+// names make that the same input every time for the same state.
+func TestRenderInputsNamesTheInputThatCrossedTheLimit(t *testing.T) {
+	inputs := map[string]any{
+		"alpha": strings.Repeat("a", 100),
+		"zeta":  strings.Repeat("z", 100),
+	}
+	for range 10 {
+		_, err := renderInputs(inputs, 200)
+		var limitErr *InputLimitError
+		if !errors.As(err, &limitErr) {
+			t.Fatalf("err = %v, want an *InputLimitError", err)
+		}
+		if limitErr.Input != "zeta" {
+			t.Fatalf("InputLimitError.Input = %q, want zeta: alpha sorts first and fits, so zeta is what crosses", limitErr.Input)
+		}
+	}
+}
+
+// The boundary itself, both sides of it, so the limit is a limit rather
+// than an approximation.
+func TestRenderInputsAcceptsAMessageExactlyAtTheLimit(t *testing.T) {
+	inputs := map[string]any{"document": "a lease"}
+
+	rendered, err := renderInputs(inputs, DefaultMaxInputChars)
+	if err != nil {
+		t.Fatalf("renderInputs: %v", err)
+	}
+	exact := utf8.RuneCountInString(rendered)
+
+	if _, err := renderInputs(inputs, exact); err != nil {
+		t.Errorf("renderInputs refused a message of exactly %d characters at a limit of %d: %v", exact, exact, err)
+	}
+	if _, err := renderInputs(inputs, exact-1); err == nil {
+		t.Errorf("renderInputs accepted %d characters at a limit of %d", exact, exact-1)
+	}
+}
+
+// Characters, not bytes, which is the unit internal/memory counts a block
+// in and the only one a person can reason about. A value of multibyte
+// runes that fits in characters must not be refused for its byte count.
+func TestRenderInputsCountsCharactersNotBytes(t *testing.T) {
+	const runes = 100
+	inputs := map[string]any{"document": strings.Repeat("\u00e9", runes)}
+
+	rendered, err := renderInputs(inputs, DefaultMaxInputChars)
+	if err != nil {
+		t.Fatalf("renderInputs: %v", err)
+	}
+	chars := utf8.RuneCountInString(rendered)
+	if len(rendered) <= chars {
+		t.Fatalf("the fixture is not multibyte: %d bytes for %d characters", len(rendered), chars)
+	}
+	if _, err := renderInputs(inputs, chars); err != nil {
+		t.Errorf("renderInputs refused %d characters at a limit of %d, counting bytes: %v", chars, chars, err)
+	}
+}
+
+// A node that names no inputs renders nothing, which is what makes
+// initialMessages send the prompt alone.
+func TestRenderInputsWithNoInputsRendersNothing(t *testing.T) {
+	rendered, err := renderInputs(nil, DefaultMaxInputChars)
+	if err != nil {
+		t.Fatalf("renderInputs: %v", err)
+	}
+	if rendered != "" {
+		t.Errorf("renderInputs(nil) = %q, want empty", rendered)
 	}
 }

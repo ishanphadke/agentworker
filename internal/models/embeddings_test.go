@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -362,5 +363,34 @@ func TestEmbedErrorsDoNotCarryTheCredential(t *testing.T) {
 		if strings.Contains(err.Error(), testSecret) {
 			t.Errorf("%s: error carries the credential: %v", name, err)
 		}
+	}
+}
+
+// The embeddings path reads the larger of the two answers this package
+// handles, so its cap is the one most likely to be met by a real batch
+// rather than a hostile server. Over it, nothing partial comes back: a
+// half-read vector array would decode as a dimension mismatch and be
+// reported as a server that disagrees with itself.
+func TestEmbedRefusesAnOversizedResponse(t *testing.T) {
+	vec := make([]float32, 200)
+	for i := range vec {
+		vec[i] = float32(i) / 7
+	}
+	srv, _ := newEmbedServer(t, "embed", map[string][]float32{"hello": vec})
+	e := &Embedder{BaseURL: srv.URL, MaxResponseBytes: 256}
+
+	_, err := e.Embed(context.Background(), "embed", "hello")
+	if err == nil {
+		t.Fatal("Embed succeeded on a response over the limit, want it to fail")
+	}
+	var limitErr *ResponseLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("err = %v (%T), want a *ResponseLimitError", err, err)
+	}
+	if limitErr.Path != embeddingsPath {
+		t.Errorf("ResponseLimitError.Path = %q, want %q", limitErr.Path, embeddingsPath)
+	}
+	if limitErr.Limit != 256 {
+		t.Errorf("ResponseLimitError.Limit = %d, want 256", limitErr.Limit)
 	}
 }

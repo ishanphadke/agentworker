@@ -5,17 +5,28 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// probeResponseLimit bounds every body the probe reads. It is far below
+// DefaultMaxResponseBytes because the probe's requests are fixed and
+// small: a route label, a couple of tool calls, one short vector, or a
+// model list. A megabyte of any of those is a server this has no reason
+// to keep reading.
+const probeResponseLimit = 1 << 20
 
 // ProbeVersion names the fixed probe this file runs. A cache of its
 // verdicts is reusable only by the version that wrote it: a changed
 // corpus is a changed measurement, and a verdict from an older one would
 // claim something the current probe never asked.
 const ProbeVersion = 1
+
+// tagsPath is Ollama's own model list, which is not part of the
+// OpenAI-compatible surface and so sits under the API root rather than
+// under the base URL.
+const tagsPath = "/api/tags"
 
 // OllamaModel is one entry in Ollama's own model list (GET /api/tags): the
 // name a request uses, the digest that changes when the model is
@@ -46,7 +57,7 @@ func ListOllama(ctx context.Context, client *http.Client, baseURL string) ([]Oll
 	if client == nil {
 		client = defaultHTTPClient
 	}
-	url := OllamaRoot(baseURL) + "/api/tags"
+	url := OllamaRoot(baseURL) + tagsPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("building request: %w", err)
@@ -62,7 +73,11 @@ func ListOllama(ctx context.Context, client *http.Client, baseURL string) ([]Oll
 	var body struct {
 		Models []OllamaModel `json:"models"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+	raw, err := readCapped(resp.Body, probeResponseLimit, tagsPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, fmt.Errorf("GET %s: not Ollama's model list: %w", redactURL(url), err)
 	}
 	return body.Models, nil
@@ -469,7 +484,10 @@ func (p *Prober) post(ctx context.Context, path string, body any) (int, []byte, 
 		return 0, nil, fmt.Errorf("sending request: %w", scrubURL(err))
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// A body over the limit is an error rather than a truncated read.
+	// Truncating would report a broken server as a model that answered
+	// badly, which is a verdict about the model that nothing measured.
+	raw, err := readCapped(resp.Body, probeResponseLimit, path)
 	if err != nil {
 		return 0, nil, fmt.Errorf("reading response: %w", err)
 	}

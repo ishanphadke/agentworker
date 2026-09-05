@@ -142,7 +142,7 @@ func call(t *testing.T, r *Runner, req chatRequest) completion {
 // this mechanism, so it is the thing worth asserting.
 func TestBuildToolRequestOffersEachToolAsAFunction(t *testing.T) {
 	specs := sampleTools()
-	req := buildToolRequest("smart", initialMessages("what is the weather in Paris?", nil), permissions.RuleSet{}, specs)
+	req := buildToolRequest("smart", initialMessages("what is the weather in Paris?", ""), permissions.RuleSet{}, specs)
 
 	if got, want := toolNames(req.Tools), []string{"get_weather", "send_email", "shell"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("tools = %v, want %v", got, want)
@@ -166,7 +166,7 @@ func TestBuildToolRequestOffersEachToolAsAFunction(t *testing.T) {
 // 2. A tool with no arguments still carries a schema, because a provider
 // with none to constrain against may invent arguments for it.
 func TestBuildToolRequestSendsASchemaForAToolWithNoArguments(t *testing.T) {
-	req := buildToolRequest("smart", initialMessages("what time is it?", nil), permissions.RuleSet{}, []ToolSpec{{Name: "now"}})
+	req := buildToolRequest("smart", initialMessages("what time is it?", ""), permissions.RuleSet{}, []ToolSpec{{Name: "now"}})
 
 	if len(req.Tools) != 1 {
 		t.Fatalf("tools = %v, want one entry", toolNames(req.Tools))
@@ -191,7 +191,7 @@ func TestBuildToolRequestSendsASchemaForAToolWithNoArguments(t *testing.T) {
 // 3. No tools means no tools array at all. An empty one is a thing some
 // servers reject, and it says something different from saying nothing.
 func TestBuildToolRequestOmitsTheArrayWhenThereAreNoTools(t *testing.T) {
-	body, err := json.Marshal(buildToolRequest("smart", initialMessages("hello", nil), permissions.RuleSet{}, nil))
+	body, err := json.Marshal(buildToolRequest("smart", initialMessages("hello", ""), permissions.RuleSet{}, nil))
 	if err != nil {
 		t.Fatalf("marshalling: %v", err)
 	}
@@ -203,7 +203,7 @@ func TestBuildToolRequestOmitsTheArrayWhenThereAreNoTools(t *testing.T) {
 // 4. agentworker-2je: a bare deny hides its tool from the model, and a
 // scoped deny hides nothing.
 func TestBuildToolRequestHidesABareDeniedToolAndKeepsAScopedOne(t *testing.T) {
-	req := buildToolRequest("smart", initialMessages("email alice about the outage", nil),
+	req := buildToolRequest("smart", initialMessages("email alice about the outage", ""),
 		rules(t, "send_email", "shell(rm *)"), sampleTools())
 
 	got := toolNames(req.Tools)
@@ -215,7 +215,7 @@ func TestBuildToolRequestHidesABareDeniedToolAndKeepsAScopedOne(t *testing.T) {
 // 5. Every tool hidden is the same as no tools: the array is omitted
 // rather than sent empty.
 func TestBuildToolRequestOmitsTheArrayWhenEveryToolIsHidden(t *testing.T) {
-	req := buildToolRequest("smart", initialMessages("do something", nil),
+	req := buildToolRequest("smart", initialMessages("do something", ""),
 		rules(t, "get_weather", "send_email", "shell"), sampleTools())
 
 	if req.Tools != nil {
@@ -227,7 +227,7 @@ func TestBuildToolRequestOmitsTheArrayWhenEveryToolIsHidden(t *testing.T) {
 // actually sends never names a bare-denied tool.
 func TestCompleteNeverSendsABareDeniedTool(t *testing.T) {
 	r, ts := newToolServer(t, `{"choices":[{"message":{"content":"I cannot do that."}}]}`)
-	req := buildToolRequest("smart", initialMessages("email alice about the outage", nil),
+	req := buildToolRequest("smart", initialMessages("email alice about the outage", ""),
 		rules(t, "send_email"), sampleTools())
 	call(t, r, req)
 
@@ -248,7 +248,7 @@ func TestCompleteParsesAToolCall(t *testing.T) {
 	r, _ := newToolServer(t, `{"choices":[{"message":{"content":"","tool_calls":[
 		{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}
 	]}}]}`)
-	c := call(t, r, buildToolRequest("smart", initialMessages("weather in Paris?", nil), permissions.RuleSet{}, sampleTools()))
+	c := call(t, r, buildToolRequest("smart", initialMessages("weather in Paris?", ""), permissions.RuleSet{}, sampleTools()))
 
 	if len(c.toolCalls) != 1 {
 		t.Fatalf("toolCalls = %+v, want one", c.toolCalls)
@@ -269,7 +269,7 @@ func TestCompleteParsesArgumentsSentAsAnObject(t *testing.T) {
 	r, _ := newToolServer(t, `{"choices":[{"message":{"tool_calls":[
 		{"id":"call_9","function":{"name":"get_weather","arguments":{"city":"Tokyo"}}}
 	]}}]}`)
-	c := call(t, r, buildToolRequest("smart", initialMessages("is it raining in Tokyo?", nil), permissions.RuleSet{}, sampleTools()))
+	c := call(t, r, buildToolRequest("smart", initialMessages("is it raining in Tokyo?", ""), permissions.RuleSet{}, sampleTools()))
 
 	if len(c.toolCalls) != 1 {
 		t.Fatalf("toolCalls = %+v, want one", c.toolCalls)
@@ -286,7 +286,7 @@ func TestCompleteReadsEveryToolCallInATurn(t *testing.T) {
 		{"id":"a","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}},
 		{"id":"b","function":{"name":"get_weather","arguments":"{\"city\":\"Denver\"}"}}
 	]}}]}`)
-	c := call(t, r, buildToolRequest("smart", initialMessages("weather in Paris and Denver?", nil), permissions.RuleSet{}, sampleTools()))
+	c := call(t, r, buildToolRequest("smart", initialMessages("weather in Paris and Denver?", ""), permissions.RuleSet{}, sampleTools()))
 
 	if len(c.toolCalls) != 2 {
 		t.Fatalf("toolCalls = %+v, want two", c.toolCalls)
@@ -322,7 +322,7 @@ func TestCompleteRejectsUnreadableToolCalls(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, _ := newToolServer(t, tc.response)
-			_, err := r.complete(context.Background(), buildToolRequest("smart", initialMessages("go", nil), permissions.RuleSet{}, sampleTools()))
+			_, err := r.complete(context.Background(), buildToolRequest("smart", initialMessages("go", ""), permissions.RuleSet{}, sampleTools()))
 			if err == nil {
 				t.Fatalf("complete succeeded on %s", tc.name)
 			}
@@ -339,7 +339,7 @@ func TestCompleteParsesACallWithNoArguments(t *testing.T) {
 	for _, arguments := range []string{`""`, `"{}"`, `{}`, `null`} {
 		t.Run(arguments, func(t *testing.T) {
 			r, _ := newToolServer(t, `{"choices":[{"message":{"tool_calls":[{"id":"call_1","function":{"name":"now","arguments":`+arguments+`}}]}}]}`)
-			c := call(t, r, buildToolRequest("smart", initialMessages("what time is it?", nil), permissions.RuleSet{}, []ToolSpec{{Name: "now"}}))
+			c := call(t, r, buildToolRequest("smart", initialMessages("what time is it?", ""), permissions.RuleSet{}, []ToolSpec{{Name: "now"}}))
 
 			if len(c.toolCalls) != 1 {
 				t.Fatalf("toolCalls = %+v, want one", c.toolCalls)
@@ -357,7 +357,7 @@ func TestCompleteParsesACallWithNoArguments(t *testing.T) {
 // protocol failure it was.
 func TestCompleteStillRejectsAnAnswerWithNeitherTextNorACall(t *testing.T) {
 	r, _ := newToolServer(t, `{"choices":[{"message":{"content":""}}]}`)
-	_, err := r.complete(context.Background(), buildToolRequest("smart", initialMessages("go", nil), permissions.RuleSet{}, sampleTools()))
+	_, err := r.complete(context.Background(), buildToolRequest("smart", initialMessages("go", ""), permissions.RuleSet{}, sampleTools()))
 	if err == nil {
 		t.Fatal("complete succeeded on a response with no content and no tool calls")
 	}

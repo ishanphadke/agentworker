@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 )
+
+// embeddingsPath is the one endpoint an embeddings call is sent to,
+// under whatever base URL a client was given.
+const embeddingsPath = "/embeddings"
 
 // Embedder is the embeddings side of the provider layer: one call to POST
 // /v1/embeddings on the same OpenAI-compatible surface Runner speaks,
@@ -43,6 +46,12 @@ type Embedder struct {
 	// APIKey is the credential this client sends as its Authorization
 	// header. The zero value sends no header. See Credential.
 	APIKey Credential
+
+	// MaxResponseBytes bounds one response body. Unset (<= 0) defaults to
+	// DefaultMaxResponseBytes, whose doc comment sizes itself on a batch
+	// of embeddings because that is the larger of the two answers this
+	// package reads.
+	MaxResponseBytes int64
 }
 
 // NewEmbedder returns an Embedder pointed at baseURL, or DefaultBaseURL
@@ -56,6 +65,13 @@ func (e *Embedder) baseURL() string {
 		return DefaultBaseURL
 	}
 	return e.BaseURL
+}
+
+func (e *Embedder) maxResponseBytes() int64 {
+	if e.MaxResponseBytes <= 0 {
+		return DefaultMaxResponseBytes
+	}
+	return e.MaxResponseBytes
 }
 
 func (e *Embedder) httpClient() *http.Client {
@@ -145,7 +161,7 @@ func (e *Embedder) embed(ctx context.Context, model string, input any, count int
 		return EmbedResult{}, fmt.Errorf("models: embeddings: encoding request: %w", err)
 	}
 
-	url := strings.TrimRight(e.baseURL(), "/") + "/embeddings"
+	url := strings.TrimRight(e.baseURL(), "/") + embeddingsPath
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return EmbedResult{}, fmt.Errorf("models: embeddings: building request: %w", err)
@@ -159,7 +175,7 @@ func (e *Embedder) embed(ctx context.Context, model string, input any, count int
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readCapped(resp.Body, e.maxResponseBytes(), embeddingsPath)
 	if err != nil {
 		return EmbedResult{}, fmt.Errorf("models: embeddings: reading response: %w", err)
 	}

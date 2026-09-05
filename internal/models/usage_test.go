@@ -27,7 +27,7 @@ func TestCompleteReportsTheUsageTheServerSent(t *testing.T) {
 	srv := bodyServer(t, `{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}`)
 	r := &Runner{BaseURL: srv.URL}
 
-	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("hi", nil), nil))
+	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("hi", ""), nil))
 	if err != nil {
 		t.Fatalf("complete: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestCompleteReportsNilUsageWhenTheServerCountsNothing(t *testing.T) {
 			srv := bodyServer(t, tt.body)
 			r := &Runner{BaseURL: srv.URL}
 
-			c, err := r.complete(context.Background(), buildRequest("m", initialMessages("hi", nil), nil))
+			c, err := r.complete(context.Background(), buildRequest("m", initialMessages("hi", ""), nil))
 			if err != nil {
 				t.Fatalf("complete: %v", err)
 			}
@@ -78,7 +78,7 @@ func TestCompleteKeepsAUsageWithSomeZeros(t *testing.T) {
 	srv := bodyServer(t, `{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":0,"completion_tokens":3,"total_tokens":3}}`)
 	r := &Runner{BaseURL: srv.URL}
 
-	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("hi", nil), nil))
+	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("hi", ""), nil))
 	if err != nil {
 		t.Fatalf("complete: %v", err)
 	}

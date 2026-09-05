@@ -3,6 +3,8 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -381,5 +383,51 @@ func TestListOllamaRedactsTheURLQuery(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), testSecret) {
 		t.Errorf("error carries the key from the URL query: %v", err)
+	}
+}
+
+// The probe holds a tighter bound than the general one, because every
+// answer it reads is a fixed short shape. Over it the probe errors rather
+// than truncating: a truncated body would decode as a malformed envelope
+// and be reported as a model that answered badly, which is a verdict
+// about the model that nothing measured.
+func TestProbeRefusesAnOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":"%s"}}]}`, strings.Repeat("x", probeResponseLimit))
+	}))
+	defer srv.Close()
+
+	p := &Prober{BaseURL: srv.URL}
+	if _, err := p.Probe(context.Background(), "probe"); err == nil {
+		t.Fatal("Probe succeeded on a response over the limit, want it to fail")
+	} else {
+		var limitErr *ResponseLimitError
+		if !errors.As(err, &limitErr) {
+			t.Fatalf("err = %v (%T), want a *ResponseLimitError", err, err)
+		}
+		if limitErr.Limit != probeResponseLimit {
+			t.Errorf("ResponseLimitError.Limit = %d, want %d", limitErr.Limit, probeResponseLimit)
+		}
+	}
+}
+
+// ListOllama reads the same bound. It used to decode through a limited
+// reader, which reported an over-long list as a server that is not Ollama
+// rather than as a list too big to read.
+func TestListOllamaRefusesAnOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"models":[{"name":"%s"}]}`, strings.Repeat("m", probeResponseLimit))
+	}))
+	defer srv.Close()
+
+	_, err := ListOllama(context.Background(), srv.Client(), srv.URL)
+	var limitErr *ResponseLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("err = %v (%T), want a *ResponseLimitError", err, err)
+	}
+	if limitErr.Path != tagsPath {
+		t.Errorf("ResponseLimitError.Path = %q, want %q", limitErr.Path, tagsPath)
 	}
 }
