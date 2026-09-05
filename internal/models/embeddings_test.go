@@ -19,14 +19,15 @@ import (
 // path: nothing in this file has been verified against a real embedding
 // model.
 type embedServer struct {
-	mu        sync.Mutex
-	vectors   map[string][]float32 // vector per known input text
-	model     string               // model name the built response reports
-	status    int                  // http status; 0 means 200
-	rawBody   string               // when set, sent verbatim in place of a built envelope
-	calls     int
-	lastModel string
-	lastInput any // the request's decoded input field: a string or a []any
+	mu         sync.Mutex
+	vectors    map[string][]float32 // vector per known input text
+	model      string               // model name the built response reports
+	status     int                  // http status; 0 means 200
+	rawBody    string               // when set, sent verbatim in place of a built envelope
+	calls      int
+	lastModel  string
+	lastInput  any         // the request's decoded input field: a string or a []any
+	lastHeader http.Header // the header that arrived, kept whole so absence is provable
 }
 
 func newEmbedServer(t *testing.T, model string, vectors map[string][]float32) (*httptest.Server, *embedServer) {
@@ -50,6 +51,7 @@ func newEmbedServer(t *testing.T, model string, vectors map[string][]float32) (*
 		es.calls++
 		es.lastModel = req.Model
 		es.lastInput = req.Input
+		es.lastHeader = r.Header.Clone()
 
 		if es.status != 0 {
 			w.WriteHeader(es.status)
@@ -301,5 +303,64 @@ func TestEmbedTimesOutAgainstAStalledServer(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Errorf("server saw %d calls, want exactly 1", got)
+	}
+}
+
+// TestEmbedderSendsTheCredentialAsABearerToken proves the embeddings path
+// authenticates too. It is a separate client with a separate field, so a
+// test on the chat path says nothing about it.
+func TestEmbedderSendsTheCredentialAsABearerToken(t *testing.T) {
+	srv, es := newEmbedServer(t, "nomic-embed-text", map[string][]float32{"hello": {0.1, 0.2}})
+	e := &Embedder{BaseURL: srv.URL, APIKey: NewCredential(testSecret)}
+
+	if _, err := e.Embed(context.Background(), "nomic-embed-text", "hello"); err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if got, want := es.lastHeader.Get("Authorization"), "Bearer "+testSecret; got != want {
+		t.Errorf("Authorization = %q, want %q", got, want)
+	}
+}
+
+// TestEmbedderSendsNoAuthorizationHeaderWithoutACredential keeps the
+// local default on the request it already sent.
+func TestEmbedderSendsNoAuthorizationHeaderWithoutACredential(t *testing.T) {
+	srv, es := newEmbedServer(t, "nomic-embed-text", map[string][]float32{"hello": {0.1, 0.2}})
+	e := &Embedder{BaseURL: srv.URL}
+
+	if _, err := e.Embed(context.Background(), "nomic-embed-text", "hello"); err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if got := es.lastHeader.Values("Authorization"); len(got) != 0 {
+		t.Errorf("Authorization = %q, want the header absent", got)
+	}
+}
+
+// TestEmbedErrorsDoNotCarryTheCredential is the embeddings half of
+// TestErrorsDoNotCarryTheCredential: the memory layer's indexer calls
+// this on every write, so its errors reach a user often.
+func TestEmbedErrorsDoNotCarryTheCredential(t *testing.T) {
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":{"message":"invalid api key","type":"auth"}}`)
+	}))
+	defer refusing.Close()
+
+	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	goneURL := gone.URL
+	gone.Close()
+
+	cases := map[string]*Embedder{
+		"unauthorized":      {BaseURL: refusing.URL, APIKey: NewCredential(testSecret)},
+		"transport failure": {BaseURL: goneURL, APIKey: NewCredential(testSecret)},
+		"key in the query":  {BaseURL: goneURL + "/v1?api-key=" + testSecret},
+	}
+	for name, e := range cases {
+		_, err := e.Embed(context.Background(), "embed", "hello")
+		if err == nil {
+			t.Fatalf("%s: Embed succeeded, want it to fail", name)
+		}
+		if strings.Contains(err.Error(), testSecret) {
+			t.Errorf("%s: error carries the credential: %v", name, err)
+		}
 	}
 }

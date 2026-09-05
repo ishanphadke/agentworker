@@ -21,8 +21,11 @@ import (
 // n.Model.Model, so the embed alias internal/memory/README.md describes is
 // one entry in the same table rather than something each caller maps.
 //
-// Like the chat path, no Authorization header is sent: local servers do
-// not need one, and cloud key handling is tracked as agentworker-11w.
+// APIKey works exactly as Runner.APIKey does, and is a field of its own
+// rather than shared with a Runner because the two are separate clients
+// with separate base URLs: an installation embedding locally while
+// chatting with a cloud provider gives each the credential its own
+// endpoint wants, and giving neither is the local default.
 type Embedder struct {
 	// BaseURL is the OpenAI-compatible server's base, without a trailing
 	// /embeddings. Empty defaults to DefaultBaseURL.
@@ -36,6 +39,10 @@ type Embedder struct {
 	// the same table Runner reads (see Aliases). Nil sends every name as
 	// written.
 	Aliases Aliases
+
+	// APIKey is the credential this client sends as its Authorization
+	// header. The zero value sends no header. See Credential.
+	APIKey Credential
 }
 
 // NewEmbedder returns an Embedder pointed at baseURL, or DefaultBaseURL
@@ -144,10 +151,11 @@ func (e *Embedder) embed(ctx context.Context, model string, input any, count int
 		return EmbedResult{}, fmt.Errorf("models: embeddings: building request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	e.APIKey.authorize(httpReq)
 
 	resp, err := e.httpClient().Do(httpReq)
 	if err != nil {
-		return EmbedResult{}, fmt.Errorf("models: embeddings: sending request: %w", err)
+		return EmbedResult{}, fmt.Errorf("models: embeddings: sending request: %w", scrubURL(err))
 	}
 	defer resp.Body.Close()
 

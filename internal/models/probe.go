@@ -53,17 +53,17 @@ func ListOllama(ctx context.Context, client *http.Client, baseURL string) ([]Oll
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, scrubURL(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s returned status %d", url, resp.StatusCode)
+		return nil, fmt.Errorf("GET %s returned status %d", redactURL(url), resp.StatusCode)
 	}
 	var body struct {
 		Models []OllamaModel `json:"models"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
-		return nil, fmt.Errorf("GET %s: not Ollama's model list: %w", url, err)
+		return nil, fmt.Errorf("GET %s: not Ollama's model list: %w", redactURL(url), err)
 	}
 	return body.Models, nil
 }
@@ -128,6 +128,12 @@ type Prober struct {
 	// HTTPClient sends the requests. Nil defaults to a client bounded by
 	// DefaultRequestTimeout.
 	HTTPClient *http.Client
+
+	// APIKey is the credential this client sends as its Authorization
+	// header. The zero value sends no header. A probe of a metered
+	// endpoint is five paid requests per model, which is worth knowing
+	// before setting it. See Credential.
+	APIKey Credential
 }
 
 func (p *Prober) baseURL() string {
@@ -436,7 +442,7 @@ func judgeTrial(trial toolTrial, name, args string) (ok bool, why string) {
 // server was reachable a moment ago for the chat probes, so an error here
 // is the server's answer rather than its absence.
 func (p *Prober) probeEmbeddings(ctx context.Context, model string) Capability {
-	e := &Embedder{BaseURL: p.BaseURL, HTTPClient: p.HTTPClient}
+	e := &Embedder{BaseURL: p.BaseURL, HTTPClient: p.HTTPClient, APIKey: p.APIKey}
 	if _, err := e.Embed(ctx, model, "probe"); err != nil {
 		return measured(false, err.Error())
 	}
@@ -457,9 +463,10 @@ func (p *Prober) post(ctx context.Context, path string, body any) (int, []byte, 
 		return 0, nil, fmt.Errorf("building request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	p.APIKey.authorize(req)
 	resp, err := p.httpClient().Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("sending request: %w", err)
+		return 0, nil, fmt.Errorf("sending request: %w", scrubURL(err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

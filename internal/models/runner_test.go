@@ -27,6 +27,11 @@ type fakeServer struct {
 	status    []int    // http status per call; 0 means 200
 	calls     int
 	lastBody  chatRequest
+	// lastHeader is the header the server actually received, kept whole
+	// so a test can assert on the request that arrived rather than on the
+	// field a client was built with. A header that is absent is absent
+	// here too, which is what makes "sends nothing" provable.
+	lastHeader http.Header
 }
 
 func newFakeServer(t *testing.T, responses ...string) (*httptest.Server, *fakeServer) {
@@ -45,6 +50,7 @@ func newFakeServer(t *testing.T, responses ...string) (*httptest.Server, *fakeSe
 			t.Errorf("server could not decode request: %v", err)
 		}
 		fs.lastBody = req
+		fs.lastHeader = r.Header.Clone()
 
 		i := fs.calls
 		fs.calls++
@@ -516,5 +522,215 @@ func TestRunnerRunNamesTheNodeWhenARequiredFieldStaysNull(t *testing.T) {
 	}
 	if fs.calls != 2 {
 		t.Errorf("server saw %d calls, want 2 (initial + one repair): the null must reach the repair loop", fs.calls)
+	}
+}
+
+// testSecret is the string every leak test hunts for. It is distinctive
+// on purpose: a test that greps the whole formatted value for it fails on
+// any path that renders the secret, including ones nobody thought of.
+const testSecret = "sk-test-DO-NOT-LOG-9f3a2b"
+
+// TestRunnerSendsTheCredentialAsABearerToken asserts on the request that
+// arrived at the server, not on the field the client was built with: the
+// bug being closed is that nothing put the value on the wire.
+func TestRunnerSendsTheCredentialAsABearerToken(t *testing.T) {
+	srv, fs := newFakeServer(t, `{"risk_level":"medium","risks":[]}`)
+	r := &Runner{BaseURL: srv.URL, APIKey: NewCredential(testSecret)}
+
+	if _, err := r.Run(context.Background(), assessNode(), nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got, want := fs.lastHeader.Get("Authorization"), "Bearer "+testSecret; got != want {
+		t.Errorf("Authorization = %q, want %q", got, want)
+	}
+}
+
+// TestRunnerSendsNoAuthorizationHeaderWithoutACredential keeps the local
+// endpoint on exactly the request it had before: an unauthenticated
+// server should not have to ignore a header, and a client with no
+// credential has nothing to say.
+func TestRunnerSendsNoAuthorizationHeaderWithoutACredential(t *testing.T) {
+	srv, fs := newFakeServer(t, `{"risk_level":"medium","risks":[]}`)
+	r := &Runner{BaseURL: srv.URL}
+
+	if _, err := r.Run(context.Background(), assessNode(), nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := fs.lastHeader.Values("Authorization"); len(got) != 0 {
+		t.Errorf("Authorization = %q, want the header absent", got)
+	}
+}
+
+// TestCredentialNeverRendersItsSecret walks every rendering a credential
+// could reach, on the credential itself and on a Runner holding one,
+// since a debug line is far likelier to print the client than the key.
+func TestCredentialNeverRendersItsSecret(t *testing.T) {
+	c := NewCredential(testSecret)
+	r := &Runner{BaseURL: "http://example.invalid/v1", APIKey: c}
+
+	renders := map[string]string{
+		"String":         c.String(),
+		"GoString":       c.GoString(),
+		"%v":             fmt.Sprintf("%v", c),
+		"%s":             fmt.Sprintf("%s", c),
+		"%q":             fmt.Sprintf("%q", c),
+		"%#v":            fmt.Sprintf("%#v", c),
+		"%+v":            fmt.Sprintf("%+v", c),
+		"runner %v":      fmt.Sprintf("%v", r),
+		"runner %+v":     fmt.Sprintf("%+v", r),
+		"runner %#v":     fmt.Sprintf("%#v", r),
+		"runner value":   fmt.Sprintf("%+v", *r),
+		"runner deref#v": fmt.Sprintf("%#v", *r),
+	}
+
+	text, err := c.MarshalText()
+	if err != nil {
+		t.Fatalf("MarshalText: %v", err)
+	}
+	renders["MarshalText"] = string(text)
+
+	encoded, err := json.Marshal(c)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	renders["json.Marshal"] = string(encoded)
+
+	encoded, err = json.Marshal(struct {
+		Key Credential `json:"key"`
+	}{Key: c})
+	if err != nil {
+		t.Fatalf("json.Marshal of a struct field: %v", err)
+	}
+	renders["json.Marshal field"] = string(encoded)
+
+	for name, got := range renders {
+		if strings.Contains(got, testSecret) {
+			t.Errorf("%s rendered the secret: %s", name, got)
+		}
+		if !strings.Contains(got, credentialPlaceholder) {
+			t.Errorf("%s = %s, want it to say the credential is set", name, got)
+		}
+	}
+}
+
+// TestZeroCredentialRendersAsUnset keeps the redaction from claiming a
+// credential nobody set. An operator reading a debug line has to be able
+// to tell "no key configured" from "key configured", which is exactly the
+// question a 401 raises.
+func TestZeroCredentialRendersAsUnset(t *testing.T) {
+	var c Credential
+	if c.Set() {
+		t.Error("the zero Credential reports itself set")
+	}
+	if got := fmt.Sprintf("%v", c); got != "" {
+		t.Errorf("%%v of the zero Credential = %q, want empty", got)
+	}
+	if got := c.GoString(); strings.Contains(got, credentialPlaceholder) {
+		t.Errorf("GoString of the zero Credential = %q, want it to show nothing is set", got)
+	}
+}
+
+// TestCredentialFromEnv reads the one variable, and reads an unset
+// variable as no credential rather than as an empty key.
+func TestCredentialFromEnv(t *testing.T) {
+	t.Setenv(APIKeyEnv, testSecret)
+	c := CredentialFromEnv()
+	if !c.Set() {
+		t.Fatal("CredentialFromEnv found nothing with the variable set")
+	}
+	if c.secret != testSecret {
+		t.Errorf("CredentialFromEnv read %q, want the variable's value", c.String())
+	}
+
+	t.Setenv(APIKeyEnv, "")
+	if CredentialFromEnv().Set() {
+		t.Error("an empty variable is a credential, want it to be none")
+	}
+}
+
+// TestErrorsDoNotCarryTheCredential covers every failure the chat path
+// can return with a credential set. A key reaches "agent run"'s stderr
+// through an error or not at all, so the check is the whole error text
+// against the secret.
+func TestErrorsDoNotCarryTheCredential(t *testing.T) {
+	cred := NewCredential(testSecret)
+
+	// A server that answers with a refusal, the shape a bad key gets.
+	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprintf(w, `{"error":{"message":"invalid api key","type":"auth"}}`)
+	}))
+	defer refusing.Close()
+
+	// A server that is not there at all, the transport-failure shape.
+	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	goneURL := gone.URL
+	gone.Close()
+
+	cases := map[string]*Runner{
+		"unauthorized":      {BaseURL: refusing.URL, APIKey: cred},
+		"transport failure": {BaseURL: goneURL, APIKey: cred},
+	}
+	for name, r := range cases {
+		_, err := r.Run(context.Background(), assessNode(), nil)
+		if err == nil {
+			t.Fatalf("%s: Run succeeded, want it to fail", name)
+		}
+		if strings.Contains(err.Error(), testSecret) {
+			t.Errorf("%s: error carries the credential: %v", name, err)
+		}
+	}
+}
+
+// TestTransportErrorRedactsAKeyInTheBaseURLQuery covers the one place the
+// standard library does not: http.Client strips a userinfo password out
+// of the *url.Error it builds and leaves the query string alone, so a key
+// passed as a query parameter would otherwise reach stderr whole.
+func TestTransportErrorRedactsAKeyInTheBaseURLQuery(t *testing.T) {
+	gone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	goneURL := gone.URL
+	gone.Close()
+
+	r := &Runner{BaseURL: goneURL + "/v1?api-key=" + testSecret}
+	_, err := r.Run(context.Background(), assessNode(), nil)
+	if err == nil {
+		t.Fatal("Run succeeded against a closed server, want it to fail")
+	}
+	if strings.Contains(err.Error(), testSecret) {
+		t.Errorf("error carries the key from the URL query: %v", err)
+	}
+	if !strings.Contains(err.Error(), "api-key") {
+		t.Errorf("error = %v, want the parameter name kept so the URL is still readable", err)
+	}
+}
+
+// TestSystemPromptSpanDoesNotCarryTheCredential checks the only span this
+// package writes. Span has no field a credential belongs in, and this
+// fails if one ever acquires it: the whole recorded value is formatted
+// and searched.
+func TestSystemPromptSpanDoesNotCarryTheCredential(t *testing.T) {
+	srv, _ := newFakeServer(t, `{"summary":"short"}`)
+	rec := &spyRecorder{}
+	r := &Runner{
+		BaseURL:      srv.URL,
+		APIKey:       NewCredential(testSecret),
+		SystemPrompt: &stubPrompt{prompt: "be careful"},
+		Recorder:     rec,
+	}
+
+	runModelGraph(t, r, "t-credential")
+
+	spans := rec.recorded()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want 1", len(spans))
+	}
+	for _, rendered := range []string{
+		fmt.Sprintf("%v", spans[0]),
+		fmt.Sprintf("%+v", spans[0]),
+		fmt.Sprintf("%#v", spans[0]),
+	} {
+		if strings.Contains(rendered, testSecret) {
+			t.Errorf("a span carries the credential: %s", rendered)
+		}
 	}
 }

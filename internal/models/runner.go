@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -40,6 +42,154 @@ const DefaultRequestTimeout = 5 * time.Minute
 // defaultHTTPClient is shared, matching http.DefaultClient's own reuse of
 // one connection pool across callers.
 var defaultHTTPClient = &http.Client{Timeout: DefaultRequestTimeout}
+
+// APIKeyEnv is the environment variable CredentialFromEnv reads. Three
+// other places could have held the key and none of them should, which is
+// worth stating once.
+//
+// Not the definition: a graph is meant to be shared, and a shared graph
+// carrying a key is a leaked key. The same rule already keeps
+// --memory-dir and --model-url out of the YAML (cmd/agentworker/README.md).
+//
+// Not models.yaml: "agentworker init" writes that file 0600 and then
+// refuses to clobber it, so a rotated key is a hand edit whichever file
+// holds it, and both "agent run" and "agent validate" parse it with a
+// YAML decoder that quotes the offending source line back at the user on
+// a syntax error. A file whose parse failure prints its own contents is
+// not a place to keep a secret.
+//
+// Not a flag: an argument sits in the process table for the length of the
+// run and in the shell history afterwards.
+//
+// The environment is what is left, and it is the convention every other
+// client for these endpoints already follows.
+const APIKeyEnv = "AGENTWORKER_MODEL_API_KEY"
+
+// credentialPlaceholder stands in for a secret everywhere a Credential is
+// rendered. It is deliberately not the empty string: a redaction that
+// looks like an absent value would report an unset credential and a set
+// one identically, and telling those two apart is most of what a person
+// reads a debug line for.
+const credentialPlaceholder = "[redacted]"
+
+// Credential is the secret a client sends as its Authorization header.
+//
+// It is a named type rather than a string so it cannot be printed by
+// accident. String, GoString, MarshalText and MarshalJSON all report
+// credentialPlaceholder, which covers fmt's %v, %s and %#v, every text
+// encoder, and encoding/json, and covers them whether the credential is
+// printed on its own or reached as a field of a Runner somebody dumped
+// into a debug line.
+//
+// The zero value is no credential, and a client holding one sends no
+// Authorization header at all. That is the unauthenticated local server
+// DefaultBaseURL points at, and it is what every caller gets until one
+// asks for something else.
+//
+// Nothing in this package reads the environment on its own. Whoever
+// chooses the endpoint chooses the credential that travels to it, in one
+// place, because splitting those two decisions across two layers is how a
+// cloud key ends up in a local server's access log. cmd/agentworker is
+// that place and CredentialFromEnv is the one line it needs.
+type Credential struct {
+	secret string
+}
+
+// NewCredential wraps a secret. An empty secret is no credential.
+func NewCredential(secret string) Credential {
+	return Credential{secret: secret}
+}
+
+// CredentialFromEnv reads APIKeyEnv. Unset, or set to empty, is no
+// credential.
+func CredentialFromEnv() Credential {
+	return Credential{secret: os.Getenv(APIKeyEnv)}
+}
+
+// Set reports whether there is a secret to send.
+func (c Credential) Set() bool { return c.secret != "" }
+
+// String reports the placeholder, never the secret. fmt reaches this for
+// %v and %s at any depth, so a Runner printed whole is covered too.
+func (c Credential) String() string {
+	if c.secret == "" {
+		return ""
+	}
+	return credentialPlaceholder
+}
+
+// GoString covers %#v, which fmt answers from the struct's fields rather
+// than from String.
+func (c Credential) GoString() string {
+	if c.secret == "" {
+		return "models.Credential{}"
+	}
+	return "models.Credential{" + credentialPlaceholder + "}"
+}
+
+// MarshalText covers encoding.TextMarshaler, which encoding/json, the
+// YAML encoders and anything else that writes a value as text reach for.
+// There is no MarshalJSON beside it because json already falls through to
+// this one and would produce the same string twice over.
+func (c Credential) MarshalText() ([]byte, error) {
+	return []byte(c.String()), nil
+}
+
+// authorize adds the Authorization header, and adds nothing when there is
+// no credential: an unauthenticated local server still gets exactly the
+// request this package sent before credentials existed.
+//
+// Bearer is the only scheme offered, because the package speaks one
+// protocol and that protocol's scheme is Bearer (README.md). A provider
+// wanting its key in a header of another name is a provider that has left
+// the one protocol, and it belongs in the escape hatch that design rule
+// names rather than in a knob here.
+func (c Credential) authorize(req *http.Request) {
+	if c.secret == "" {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secret)
+}
+
+// scrubURL redacts the query string of the URL a transport failure names.
+//
+// http.Client builds a *url.Error around the request URL and strips the
+// userinfo password out of it, which is the only secret the standard
+// library knows to look for. A key handed to this package as a query
+// parameter on BaseURL, which some endpoints accept, would travel into
+// the error text intact and from there into "agent run"'s stderr. It is
+// not how this package wants a key supplied, and redacting it costs one
+// pass over an error nobody reads for its query string anyway.
+func scrubURL(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		uerr.URL = redactURL(uerr.URL)
+	}
+	return err
+}
+
+// redactURL replaces every query value in raw with the placeholder,
+// keeping the parameter names so the shape of the request is still
+// readable, and masks a userinfo password the same way url.URL.Redacted
+// does. A URL with no query is returned unchanged.
+func redactURL(raw string) string {
+	i := strings.IndexByte(raw, '?')
+	if i < 0 {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		// Unparseable and carrying a query: keep the part that cannot
+		// hold a parameter and drop the rest rather than guess.
+		return raw[:i] + "?" + credentialPlaceholder
+	}
+	q := u.Query()
+	for name := range q {
+		q[name] = []string{credentialPlaceholder}
+	}
+	u.RawQuery = q.Encode()
+	return u.Redacted()
+}
 
 // Runner is the engine.Runner backend for KindModel nodes. A model node
 // holds no tools, so it needs no permission check (see graph.go's
@@ -92,6 +242,11 @@ type Runner struct {
 	// Aliases maps the names definitions use to the models this machine
 	// runs, per Aliases. Nil sends every name as written.
 	Aliases Aliases
+
+	// APIKey is the credential this client sends as its Authorization
+	// header. The zero value sends no header, which is the
+	// unauthenticated local endpoint. See Credential.
+	APIKey Credential
 }
 
 var (
@@ -309,10 +464,11 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 		return completion{}, fmt.Errorf("building request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	r.APIKey.authorize(httpReq)
 
 	resp, err := r.httpClient().Do(httpReq)
 	if err != nil {
-		return completion{}, fmt.Errorf("sending request: %w", err)
+		return completion{}, fmt.Errorf("sending request: %w", scrubURL(err))
 	}
 	defer resp.Body.Close()
 
