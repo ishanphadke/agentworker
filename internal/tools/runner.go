@@ -402,6 +402,12 @@ var errToolTimeout = errors.New("the tool's timeout expired")
 // a receive nobody is left to make, which is the one leak this package can
 // actually prevent.
 //
+// A call that finishes in the same instant its deadline lands is reported
+// either way, since select picks at random between two ready cases. The
+// two readings are both true of it, so nothing here tries to prefer one:
+// a tie-break would be a branch no test can reach, and the case it covers
+// is a call that both completed and overran.
+//
 // A panic is caught and repanicked here so that a panicking Handler still
 // unwinds through its caller the way it did when it ran on this goroutine.
 // Left to panic on its own goroutine it would take the process down with
@@ -433,19 +439,10 @@ func (tr *ToolRunner) execute(ctx context.Context, tool Tool, surface string, ar
 	select {
 	case o = <-done:
 	case <-callCtx.Done():
-		// A Handler that returned in the same instant the deadline landed
-		// did its work, and calling that abandoned would throw away a
-		// result that exists. select picks at random between two ready
-		// cases, so the second look is what makes which one it picked
-		// stop mattering.
-		select {
-		case o = <-done:
-		default:
-			if errors.Is(context.Cause(callCtx), errToolTimeout) {
-				return nil, &TimeoutError{Tool: tool.Name, Surface: surface, Timeout: timeout}
-			}
-			return nil, fmt.Errorf("tool %q: %w", tool.Name, context.Cause(callCtx))
+		if errors.Is(context.Cause(callCtx), errToolTimeout) {
+			return nil, &TimeoutError{Tool: tool.Name, Surface: surface, Timeout: timeout}
 		}
+		return nil, fmt.Errorf("tool %q: %w", tool.Name, context.Cause(callCtx))
 	}
 	if o.panicked != nil {
 		panic(o.panicked)
