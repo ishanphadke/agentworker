@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 )
@@ -46,8 +47,34 @@ type Tool struct {
 	// stay unchecked, the limit engine.Contract's doc names.
 	Channels []string
 
+	// Timeout bounds one call to Handler. Zero means DefaultToolTimeout,
+	// and a negative value is a registration error.
+	//
+	// It is declared with the tool because only the tool's author knows
+	// what is reasonable for it, and because a tool is dispatched from an
+	// agent loop as well as from a graph node, so there is no node to
+	// hang it on in every case. engine.Budget says the same from its own
+	// side: a token budget only counts what a model spends generating, so
+	// time inside a hanging tool is bounded here or nowhere.
+	//
+	// There is no way to say "no timeout", unlike engine.Expiry's Never.
+	// A review step a person is expected to sit on for a week is a thing
+	// a graph author asks for on purpose; a call nothing bounds is the
+	// failure this field exists to close. A tool that genuinely runs long
+	// says how long.
+	Timeout time.Duration
+
 	Surface func(args map[string]any) string
 	Handler func(ctx context.Context, args map[string]any) (engine.Writes, error)
+}
+
+// timeout is the bound one call to t gets: its own if it declared one,
+// and the package default otherwise.
+func (t Tool) timeout() time.Duration {
+	if t.Timeout == 0 {
+		return DefaultToolTimeout
+	}
+	return t.Timeout
 }
 
 func (t Tool) validate() error {
@@ -59,6 +86,12 @@ func (t Tool) validate() error {
 	}
 	if t.Handler == nil {
 		return fmt.Errorf("tool %q has no Handler", t.Name)
+	}
+	// A negative timeout would put the deadline in the past and abandon
+	// every call before its Handler ran, which no author means. Zero is
+	// the default and is not the same thing.
+	if t.Timeout < 0 {
+		return fmt.Errorf("tool %q declares a negative timeout %s", t.Name, t.Timeout)
 	}
 	for _, c := range t.Channels {
 		if c == "" {

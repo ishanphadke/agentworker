@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/observability"
@@ -39,11 +40,49 @@ func (e *DeniedError) Error() string {
 	return fmt.Sprintf("tool %q denied: %s", e.Tool, e.Reason)
 }
 
+// DefaultToolTimeout bounds a call to a tool that declared no Tool.Timeout
+// of its own. It is the counterpart to engine.DefaultApprovalExpiry: a
+// package-level default a per-instance field overrides, so nothing is
+// unbounded merely because nobody thought about it.
+//
+// Thirty seconds is generous for every tool in this build, all of which
+// are a function call or a local read, and short enough that a hang is
+// noticed rather than sat through. A tool that legitimately runs longer
+// than this says so where it is registered, which is the point of the
+// setting being per tool.
+const DefaultToolTimeout = 30 * time.Second
+
+// TimeoutError reports that a tool call ran past its timeout and was
+// abandoned. Like DeniedError it implements error, so the call fails the
+// way any other node failure does and the executor routes it through the
+// node's error route rather than the run crashing or hanging.
+//
+// It is deliberately not a DeniedError. Permissions allowed this call:
+// the verdict was Allow, the span records Allow, and the rule that
+// allowed it is named there. Callers tell the two apart on purpose.
+// internal/agents reports a DeniedError back to the model as that call's
+// result and carries on, because a scoped deny is an invitation to pick
+// different arguments; a timeout is not, and a loop that retried one
+// would pay the timeout again for every attempt its token budget allowed.
+//
+// Abandoned is the exact word. Go cannot stop a goroutine that will not
+// return, so the Handler may still be running after this error is
+// returned. What is bounded is the run, not the goroutine: see execute.
+type TimeoutError struct {
+	Tool    string
+	Surface string
+	Timeout time.Duration
+}
+
+func (e *TimeoutError) Error() string {
+	return fmt.Sprintf("tool %q ran past its %s timeout and was abandoned", e.Tool, e.Timeout)
+}
+
 // ToolRunner is the engine.Runner backend for KindTool nodes. It is the one
 // chokepoint every native tool call passes through: build a Surface, ask
-// internal/permissions, execute only if allowed, and trace the verdict
-// through internal/observability whatever it was. See README.md for why
-// that order is fixed.
+// internal/permissions, execute only if allowed and only under the tool's
+// timeout, and trace the verdict through internal/observability whatever
+// it was. See README.md for why that order is fixed.
 //
 // A RuleSet is supplied at construction rather than looked up per call.
 // Wiring a real, agent-scoped rule set (durable configuration layered with
@@ -131,8 +170,10 @@ func NewToolRunner(tools *Registry, rules permissions.RuleSet, rec observability
 // is this with a node in front of it; an agent loop calls it directly.
 //
 // It has three outcomes, one per verdict:
-//   - Allow: the tool ran, its writes come back, and an Allow span is
-//     recorded.
+//   - Allow: the tool ran under its Tool.Timeout, its writes come back,
+//     and an Allow span is recorded. A call that ran past that timeout is
+//     abandoned and comes back as a *TimeoutError, with the Allow span
+//     recorded all the same: see execute.
 //   - Deny: the tool did not run, a Deny span is recorded, and the error
 //     is a *DeniedError the graph can route around.
 //   - Ask: the tool did not run and nothing is recorded. The *Ask is
@@ -160,7 +201,12 @@ func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *
 	decision := permissions.Evaluate(tr.Rules, permissions.ToolCall{Tool: tool.Name, Surface: surface})
 	switch decision.Verdict {
 	case permissions.VerdictAllow:
-		writes, err := tool.Handler(ctx, call.Args)
+		// The span is recorded whatever execute came back with, a call
+		// abandoned on its timeout included. The verdict is what a span
+		// records, the verdict here was Allow, and dropping the span for
+		// a call that was killed would hide from the permission advisor
+		// that this rule allows a tool that hangs.
+		writes, err := tr.execute(ctx, tool, surface, call.Args)
 		if recErr := tr.record(ctx, observability.Span{
 			SessionID: threadID,
 			Tool:      tool.Name,
@@ -171,7 +217,7 @@ func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *
 			return nil, nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("tool %q: %w", tool.Name, err)
+			return nil, nil, err
 		}
 		return writes, nil, nil
 
@@ -251,12 +297,15 @@ func (tr *ToolRunner) Finish(ctx context.Context, call Call, ask Ask, outcome ob
 		return nil, &DeniedError{Tool: tool.Name, Surface: ask.Surface, Rule: rule, Reason: "denied by the person asked"}
 	}
 
-	writes, err := tool.Handler(ctx, call.Args)
+	// An approved call runs under the same timeout an allowed one does.
+	// The wait for a person is not part of it: the deadline starts here,
+	// when the tool starts, not when the question was raised.
+	writes, err := tr.execute(ctx, tool, ask.Surface, call.Args)
 	if recErr := tr.record(ctx, span); recErr != nil {
 		return nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("tool %q: %w", tool.Name, err)
+		return nil, err
 	}
 	return writes, nil
 }
@@ -317,6 +366,94 @@ func (tr *ToolRunner) Resume(ctx context.Context, n *engine.Node, s *engine.Stat
 // chooses, so Resume never has to check again.
 func (tr *ToolRunner) AskRoutes(n *engine.Node) []string {
 	return []string{RouteApprove, RouteDeny}
+}
+
+// errToolTimeout is the cause execute attaches to the deadline it puts on
+// a call, so that when the context it handed the Handler is done, the two
+// clocks that could have stopped it are still distinguishable: this
+// timeout, or the caller cancelling the whole run.
+var errToolTimeout = errors.New("the tool's timeout expired")
+
+// execute runs one tool's Handler under a deadline and is the only place
+// in this package that calls a Handler at all. Dispatch runs an allowed
+// call through it and Finish runs an approved one, so there is one
+// mechanism rather than one per verdict, and one per handler is what
+// agentworker-023 rejected outright.
+//
+// The Handler is handed a context carrying the deadline, which is the
+// half a cooperating Handler can act on: every database and network call
+// in the standard library takes a context, so a Handler that passes its
+// own down returns by itself when the deadline lands. internal/memory's
+// tools are already written this way.
+//
+// The Handler also runs on its own goroutine, which is the half that does
+// not need the Handler's cooperation. Go's file operations take no
+// context, so os.Open on a stalled mount returns when the kernel says so
+// and not before. Selecting on the deadline beside the call means the
+// dispatching goroutine leaves on time either way, and the run continues
+// through the node's error route.
+//
+// What that buys is bounded honestly. Nothing here stops the Handler. Go
+// has no way to kill a goroutine that will not return, so an uncooperative
+// one keeps running, holding whatever it holds, until it finishes or the
+// process exits. The bound is on the run, not on the work: the call is
+// abandoned, not cancelled. The result channel is buffered so that a
+// Handler returning late can send and exit rather than blocking forever on
+// a receive nobody is left to make, which is the one leak this package can
+// actually prevent.
+//
+// A panic is caught and repanicked here so that a panicking Handler still
+// unwinds through its caller the way it did when it ran on this goroutine.
+// Left to panic on its own goroutine it would take the process down with
+// nothing able to see it. One panicking after the call was abandoned has
+// no caller left to unwind into and is dropped, which is the same trade:
+// the process survives.
+func (tr *ToolRunner) execute(ctx context.Context, tool Tool, surface string, args map[string]any) (engine.Writes, error) {
+	timeout := tool.timeout()
+	callCtx, cancel := context.WithTimeoutCause(ctx, timeout, errToolTimeout)
+	defer cancel()
+
+	type outcome struct {
+		writes   engine.Writes
+		err      error
+		panicked any
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				done <- outcome{panicked: p}
+			}
+		}()
+		writes, err := tool.Handler(callCtx, args)
+		done <- outcome{writes: writes, err: err}
+	}()
+
+	var o outcome
+	select {
+	case o = <-done:
+	case <-callCtx.Done():
+		// A Handler that returned in the same instant the deadline landed
+		// did its work, and calling that abandoned would throw away a
+		// result that exists. select picks at random between two ready
+		// cases, so the second look is what makes which one it picked
+		// stop mattering.
+		select {
+		case o = <-done:
+		default:
+			if errors.Is(context.Cause(callCtx), errToolTimeout) {
+				return nil, &TimeoutError{Tool: tool.Name, Surface: surface, Timeout: timeout}
+			}
+			return nil, fmt.Errorf("tool %q: %w", tool.Name, context.Cause(callCtx))
+		}
+	}
+	if o.panicked != nil {
+		panic(o.panicked)
+	}
+	if o.err != nil {
+		return nil, fmt.Errorf("tool %q: %w", tool.Name, o.err)
+	}
+	return o.writes, nil
 }
 
 func (tr *ToolRunner) record(ctx context.Context, span observability.Span) error {
