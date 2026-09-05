@@ -279,6 +279,10 @@ func TestSQLiteRejectsACorruptStoredValue(t *testing.T) {
 // writes became. Approve is how a person's decision reaches a parked run,
 // and Writes is the part of it that lands in state, so this is the path an
 // approved account number travels.
+//
+// Latest and List reach the answer column through separate decodes in the
+// SQLite store, and a fix applied to one of them is not a fix. They are
+// read here as one, so every case a caller writes covers both.
 func answerWrites(t *testing.T, cp Checkpointer, w Writes) Writes {
 	t.Helper()
 	ctx := context.Background()
@@ -291,14 +295,26 @@ func answerWrites(t *testing.T, cp Checkpointer, w Writes) Writes {
 	}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	got, err := cp.Latest(ctx, "t1")
+
+	latest, err := cp.Latest(ctx, "t1")
 	if err != nil {
 		t.Fatalf("Latest: %v", err)
 	}
-	if got.Answer == nil {
+	if latest.Answer == nil {
 		t.Fatal("the answer was not stored")
 	}
-	return got.Answer.Writes
+
+	listed, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Answer == nil {
+		t.Fatalf("List returned %d checkpoints, want one carrying the answer", len(listed))
+	}
+	if !reflect.DeepEqual(listed[0].Answer.Writes, latest.Answer.Writes) {
+		t.Errorf("List read the writes as %#v and Latest read them as %#v", listed[0].Answer.Writes, latest.Answer.Writes)
+	}
+	return latest.Answer.Writes
 }
 
 // The bug, as the two stores disagreeing about it. A channel value went
