@@ -837,3 +837,31 @@ func TestDocumentExtractReturnsNoBytesWhenItCannotNameTheFile(t *testing.T) {
 		}
 	}
 }
+
+// The handler re-derives the canonical name rather than taking the one
+// the surface computed, which is what keeps the two halves independent.
+// Nothing above notices if it stops, because the volume folds the
+// caller's spelling to the same file and the same bytes come back either
+// way. What does change is the name every refusal below the resolve
+// prints, so a refusal naming the caller's spelling is the visible end of
+// the handler trusting it.
+func TestDocumentExtractRefusalsNameTheStoredSpelling(t *testing.T) {
+	root, _ := documentRoot(t)
+	writeDoc(t, filepath.Join(root, "secrets", "Empty.md"), "\n\n")
+	const asked = "SECRETS/EMPTY.MD"
+	const stored = "secrets/Empty.md"
+	if !reachesTheSameBytes(t, root, stored, asked) {
+		t.Skip("this volume keeps the two spellings apart, so there is one name here and nothing to canonicalize")
+	}
+
+	_, err := extract(t, root, asked)
+	if err == nil {
+		t.Fatal("extract succeeded on an empty document, want a refusal")
+	}
+	if !strings.Contains(err.Error(), stored) {
+		t.Errorf("error is %q, want one naming %q: a refusal has to name the file, not the spelling it was asked for", err, stored)
+	}
+	if strings.Contains(err.Error(), asked) {
+		t.Errorf("error is %q, and it repeats the caller's spelling %q", err, asked)
+	}
+}
