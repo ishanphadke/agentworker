@@ -318,6 +318,7 @@ func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
 		Any    any
 		Pair   [2][]string
 		Absent []string
+		hidden string
 	}
 
 	channels := []Channel{
@@ -326,6 +327,7 @@ func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
 		{Name: "pointer", Type: TypeObject},
 		{Name: "structValue", Type: TypeObject},
 		{Name: "underJSON", Type: TypeArray},
+		{Name: "nothing", Type: TypeObject},
 	}
 	s := NewState(channels)
 	if err := s.Merge(channels, map[string]Writes{"n": {
@@ -337,8 +339,11 @@ func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
 			Any:   []any{map[string]any{"under": "original"}},
 			Pair:  [2][]string{{"original"}, {"original"}},
 		},
-		"structValue": box{Tags: []string{"original"}},
+		"structValue": box{Tags: []string{"original"}, hidden: "original"},
 		"underJSON":   []any{map[string]any{"typed": []string{"original"}}},
+		// A channel a Runner cleared. reflect has no value for it, so
+		// the copy has to answer before it gets there.
+		"nothing": nil,
 	}}); err != nil {
 		t.Fatalf("Merge: %v", err)
 	}
@@ -376,9 +381,11 @@ func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
 		{"pointer", func(v any) any { return v.(*box).Pair[1][0] }, "original"},
 		{"pointer", func(v any) any { return v.(*box).Absent == nil }, true},
 		{"structValue", func(v any) any { return v.(box).Tags[0] }, "original"},
+		{"structValue", func(v any) any { return v.(box).hidden }, "original"},
 		{"underJSON", func(v any) any {
 			return v.([]any)[0].(map[string]any)["typed"].([]string)[0]
 		}, "original"},
+		{"nothing", func(v any) any { return v }, nil},
 	} {
 		v, _ := copied.Get(tc.channel)
 		if got := tc.got(v); got != tc.want {
