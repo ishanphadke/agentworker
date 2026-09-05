@@ -159,7 +159,7 @@ func resolveOptions(given map[string]bool, cli threadOptions, stored threadOptio
 // that visible before the run continues.
 //
 // An unset flag is reported as unset rather than as the default it will
-// fall back to. What the flag holds is what was recorded; what an empty
+// fall back to. What the flag holds is what was recorded. What an empty
 // one means is each flag's own business, and printing a default here would
 // be this function guessing at five of them.
 func reportOptions(w io.Writer, thread string, report []resolvedOption) {
