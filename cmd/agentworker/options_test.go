@@ -179,3 +179,66 @@ func TestReportOptionsCoversEveryFlag(t *testing.T) {
 		}
 	}
 }
+
+// A second record for one thread replaces the first rather than failing.
+// Start's own uniqueness means a run never writes twice, so this is about
+// a store somebody pruned or edited by hand: bookkeeping a run can simply
+// correct is not worth refusing the run over.
+func TestOptionStoreReplacesAThreadsRecord(t *testing.T) {
+	store, err := openOptions(t.TempDir())
+	if err != nil {
+		t.Fatalf("openOptions: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if err := store.Save(ctx, "t1", threadOptions{ModelURL: "first"}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if err := store.Save(ctx, "t1", threadOptions{ModelURL: "second"}); err != nil {
+		t.Fatalf("second Save: %v", err)
+	}
+	got, _, err := store.Load(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.ModelURL != "second" {
+		t.Errorf("stored model URL = %q, want %q", got.ModelURL, "second")
+	}
+}
+
+// The record is written after Start, so a run refused for a thread id
+// already in use leaves that thread's record alone. Overwriting it would
+// re-aim a parked thread's resume at a runtime that never ran it, on the
+// way to failing anyway.
+func TestAgentRunRefusedForADuplicateThreadKeepsTheOriginalOptions(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "shout.yaml", shoutDef)
+
+	code, stdout, stderr := runCLI(t, home,
+		"--thread", "dup-1", "--model-url", "http://first.invalid/v1",
+		"--allow", "uppercase", "--set", `parts=["ok"]`, path)
+	if code != 0 {
+		t.Fatalf("first run exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCLI(t, home,
+		"--thread", "dup-1", "--model-url", "http://second.invalid/v1",
+		"--allow", "uppercase", "--set", `parts=["ok"]`, path)
+	if code != 1 {
+		t.Fatalf("second run exit code = %d, want 1 (thread already ran)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+
+	store, err := openOptions(home)
+	if err != nil {
+		t.Fatalf("openOptions: %v", err)
+	}
+	defer store.Close()
+	got, recorded, err := store.Load(context.Background(), "dup-1")
+	if err != nil || !recorded {
+		t.Fatalf("Load = (recorded %v, err %v), want the first run's record", recorded, err)
+	}
+	if got.ModelURL != "http://first.invalid/v1" {
+		t.Errorf("stored model URL = %q, want the first run's: the refused run overwrote it", got.ModelURL)
+	}
+}
