@@ -173,12 +173,21 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	}
 	defer spans.Close()
 
-	// No memory store and no embedder. resume takes no memory flags of its
-	// own, so a thread parked on a memory tool cannot be answered here:
-	// agentworker-jes carries the design for resume inheriting the run's
-	// flags. Passing nil keeps the runtime this command already had rather
-	// than inventing one it was never given.
-	registry, err := registryOver(rules, spans, &models.Runner{Aliases: aliases}, nil, nil)
+	// The document root is the definition's own directory, derived the way
+	// runDefinition derives it, because resume is handed the same
+	// definition path the run was. So a thread parked on a document_extract
+	// ask resumes against the root the run had rather than against nothing.
+	docRoot, err := filepath.Abs(filepath.Dir(o.path))
+	if err != nil {
+		fmt.Fprintf(stderr, "resolving the definition's directory: %v\n", err)
+		return 1
+	}
+
+	// No memory store and no embedder: resume takes no memory flags of its
+	// own, so a thread parked on a memory tool still cannot be answered
+	// here. agentworker-jes carries the design for resume inheriting the
+	// run's flags, and this deliberately does not anticipate it.
+	registry, err := registryOver(rules, spans, &models.Runner{Aliases: aliases}, nil, nil, docRoot)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
