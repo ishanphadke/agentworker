@@ -197,7 +197,13 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		defer mem.Close()
 	}
 
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem)
+	embed, err := recordEmbedder(ctx, o.modelURL, aliases, mem)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -317,20 +323,23 @@ func expireStaleApprovals(ctx context.Context, cp engine.Checkpointer, g *engine
 }
 
 // newRegistry builds the dispatch table over the real backends, with a
-// model runner pointed at modelURL and no alias table. "agent run" has
-// read the machine's aliases by the time it builds its table, so it
-// configures the model runner itself and hands it to registryOver, which
-// this is a shorthand for.
+// model runner pointed at modelURL, no alias table, and nothing embedding
+// at write time. "agent run" has read the machine's aliases and the
+// store's embedding index by the time it builds its table, so it
+// configures both itself and hands them to registryOver, which this is a
+// shorthand for.
 func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store) (*engine.Registry, error) {
-	return registryOver(rules, rec, models.NewRunner(modelURL), mem)
+	return registryOver(rules, rec, models.NewRunner(modelURL), mem, nil)
 }
 
 // registryOver builds the dispatch table over the real backends, around
 // the model runner it is given. KindAgent is absent because nothing
 // implements it yet, and a graph using one gets the registry's own error
 // naming the kind rather than a runner that pretends. mem is nil when
-// memory is unconfigured, and nil registers no memory tools.
-func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store) (*engine.Registry, error) {
+// memory is unconfigured, and nil registers no memory tools. embed is nil
+// when nothing embeds at write time, which is what recordEmbedder returns
+// for a store with no vector tier.
+func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships. A real installation
 	// mounts more, which is what agentworker-2v5's daemon and the MCP work
@@ -346,7 +355,7 @@ func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *
 		for _, t := range []tools.Tool{
 			memory.LoadMemoryTool(mem),
 			memory.ReadMemoryTool(keywordSearcher{store: mem}),
-			memory.UpdateMemoryTool(mem),
+			memory.UpdateMemoryTool(mem, embed),
 		} {
 			if err := toolReg.Register(t); err != nil {
 				return nil, fmt.Errorf("registering memory tools: %w", err)
@@ -386,11 +395,113 @@ func openMemory(ctx context.Context, o runOptions) (*memory.Store, error) {
 	return s, nil
 }
 
+// recordEmbedder returns the embedder update_memory embeds records with,
+// or nil when nothing should embed. Which model to send is read from the
+// store's own recorded embedding index rather than taken from a flag,
+// because that identity is what every stored vector has to be comparable
+// to, so the store is the authority on which model may write into it. A
+// store with no index configured composes keyword-only, exactly as
+// before, and nothing in the CLI establishes an index yet, so that is
+// every store today.
+//
+// The index's model name is resolved through the machine's alias table,
+// the same table the model runner resolves node models through. The
+// memory README names the embedding model as an "embed" alias, and
+// internal/models leaves that mapping to its caller because the
+// embeddings client holds no table. Resolving here is what keeps this
+// from being the one caller that ignores the user's aliases. A name the
+// table does not hold passes through unchanged, so a store whose index
+// records a concrete model is wired exactly as it was before.
+func recordEmbedder(ctx context.Context, modelURL string, aliases models.Aliases, mem *memory.Store) (memory.Embedder, error) {
+	if mem == nil {
+		return nil, nil
+	}
+	idx, ok, err := mem.GetEmbeddingIndex(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reading the memory embedding index: %w", err)
+	}
+	if !ok {
+		return nil, nil
+	}
+	model, _ := aliases.Resolve(idx.Model)
+	return modelEmbedder{client: models.NewEmbedder(modelURL), index: idx, model: model}, nil
+}
+
+// modelEmbedder adapts the model layer's embeddings client to the
+// Embedder interface update_memory declares on its consuming side, the
+// adapter that interface's doc anticipates: the client is told which
+// model to send and answers with a batch result, and one embedded text
+// yields exactly one vector.
+//
+// index is the identity the vector has to be comparable to, and model is
+// the concrete model that identity resolves to on this machine, which is
+// what actually goes on the wire.
+type modelEmbedder struct {
+	client *models.Embedder
+	index  memory.EmbeddingIndex
+	model  string
+}
+
+// Embed returns the vector for text, or refuses when the server says it
+// embedded with a model other than the one the index is built on.
+//
+// The check exists because the request's model field is a request. Local
+// servers that hold one model resident answer with that model whatever
+// was asked for, so without this a second embedding model at the same
+// dimension silently fills one index with vectors that are not comparable
+// to each other. PutRecordEmbedding guards the dimension, which catches
+// nothing here: the failure this prevents is two models that agree on
+// dimension and disagree on everything else, and it leaves recall
+// returning confident nonsense rather than the silence the design is
+// built to avoid.
+func (m modelEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
+	res, err := m.client.Embed(ctx, m.model, text)
+	if err != nil {
+		return nil, err
+	}
+	if !sameModel(m.model, res.Model) {
+		return nil, fmt.Errorf("the embedding index %s/%d resolves to model %q, but the server embedded with %q: "+
+			"point --model-url at a server running %[3]q, or re-index the store onto the model it does run",
+			m.index.Model, m.index.Dimension, m.model, res.Model)
+	}
+	return res.Vectors[0], nil
+}
+
+// sameModel reports whether the model a server says it embedded with is
+// the model that was asked for. The comparison is deliberately narrower
+// than string equality in exactly two places, because a check that fails
+// on an ordinary server is worse than no check at all.
+//
+// Case is ignored: no two distinct models differ only by case, so folding
+// it can never hide a real mismatch.
+//
+// A bare name matches that name tagged "latest", in either direction,
+// because "latest" is the tag a bare name already means on the
+// Ollama-style registries these servers borrow their naming from. Any
+// other tag names a specific version, so a disagreement there is a real
+// disagreement and fails.
+//
+// Nothing broader is tolerated. A server that answers a short name with a
+// file path or a repository id cannot be told apart from one that loaded
+// something else entirely, and guessing in the user's favour there is
+// exactly what puts incomparable vectors in one index.
+func sameModel(want, got string) bool {
+	return normalizeModel(want) == normalizeModel(got)
+}
+
+// normalizeModel puts a model name in the form sameModel compares: case
+// folded, and with a trailing ":latest" dropped so a bare name and an
+// explicitly default-tagged one agree. Other tags are kept.
+func normalizeModel(name string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ":latest")
+}
+
 // keywordSearcher adapts the store's keyword search to the Searcher
 // interface read_memory declares on its consuming side. Keyword-only for
-// v1: vector and hybrid search need stored embeddings, nothing embeds at
-// write time until agentworker-imo lands, and a hybrid call with no
-// query vector only degrades to this same keyword leg.
+// v1: vector and hybrid search need a query vector, and recall over a
+// store whose records now embed at write time is agentworker-wn6's, not
+// this wiring's. A hybrid call with no query vector only degrades to
+// this same keyword leg.
 type keywordSearcher struct {
 	store *memory.Store
 }

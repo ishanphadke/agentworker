@@ -67,7 +67,7 @@ func (s *stubSearcher) Search(ctx context.Context, group, query string, limit in
 func memToolRunner(t *testing.T, s *Store, search Searcher, rules permissions.RuleSet, rec observability.Recorder) *tools.ToolRunner {
 	t.Helper()
 	reg := tools.NewRegistry()
-	for _, tool := range []tools.Tool{LoadMemoryTool(s), ReadMemoryTool(search), UpdateMemoryTool(s)} {
+	for _, tool := range []tools.Tool{LoadMemoryTool(s), ReadMemoryTool(search), UpdateMemoryTool(s, nil)} {
 		if err := reg.Register(tool); err != nil {
 			t.Fatalf("Register(%s): %v", tool.Name, err)
 		}
@@ -173,7 +173,7 @@ nodes:
 func TestMemoryToolsRegisterInASharedRegistry(t *testing.T) {
 	s, _ := testStore(t)
 	reg := tools.NewRegistry()
-	for _, tool := range []tools.Tool{LoadMemoryTool(s), ReadMemoryTool(&stubSearcher{}), UpdateMemoryTool(s)} {
+	for _, tool := range []tools.Tool{LoadMemoryTool(s), ReadMemoryTool(&stubSearcher{}), UpdateMemoryTool(s, nil)} {
 		if err := reg.Register(tool); err != nil {
 			t.Fatalf("Register(%s): %v", tool.Name, err)
 		}
@@ -481,7 +481,7 @@ func TestReadMemoryRoutesThroughAStubSearcher(t *testing.T) {
 // malformed call is a cheap deterministic error rather than a fork.
 func TestUpdateMemoryArgumentValidation(t *testing.T) {
 	s, _ := testStore(t)
-	handler := UpdateMemoryTool(s).Handler
+	handler := UpdateMemoryTool(s, nil).Handler
 	ctx := context.Background()
 
 	cases := []struct {
@@ -825,7 +825,7 @@ func TestLoadMemoryIndexIsOneConsistentSnapshot(t *testing.T) {
 
 func TestUpdateMemorySurfaceForms(t *testing.T) {
 	s, _ := testStore(t)
-	surface := UpdateMemoryTool(s).Surface
+	surface := UpdateMemoryTool(s, nil).Surface
 	if got := surface(map[string]any{"group": "research", "tier": "block", "label": "persona"}); got != "research/block/persona" {
 		t.Errorf("block surface = %q, want research/block/persona", got)
 	}
