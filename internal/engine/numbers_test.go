@@ -398,6 +398,41 @@ func TestSQLiteAnswerWritesFollowTheChannelNumberRule(t *testing.T) {
 	}
 }
 
+// An answer column holding nothing is not an error, which is what
+// json.Unmarshal did with it before this decode existed. The schema
+// defaults the column to the JSON literal null rather than to the empty
+// string, so nothing writes one today, and a store that started refusing
+// to open a database that has one would be a worse bug than the one this
+// decode fixes.
+func TestSQLiteReadsAnEmptyAnswerColumnAsNoAnswer(t *testing.T) {
+	ctx := context.Background()
+	cp, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer cp.Close()
+
+	if _, err := cp.Save(ctx, &Checkpoint{
+		ThreadID: "t1",
+		Status:   StatusAwaitingApproval,
+		State:    NewState(nil),
+		Answer:   &Answer{Node: "guarded", Route: "approve"},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if _, err := cp.db.ExecContext(ctx, `UPDATE checkpoints SET answer = ''`); err != nil {
+		t.Fatalf("emptying the column: %v", err)
+	}
+
+	got, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if got.Answer != nil {
+		t.Errorf("Answer = %+v, want nil", got.Answer)
+	}
+}
+
 // json.Unmarshal refused anything following the value it read, and the
 // answer column is loaded through a Decoder now, which by itself does not.
 // Half a corrupt row is not an approval to resume against.
