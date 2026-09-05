@@ -14,6 +14,7 @@ import (
 	"github.com/ishanphadke/agentworker/internal/models"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/subgraphs"
 )
 
 func runAgentValidate(args []string, stdout, stderr io.Writer) int {
@@ -187,7 +188,7 @@ func loadDefinition(path string, stderr io.Writer) (*engine.Graph, bool) {
 		return nil, false
 	}
 
-	g, err := engine.Load(data, fsResolver{root: filepath.Dir(path)})
+	g, err := engine.Load(data, subgraphs.Resolver{Next: fsResolver{root: filepath.Dir(path)}})
 	if err != nil {
 		var le *engine.LoadError
 		stage := engine.LoadStage("")
@@ -210,7 +211,9 @@ func loadDefinition(path string, stderr io.Writer) (*engine.Graph, bool) {
 
 // fsResolver resolves a subgraph source relative to the directory the
 // top-level definition lives in, which is how a real agent definition
-// with subgraph references works on someone's disk.
+// with subgraph references works on someone's disk. It sits under
+// subgraphs.Resolver, which claims the "builtin:" sources first, so a
+// shipped step needs no file and every other source still means a path.
 type fsResolver struct{ root string }
 
 func (r fsResolver) Resolve(source string) (*engine.Graph, error) {

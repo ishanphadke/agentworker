@@ -309,7 +309,7 @@ func TestBuiltinsRegistersEveryFunctionByItsOwnName(t *testing.T) {
 		"compare_totals", "check_expense_policy", "compare_answers",
 		"verify_signatures", "changelog_has_entry", "all_checks_passed",
 		"majority_vote", "pick_cheapest", "increment_attempts",
-		"record_empty_window",
+		"record_empty_window", "chunk_document", "next_chunk",
 	}
 	if len(reg) != len(names) {
 		t.Errorf("Builtins() has %d entries, want %d", len(reg), len(names))
@@ -343,6 +343,8 @@ var contractProbes = map[string]map[string]any{
 	"pick_cheapest":       {"quotes": []any{map[string]any{"vendor": "acme", "price": 42.0}}},
 	"increment_attempts":  {"attempts": 0, "limit": 3},
 	"record_empty_window": {},
+	"chunk_document":      {"text": "A clause.\n\nAnother clause."},
+	"next_chunk":          {"chunks": []any{"a"}, "cursor": 0},
 }
 
 // TestBuiltinArgsMatchWhatTheCodeReads is the drift guard on the Args half

@@ -85,5 +85,21 @@ func Builtins() map[string]Builtin {
 			Writes: map[string]engine.WriteKind{"digest": engine.WriteAbsolute},
 			Call:   recordEmptyWindow,
 		},
+		"chunk_document": {
+			Args: []string{"text"},
+			Writes: map[string]engine.WriteKind{
+				"ingest_chunks": engine.WriteAbsolute,
+				"ingest_tier":   engine.WriteAbsolute,
+			},
+			Call: chunkDocument,
+		},
+		"next_chunk": {
+			Args: []string{"chunks", "cursor"},
+			Writes: map[string]engine.WriteKind{
+				"ingest_chunk":  engine.WriteAbsolute,
+				"ingest_cursor": engine.WriteDelta,
+			},
+			Call: nextChunk,
+		},
 	}
 }

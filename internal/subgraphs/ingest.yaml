@@ -1,0 +1,259 @@
+# Turns a document into embedded, searchable archival memory.
+#
+# Referenced as "source: builtin:ingest". Nothing here is special to the
+# engine: it is an ordinary subgraph definition this build ships, and the
+# composition root's resolver serves it before falling through to disk.
+#
+# Every step inlines, so each one is an ordinary node rather than something
+# hidden behind a single dispatch. That is what the subgraph shape buys:
+#
+#   - Every update_memory call raises its own permission surface, so an
+#     operator gates the writes one at a time instead of approving an
+#     opaque "ingest a document" once.
+#   - Every memory write emits its own span, so a finished ingestion is
+#     auditable write by write.
+#   - A run that parks mid-document on an approval resumes correctly from
+#     where it parked, because the cursor and the chunks are ordinary
+#     checkpointed state.
+#
+# What the shape does not buy is resuming after a failure. Ingestion writes
+# ride the run's memory branch and a failed run discards that branch, so a
+# 200-page document that dies on page 150 leaves the group exactly as it
+# found it and has to be re-run from page 1. Rewinding to the surviving
+# cursor would not help: the discard destroyed precisely the records those
+# 150 pages produced, so a resumed run would skip them and leave a hole in
+# the corpus. Atomic and resumable are not both available here, and atomic
+# is the one this pipeline chose (agentworker-dac). A half-ingested corpus
+# is worse than none, because nothing afterwards can tell which half
+# arrived.
+#
+# What a successful run leaves behind: one archival record per chunk, each
+# carrying the key parts a model pulled out of that chunk, and each
+# embedded at write time when the composition root wired an embedder. The
+# only thing a downstream node reads is a short digest. No node after this
+# one is handed the document, and a later agent reaches the content through
+# read_memory instead.
+#
+# That is a claim about what travels onward, not about what the run holds.
+# ingest_text is a parent channel, so the whole extracted document sits in
+# the parent's state, in every checkpoint written after extraction, and in
+# what "agent run" prints when the run ends, since that report loops over
+# every channel the graph declares. ingest_chunk and ingest_extraction hold
+# the last chunk and the last extraction the same way. When the document's
+# text is the sensitive part, the checkpoint store and the run's own output
+# are where it is, and reading the paragraph above as "only a digest exists
+# anywhere" would be wrong about that.
+#
+# The parent has to supply three things:
+#
+#   inputs:
+#     ingest_document: <a string channel holding the document to read>
+#     ingest_group:    <a string channel holding the memory group to write>
+#   outputs:
+#     ingest_digest:   <a string channel to receive the digest>
+#
+# and it has to declare, verbatim, the six channels this subgraph
+# references without declaring:
+#
+#   ingest_text:   string
+#   ingest_chunks: { type: array }
+#   ingest_tier:   string
+#   ingest_cursor: { type: integer, reducer: add }
+#   ingest_chunk:  string
+#   memory_write:  object
+#
+# Those six are the host's, and the file above says so by leaving them out
+# of its own state block. Each is named by a hardcoded Go write key, in the
+# extractor, in chunk_document, in next_chunk and in update_memory, and a
+# write key never appears in a definition, so no rename inlining performs
+# can reach one (agentworker-jws, third instance). Everything a subgraph
+# does declare is now private to it, under the namespace of the node that
+# inlined it, so declaring these here would namespace the references while
+# the Go handlers went on writing the bare names, and the pipeline would
+# stop at the first node. An undeclared reference is left bare by inlining
+# and means the host's channel of that name, which is the one mechanism
+# that lets a hardcoded write key meet a node inside a subgraph. The
+# "ingest_" prefix is what keeps names the host never chose from colliding
+# with its own.
+#
+# The six cannot be mapped. The subgraph does not declare them, so a
+# parent naming one in inputs or outputs is refused at load:
+#
+#   node "ingest" maps output "ingest_chunks", which subgraph
+#   "builtin:ingest" does not declare
+#
+# That refusal is new, and it closes the trap this header used to describe
+# at length. The names read as internal, so renaming them looked like
+# tidying up, and mapping ingest_chunks while still declaring it used to
+# run to a clean success having ingested nothing at all: the chunker filled
+# ingest_chunks and the loop read the parent's empty channel. Mapping
+# ingest_chunk stored one record with no extracted text, mapping
+# ingest_cursor gave every record the same sequence number, so identical
+# extractions from different chunks collapsed into one record before the
+# run reached the step ceiling, and mapping memory_write changed nothing
+# because nothing reads it. All of those are load errors now.
+#
+# ingest_extraction and ingest_summaries are deliberately not on the list.
+# Every reference to either is one inlining rewrites: both are written by
+# the key_parts node's outputs, and read by a tool arg and a model input.
+# So a parent may map them under whatever names suit it, exactly as it maps
+# ingest_digest, and a parent that maps neither keeps them as this
+# subgraph's private state rather than sharing them with whatever it
+# happened to name the same. Mapping ingest_summaries means carrying its
+# reducer across. Declared as a bare array rather than
+# { type: array, reducer: append }, each summary replaces the last, the run
+# still succeeds, and the digest covers only the document's final passage.
+# That one costs nothing to get wrong and reports nothing when it is, so it
+# is worth checking against a document of more than one paragraph.
+#
+# Two things this subgraph does not ship and expects from the
+# installation:
+#
+#   - A tool named "document_extract", taking a "document" argument and
+#     writing the channel "ingest_text". Extraction is format work, so it
+#     is an ordinary tool rather than anything this pipeline owns. The
+#     channel name is fixed for the same reason the six are.
+#   - An embedder wired into update_memory. Without one the records land
+#     with no vectors, the run still succeeds, and nothing afterwards can
+#     find them to fix (agentworker-78h). Establish the store's embedding
+#     index before ingesting anything.
+#
+# Two limits worth knowing before reaching for this:
+#
+#   - One ingestion per graph. The channels above are shared, so a second
+#     node naming builtin:ingest would walk the same cursor over the same
+#     chunks. Ingest two documents in two runs.
+#   - Three super-steps per chunk, against engine.DefaultMaxSteps of 1000,
+#     so a document past roughly 330 chunks ends the run at the step
+#     ceiling rather than at its last page.
+version: v1
+name: ingest
+description: Reads a document, extracts its key parts, and stores them as embedded memory.
+
+entry: extract
+
+# Six more channels are referenced below and deliberately not declared
+# here, because a hardcoded Go write key names each one and no rename
+# reaches it: ingest_text, ingest_chunks, ingest_tier, ingest_cursor,
+# ingest_chunk and memory_write. An undeclared reference is left bare by
+# inlining and means the host's channel of that name, which is what makes
+# them the host's to declare. See the header.
+state:
+  ingest_document: string
+  ingest_group: string
+  ingest_extraction: string
+  ingest_summaries: { type: array, reducer: append }
+  ingest_digest: string
+
+nodes:
+  extract:
+    kind: tool
+    tool: document_extract
+    args:
+      document: ingest_document
+    routes: [extracted]
+
+  chunk:
+    kind: function
+    fn: chunk_document
+    args:
+      text: ingest_text
+    routes: [chunked]
+
+  # The loop head. A cycle plus a counter is how the format expresses a
+  # loop, and this is the counter half: it reads the cursor, hands out the
+  # chunk at that position, and advances by one. One chunk per pass keeps
+  # every model call and every memory write in its own super-step, which
+  # is what makes them separately checkpointed and separately gated.
+  next_chunk:
+    kind: function
+    fn: next_chunk
+    args:
+      chunks: ingest_chunks
+      cursor: ingest_cursor
+    routes: [chunk, done]
+
+  # Two outputs because two different things are wanted from one call.
+  # key_parts is what becomes the record, so it goes to a replace channel
+  # the store step reads whole. summary is one line for the digest, so it
+  # accumulates on an append channel across the whole document.
+  key_parts:
+    kind: model
+    model: fast
+    inputs:
+      chunk: ingest_chunk
+    prompt: |
+      Pull the key parts out of this passage: the facts, terms, names,
+      dates and obligations someone would later want to look up. Quote or
+      paraphrase what the passage says and add nothing to it. Then write
+      one line saying what the passage is about.
+    output_schema:
+      type: object
+      properties:
+        key_parts: { type: string }
+        summary: { type: string }
+      required: [key_parts, summary]
+    outputs:
+      key_parts: ingest_extraction
+      summary: ingest_summaries
+    routes: [extracted]
+
+  # The write rides the run's memory branch, so a failed ingestion leaves
+  # the group untouched and a successful one lands its whole corpus at
+  # merge. That atomicity is inherited from the branching design, not
+  # arranged here.
+  #
+  # seq is what keeps two chunks apart. A record's id is derived from its
+  # thread, its sequence number and its content, so without a sequence
+  # every record of one ingestion shares seq 0, and two passages whose
+  # extraction came out byte-identical hash to the same id and collapse
+  # into one record (agentworker-1q5). ingest_cursor is the position the
+  # loop is at. next_chunk writes it as a delta in the same super-step
+  # that hands out the chunk, so by the time this node reads it, it holds
+  # chunkIndex + 1 and is distinct for every chunk of the document.
+  store:
+    kind: tool
+    tool: update_memory
+    args:
+      group: ingest_group
+      tier: ingest_tier
+      content: ingest_extraction
+      seq: ingest_cursor
+    routes: [stored]
+
+  # The digest, and the only thing this subgraph hands a downstream node.
+  # It reads the per-chunk summaries rather than the document, so no node
+  # after this one is handed the document itself. A later agent reaches the
+  # content through read_memory, and only when it needs to. The parent
+  # still holds the document on ingest_text: see the header for where that
+  # copy lives.
+  summarize:
+    kind: model
+    model: fast
+    inputs:
+      summaries: ingest_summaries
+    prompt: |
+      These are one-line summaries of the passages of one document, in
+      order. Write a short digest of what the document covers, for a
+      reader deciding whether to look it up.
+    output_schema:
+      type: object
+      properties:
+        digest: { type: string }
+      required: [digest]
+    outputs:
+      digest: ingest_digest
+    routes: [ingested]
+
+edges:
+  extract:
+    extracted: chunk
+  chunk:
+    chunked: next_chunk
+  next_chunk:
+    chunk: key_parts
+    done: summarize
+  key_parts:
+    extracted: store
+  store:
+    stored: next_chunk
