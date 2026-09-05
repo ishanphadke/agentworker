@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 
@@ -165,5 +166,49 @@ func TestCancellingTheRunAbandonsAHandlerThatIgnoresItsContext(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Errorf("Dispatch took %s to notice the run was cancelled", elapsed)
+	}
+}
+
+// Abandoning a call must not leak the goroutine behind it. Nothing can
+// free one that never returns, but one that returns late has to be able
+// to hand its result over and exit, and the only thing that lets it is
+// the result channel having room for a send nobody is waiting on.
+//
+// Counted over twenty calls rather than one, so a leak stands out well
+// clear of whatever else the test binary happens to be running.
+func TestAnAbandonedHandlerGoroutineExitsOnceItFinishes(t *testing.T) {
+	const calls = 20
+	release := make(chan struct{})
+	deaf := Tool{
+		Name:    "deaf",
+		Timeout: 10 * time.Millisecond,
+		Surface: func(map[string]any) string { return "" },
+		Handler: func(_ context.Context, _ map[string]any) (engine.Writes, error) {
+			<-release
+			return engine.Writes{"result": "too late"}, nil
+		},
+	}
+	tr := timeoutRunner(t, &spyRecorder{}, deaf)
+	ctx := threadContext(t, "t1")
+
+	base := runtime.NumGoroutine()
+	for i := range calls {
+		if _, _, err := tr.Dispatch(ctx, Call{Tool: "deaf"}); err == nil {
+			t.Fatalf("call %d returned no error, want a timeout", i)
+		}
+	}
+	if got := runtime.NumGoroutine(); got < base+calls {
+		t.Fatalf("%d goroutines against a baseline of %d, want the %d abandoned calls still running", got, base, calls)
+	}
+
+	close(release)
+	// Three of slack for whatever else the binary starts in this window.
+	// A leak is twenty over, which no slack hides.
+	deadline := time.Now().Add(10 * time.Second)
+	for runtime.NumGoroutine() > base+3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines against a baseline of %d, and the released calls should all have exited", runtime.NumGoroutine(), base)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
