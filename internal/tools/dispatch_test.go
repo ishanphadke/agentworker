@@ -306,3 +306,33 @@ func TestFinishRejectsACallThatIsNotTheOneAsked(t *testing.T) {
 		t.Errorf("recorded %d spans, want none: nothing was dispatched", len(rec.all()))
 	}
 }
+
+// The park payload's shape grew from {rule} to {tool, surface, rule} when
+// Finish gained the call-identity check above. A checkpoint parked in the
+// old shape still decodes, since the missing keys are simply absent, so
+// the mismatch surfaces at the identity check rather than at the decode.
+// This pins which of the two it is, because the README says so.
+func TestAParkPayloadInTheOldShapeIsRejectedByTheIdentityCheck(t *testing.T) {
+	ctx := threadContext(t, "t1")
+	rec := &spyRecorder{}
+	tr := freshRunner(t, permissions.RuleSet{}, rec)
+
+	var old Ask
+	if err := json.Unmarshal([]byte(`{"rule":"uppercase"}`), &old); err != nil {
+		t.Fatalf("the old payload shape no longer decodes at all: %v", err)
+	}
+	if old.Tool != "" || old.Surface != "" {
+		t.Fatalf("old payload decoded to %+v, want empty tool and surface", old)
+	}
+
+	writes, err := tr.Finish(ctx, uppercaseCall, old, observability.AskOutcome{Approved: true, Latency: time.Second})
+	if err == nil {
+		t.Fatal("want an error finishing against a payload that never recorded its call")
+	}
+	if writes != nil {
+		t.Errorf("Finish wrote %v, want nothing", writes)
+	}
+	if len(rec.all()) != 0 {
+		t.Errorf("recorded %d spans, want none: nothing was dispatched", len(rec.all()))
+	}
+}
