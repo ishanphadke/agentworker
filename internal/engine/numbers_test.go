@@ -274,3 +274,150 @@ func TestSQLiteRejectsACorruptStoredValue(t *testing.T) {
 		t.Errorf("the error should name the channel, got: %v", err)
 	}
 }
+
+// answerWrites saves an approval carrying writes and reads back what those
+// writes became. Approve is how a person's decision reaches a parked run,
+// and Writes is the part of it that lands in state, so this is the path an
+// approved account number travels.
+func answerWrites(t *testing.T, cp Checkpointer, w Writes) Writes {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := cp.Save(ctx, &Checkpoint{
+		ThreadID: "t1",
+		Status:   StatusAwaitingApproval,
+		State:    NewState(nil),
+		Next:     []string{"guarded"},
+		Answer:   &Answer{Node: "guarded", Route: "approve", Writes: w},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if got.Answer == nil {
+		t.Fatal("the answer was not stored")
+	}
+	return got.Answer.Writes
+}
+
+// The bug, as the two stores disagreeing about it. A channel value went
+// through a decode that keeps its digits and an approval's writes did not,
+// so an integer past 2^53 survived one and was rounded to its neighbour by
+// the other.
+//
+// Every case runs against both stores and is compared to one stated
+// expectation rather than to the other store, so a later drift in either
+// one fails here instead of the two moving together into a new agreement.
+//
+// The comparison is the decimal the store writes, not the Go type holding
+// it, because which numeric type a value lands on is deliberately not a
+// fact a reader may depend on: see decodeChannelValue. The types are
+// pinned separately, below.
+func TestCheckpointerKeepsAnswerWritesExact(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		write any
+		want  string
+	}{
+		{"integer past 2^53", int64(9007199254740993), "9007199254740993"},
+		{"the largest int64", int64(math.MaxInt64), "9223372036854775807"},
+		{"the smallest int64", int64(math.MinInt64), "-9223372036854775808"},
+		{"whole float64 past 2^53", 1e18, "1000000000000000000"},
+		{"fraction", 0.5, "0.5"},
+		{"integer at depth in a map", map[string]any{"id": int64(9007199254740993)}, `{"id":9007199254740993}`},
+		{"integer at depth in an array", []any{int64(9007199254740993)}, "[9007199254740993]"},
+		{"digits that are a string", "9007199254740993", `"9007199254740993"`},
+		{"bool", true, "true"},
+		{"nothing", nil, "null"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			eachCheckpointer(t, func(t *testing.T, cp Checkpointer) {
+				got := answerWrites(t, cp, Writes{"w": c.write})
+				if rendered := number(t, got["w"]); rendered != c.want {
+					t.Errorf("an approval writing %s resumed against %s", c.want, rendered)
+				}
+			})
+		})
+	}
+}
+
+// The rule for an approval's numbers has to be the channel rule rather
+// than a second rule that looks like it, so the two are asserted against
+// each other value for value.
+//
+// Rendering is not enough on its own here. A json.Number left in place
+// would print the right digits and still be neither a number nor anything
+// a node handles, and only the Go type says so.
+func TestSQLiteAnswerWritesFollowTheChannelNumberRule(t *testing.T) {
+	cp, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer cp.Close()
+
+	writes := Writes{
+		"id":    int64(9007199254740993),
+		"rate":  0.5,
+		"count": 2,
+		"rows":  []any{map[string]any{"n": int64(1000000000000000000)}},
+		"label": "9007199254740993",
+		"ok":    true,
+		"none":  nil,
+	}
+	got := answerWrites(t, cp, writes)
+
+	for k, sent := range writes {
+		raw, err := json.Marshal(sent)
+		if err != nil {
+			t.Fatalf("encoding %q: %v", k, err)
+		}
+		want, err := decodeChannelValue(raw)
+		if err != nil {
+			t.Fatalf("decodeChannelValue(%s): %v", raw, err)
+		}
+		if !reflect.DeepEqual(got[k], want) {
+			t.Errorf("write %q read back as %#v, and the same stored bytes read back as %#v through a channel", k, got[k], want)
+		}
+	}
+}
+
+// json.Unmarshal refused anything following the value it read, and the
+// answer column is loaded through a Decoder now, which by itself does not.
+// Half a corrupt row is not an approval to resume against.
+func TestSQLiteRejectsACorruptStoredAnswer(t *testing.T) {
+	ctx := context.Background()
+	cp, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer cp.Close()
+
+	if _, err := cp.Save(ctx, &Checkpoint{
+		ThreadID: "t1",
+		Status:   StatusAwaitingApproval,
+		State:    NewState(nil),
+		Answer:   &Answer{Node: "guarded", Route: "approve"},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	for _, raw := range []string{
+		`{"Node":"guarded"} junk`,
+		`{"Node":"guarded"}{"Node":"other"}`,
+		`null null`,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			var reference *Answer
+			if json.Unmarshal([]byte(raw), &reference) == nil {
+				t.Fatalf("json.Unmarshal accepts %q, so there is nothing here to preserve", raw)
+			}
+			if _, err := cp.db.ExecContext(ctx, `UPDATE checkpoints SET answer = ?`, raw); err != nil {
+				t.Fatalf("corrupting the row: %v", err)
+			}
+			if _, err := cp.Latest(ctx, "t1"); err == nil {
+				t.Errorf("loading an answer column that is not one JSON document should fail")
+			}
+		})
+	}
+}

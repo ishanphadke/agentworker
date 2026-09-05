@@ -299,7 +299,7 @@ func (s *SQLiteCheckpointer) List(ctx context.Context, threadID string) ([]*Chec
 		if err := decodeInto(abanJSON, &c.Abandoned); err != nil {
 			return nil, err
 		}
-		if err := decodeInto(ansJSON, &c.Answer); err != nil {
+		if err := decodeAnswer(ansJSON, &c.Answer); err != nil {
 			return nil, err
 		}
 		out = append(out, &c)
@@ -465,7 +465,7 @@ func scanCheckpoint(row *sql.Row, threadID string, seq int) (*Checkpoint, error)
 	if err := decodeInto(firedJSON, &c.Fired); err != nil {
 		return nil, err
 	}
-	if err := decodeInto(ansJSON, &c.Answer); err != nil {
+	if err := decodeAnswer(ansJSON, &c.Answer); err != nil {
 		return nil, err
 	}
 	if err := decodeInto(abanJSON, &c.Abandoned); err != nil {
@@ -592,6 +592,45 @@ func decodeInto(raw string, dst any) error {
 		return nil
 	}
 	return json.Unmarshal([]byte(raw), dst)
+}
+
+// decodeAnswer decodes a checkpoint's stored answer.
+//
+// Answer.Writes is what a person supplied when approving a parked run, and
+// the step that resumes the node merges it into state. It is therefore a
+// state number by the time anything reads it, and it carries the same
+// hazard a channel value does: decoded the ordinary way, an integer past
+// 2^53 comes back as its neighbour, so a run approved against one account
+// number resumes against a different one and nothing says so.
+//
+// The rule applied here is decodeChannelValue's, through the same
+// decodedNumbers, rather than a second rule that resembles it. A write and
+// a channel value land in the same state, and a number that read back
+// differently depending on which of the two carried it would be worse than
+// either reading on its own.
+//
+// Only Writes needs the conversion. Every other field of Answer decodes
+// into a concrete type, and UseNumber changes nothing that is not being
+// read into an any.
+func decodeAnswer(raw string, dst **Answer) error {
+	if raw == "" {
+		return nil
+	}
+	if err := decodeOne([]byte(raw), dst); err != nil {
+		return err
+	}
+	a := *dst
+	if a == nil {
+		return nil
+	}
+	for k, v := range a.Writes {
+		converted, err := decodedNumbers(v)
+		if err != nil {
+			return err
+		}
+		a.Writes[k] = converted
+	}
+	return nil
 }
 
 // payloadFromText returns the stored park payload, mapping the empty
