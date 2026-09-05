@@ -7,8 +7,7 @@ import (
 	"testing"
 )
 
-// runNodeIsolated hands a node its own copy of the state to read, and
-// reports a node that changed the copy instead of returning Writes.
+// runNodeIsolated hands a node its own copy of the state to read.
 //
 // A node reports what it changed through Result.Writes, so the state it is
 // given is an input and nothing more. The copy is what makes that true by
@@ -18,15 +17,30 @@ import (
 //
 // That containment is also what makes a mutation silent, since the change
 // simply goes nowhere and the node's author is never told the write they
-// meant to make did not happen. The check is the other half.
+// meant to make did not happen. runAttempt is the other half.
 func (e *Executor) runNodeIsolated(ctx context.Context, n *Node, s *State, attempts map[string]int, answer *Answer) (Result, error) {
-	given := s.Clone()
+	return e.runNode(ctx, n, s.Clone(), attempts, answer)
+}
+
+// runAttempt hands the node the state for one attempt and reports a node
+// that changed it instead of returning Writes.
+//
+// It sits inside runNode's retry loop rather than around it because a
+// retry does not read the object the attempt before it read: the first
+// attempt is handed the copy runNodeIsolated made, and every retry a
+// fresh copy of the snapshot taken before any of them ran. Wrapping the
+// loop would inspect the first of those and watch it while the node ran
+// against the others, so a node whose mutation lives in its error path,
+// which fails cleanly and then changes what it was handed on the way out
+// of the retry, would go unreported. That was agentworker-pgq, and the
+// answer is to look at whatever object this attempt was actually given.
+func (e *Executor) runAttempt(ctx context.Context, n *Node, given *State, answer *Answer) (Result, error) {
 	if !detectMutation {
-		return e.runNode(ctx, n, given, attempts, answer)
+		return e.dispatch(ctx, n, given, answer)
 	}
 
 	before := render(given)
-	res, err := e.runNode(ctx, n, given, attempts, answer)
+	res, err := e.dispatch(ctx, n, given, answer)
 	after := render(given)
 	if name, ok := changed(before, after); ok {
 		panic(fmt.Sprintf(

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -187,4 +188,49 @@ func mutationPanic(t *testing.T, e *Executor) (msg string) {
 		t.Fatalf("Run: %v", err)
 	}
 	return ""
+}
+
+// The check has to cover every attempt, not the first one. A node whose
+// mutation lives in its error path fails cleanly the first time and
+// changes what it was handed on the way out of the second, and a check
+// that only looked at the object attempt 0 was given would watch the
+// wrong one from then on.
+func TestMutatingTheStateOnARetryIsCaught(t *testing.T) {
+	const def = `
+version: v1
+name: retrymutate
+entry: work
+state:
+  items: array
+nodes:
+  work:
+    kind: tool
+    tool: web_fetch
+    retry: { per_entry: 3, max_entries: 1 }
+`
+	attempts := 0
+	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		attempts++
+		if attempts == 1 {
+			return Result{}, errors.New("failed without touching anything")
+		}
+		items, _ := s.Get("items")
+		items.([]any)[0] = "mutated on the retry"
+		return Result{}, nil
+	})
+
+	e, _ := newExec(t, def, r)
+	if _, err := e.Start(context.Background(), "t1", Writes{"items": []any{"original"}}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	got := mutationPanic(t, e)
+	if got == "" {
+		t.Fatalf("a node that mutated its state on attempt %d ran to completion unreported", attempts)
+	}
+	for _, want := range []string{`node "work"`, `channel "items"`, "mutated on the retry"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("panic message %q does not mention %s", got, want)
+		}
+	}
 }

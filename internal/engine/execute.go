@@ -412,10 +412,9 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 	// filled with a []string or a map[string]string is copied for the
 	// retry like any other.
 	//
-	// The first attempt is handed s itself. A node that cannot retry would
-	// otherwise pay for a copy nothing ever reads, and the copy runNode
-	// made would be the one a mutating node changed, which is the copy
-	// runNodeIsolated inspects afterwards to report the mutation.
+	// The first attempt is handed s itself, which is already the copy
+	// runNodeIsolated made for this node. A node that cannot retry would
+	// otherwise pay for a copy nothing ever reads.
 	var pristine *State
 	if perEntry > 1 {
 		pristine = s.Clone()
@@ -435,7 +434,7 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 			given = pristine.Clone()
 		}
 
-		res, err := e.dispatch(ctx, n, given, answer)
+		res, err := e.runAttempt(ctx, n, given, answer)
 		if err == nil {
 			return res, nil
 		}
