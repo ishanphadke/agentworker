@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -125,6 +126,22 @@ func BuildReport(ctx context.Context, cp Checkpointer, threadID, graph string) (
 //
 // A run that has not finished is left alone. So is one parked for a person,
 // where the checkpoint is the pending work.
+//
+// status is the caller's account of how the run ended, and the thread's
+// newest checkpoint has to still agree with it. Rewind is what ordinarily
+// makes the two disagree: it appends the step it went back to as a new
+// head rather than pruning the tail, so the newest checkpoint becomes the
+// resume point of a run that is going again rather than the step the run
+// finished on. Pruning to it would delete the checkpoint that recorded the
+// outcome, leaving a live thread holding one step and no report able to
+// say the run ever finished. Choosing the policy by a status the thread
+// has moved past is the same mistake from the other side, and prunes a
+// failure someone rewound into under the rule for a success.
+//
+// A thread that disagrees is left alone rather than pruned on the strength
+// of an account that has gone stale. Nothing is lost by waiting: the next
+// caller to finish that thread reads its own outcome off it and prunes
+// then, and pruning is the one thing here that cannot be taken back.
 func Retain(ctx context.Context, cp Checkpointer, threadID string, policy Retention, status RunStatus) (int, error) {
 	if !status.Terminal() {
 		return 0, nil
@@ -138,21 +155,17 @@ func Retain(ctx context.Context, cp Checkpointer, threadID string, policy Retent
 		return 0, nil
 	}
 
-	saved, err := cp.List(ctx, threadID)
+	head, err := cp.Latest(ctx, threadID)
 	if err != nil {
+		if errors.Is(err, ErrNoCheckpoint) {
+			return 0, nil
+		}
 		return 0, err
 	}
-	if len(saved) == 0 {
+	if head.Status != status {
 		return 0, nil
 	}
-
-	last := saved[0].Seq
-	for _, c := range saved {
-		if c.Seq > last {
-			last = c.Seq
-		}
-	}
-	return cp.Prune(ctx, threadID, []int{last})
+	return cp.Prune(ctx, threadID, []int{head.Seq})
 }
 
 // ExpireApprovals sweeps the threads g parked for a person and marks the
