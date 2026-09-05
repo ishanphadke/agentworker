@@ -95,6 +95,12 @@ import (
 // array, append concatenates the calls' results into one flat array
 // rather than nesting them.
 //
+// Each tool declares these channels as tools.Tool.Channels, so
+// "agentworker agent validate" rejects the replace-channel fan-out
+// before anything runs, naming both nodes and the channel. "agent run"
+// does not yet make that check and still meets the failure at the merge
+// barrier, which is why the paragraph above describes it.
+//
 // Everything here is data in #58's sense: nothing a memory tool returns
 // is ever placed as instructions. The app-wide system prompt is
 // explicitly not served by these tools; the runner delivers it on the
@@ -156,6 +162,7 @@ func LoadMemoryTool(s *Store) tools.Tool {
 	return tools.Tool{
 		Name:        toolLoadMemory,
 		Description: "Load a memory group's intro blocks and an index of what the group knows.",
+		Channels:    []string{ChannelBlocks, ChannelIndex},
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -206,6 +213,7 @@ func ReadMemoryTool(search Searcher) tools.Tool {
 	return tools.Tool{
 		Name:        toolReadMemory,
 		Description: "Search a memory group's archival records for entries relevant to a query.",
+		Channels:    []string{ChannelResults},
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -307,6 +315,7 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 	return tools.Tool{
 		Name:        toolUpdateMemory,
 		Description: "Write one memory entry on the calling run's branch: an intro block (tier \"block\" with a label) or an archival record (tier \"record\", optionally superseding earlier records).",
+		Channels:    []string{ChannelWrite},
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

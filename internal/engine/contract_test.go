@@ -14,6 +14,9 @@ import (
 type contractRunner struct {
 	args   map[string][]string
 	writes map[string]map[string]WriteKind
+	// always is the CertainWriter half, left empty by a table modelling
+	// a builtin, whose writes depend on the route it takes.
+	always map[string]map[string]WriteKind
 }
 
 func (r *contractRunner) Run(ctx context.Context, n *Node, s *State) (Result, error) {
@@ -32,10 +35,18 @@ func (r *contractRunner) RequiredArgs(n *Node) []string {
 }
 
 func (r *contractRunner) Writes(n *Node) map[string]WriteKind {
+	return r.declared(n, r.writes)
+}
+
+func (r *contractRunner) AlwaysWrites(n *Node) map[string]WriteKind {
+	return r.declared(n, r.always)
+}
+
+func (r *contractRunner) declared(n *Node, table map[string]map[string]WriteKind) map[string]WriteKind {
 	if n.Function == nil {
 		return nil
 	}
-	w, ok := r.writes[n.Function.Fn]
+	w, ok := table[n.Function.Fn]
 	if !ok {
 		return nil
 	}

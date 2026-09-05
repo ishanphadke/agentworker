@@ -133,6 +133,24 @@ func (r *Registry) Writes(n *Node) map[string]WriteKind {
 	return c.Writes(n)
 }
 
+// AlwaysWrites implements CertainWriter, dispatching the way Writes does.
+//
+// A backend that is not a CertainWriter has not separated the writes it
+// makes on every call from the ones it makes only on some routes, and a
+// Registry can only repeat that silence rather than invent the
+// distinction on the backend's behalf.
+func (r *Registry) AlwaysWrites(n *Node) map[string]WriteKind {
+	backend, err := r.backend(n)
+	if err != nil {
+		return nil
+	}
+	w, ok := backend.(CertainWriter)
+	if !ok {
+		return nil
+	}
+	return w.AlwaysWrites(n)
+}
+
 // contract returns the backend for n.Kind when it declares one.
 //
 // A kind with no backend, a human node, and a backend that is not a

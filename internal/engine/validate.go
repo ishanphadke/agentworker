@@ -155,6 +155,18 @@ func validateNode(n Node, channels map[string]bool, errs *[]error) {
 		if n.Tool.Tool == "" {
 			add("node %q names no tool", n.ID)
 		}
+		// A tool node's args map a parameter name onto a channel name,
+		// and nothing else checks the channel exists. At runtime the
+		// missing channel reads as the zero value, the tool builds its
+		// permission Surface out of an empty string, and the call
+		// proceeds: no error, just a tool acting on nothing. It is the
+		// read-side twin of the write validateModelIO rejects, and the
+		// quieter of the two.
+		for _, param := range sortedMapKeys(n.Tool.Args) {
+			if channel := n.Tool.Args[param]; !channels[channel] {
+				add("node %q reads arg %q from channel %q, which the graph does not declare", n.ID, param, channel)
+			}
+		}
 	case KindModel:
 		if n.Model.Model == "" {
 			add("node %q names no model", n.ID)

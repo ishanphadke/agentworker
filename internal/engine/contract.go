@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // WriteKind says whether a write is the value a channel should hold or an
@@ -67,6 +68,26 @@ type Contract interface {
 	Writes(n *Node) map[string]WriteKind
 }
 
+// CertainWriter narrows Contract.Writes to the writes a node makes on
+// every call.
+//
+// Writes names every channel a node may write on any route it can take,
+// which is not a promise that it writes them. A builtin reporting the
+// failures it found on one route and a pass count on another declares
+// both, and two of those in one super-step collide only on the runs where
+// both take the reporting route. A tool whose handler returns the same
+// channels whatever it is given does promise them, and two of those in
+// one super-step is a collision the definition guarantees.
+//
+// Only the second can be reported as an error, so a runner that can tell
+// the two apart says so here, returning the subset of Writes that carries
+// no "if". Optional and checked by type assertion, the way Resumer and
+// Contract are: a runner that does not implement it has drawn no such
+// distinction, and nothing it declares is treated as certain.
+type CertainWriter interface {
+	AlwaysWrites(n *Node) map[string]WriteKind
+}
+
 // Describer answers the question Contract cannot: whether the Runner has
 // an implementation that can describe a node's kind at all.
 //
@@ -94,7 +115,9 @@ const (
 	// something it found wrong, such as an fn no registered runner
 	// implements. The built-in library is deliberately smaller than what
 	// the definitions reference, so this is a roadmap item and not a
-	// mistake.
+	// mistake. A collision the pass can see the shape of but cannot
+	// establish is the other kind: real enough to point at, not settled
+	// enough to fail a run over.
 	Warning Severity = iota
 
 	// Error is a capability that does exist being used wrongly. That is a
@@ -190,7 +213,167 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 			}
 		}
 	}
+
+	validateSuperStepWrites(g, c, add)
 	return out
+}
+
+// validateSuperStepWrites reports two declared writers of one
+// replace-reduced channel that the graph can put in a single super-step.
+//
+// The nodes of a super-step all observe the state as it stood when the
+// step began, and their writes meet at the barrier that ends it. A
+// replace reducer has no way to combine two, so State.Merge fails the
+// step. That failure arrives after both nodes' side effects have already
+// happened, and it belongs to the step rather than to either node, so it
+// bypasses the error routes the author wired and stops the run outright.
+// Declaring what a node writes is what turns it into something the
+// definition can be rejected for instead.
+//
+// Two places in a definition put nodes together, and they carry different
+// weight. One route's targets are one super-step, the same reading
+// validateParallelAgents and validateHumanForks take, so a collision
+// among them is an error. A wait-mode join names every branch that
+// converges on it, which says the branches meet and not that they meet in
+// one step: a join exists so branches of unequal length can converge at
+// all, and refusing one on that ground would reject the very shape it
+// serves. That is a warning. Nodes further down two branches can land in
+// a step together as well, but which ones depends on the routes taken,
+// and assuming a combination that never happens would reject graphs that
+// are fine, so neither walk goes looking for them.
+//
+// Certainty about the writes is the other half of an error. See
+// CertainWriter: a declaration saying only that a channel may be written
+// cannot carry a diagnostic saying it will be.
+//
+// A shared append channel is not a finding. That is the supported way to
+// fan several writers into one channel, and rejecting it would break the
+// graphs that took the advice.
+func validateSuperStepWrites(g *Graph, c Contract, add func(Severity, string, string, ...any)) {
+	may := map[string]map[string]WriteKind{}
+	always := map[string]map[string]WriteKind{}
+	certain, _ := c.(CertainWriter)
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		if w := c.Writes(n); len(w) > 0 {
+			may[n.ID] = w
+		}
+		if certain == nil {
+			continue
+		}
+		if w := certain.AlwaysWrites(n); len(w) > 0 {
+			always[n.ID] = w
+		}
+	}
+	if len(may) < 2 {
+		return
+	}
+
+	// A pair two edges both fan out to, or one a route and a join both
+	// name, is one finding rather than the same sentence twice. The route
+	// walk runs first, so the stronger reading of a pair wins.
+	said := map[string]bool{}
+	once := func(channel string, nodes []string) bool {
+		key := channel + "\x00" + strings.Join(nodes, ",")
+		if said[key] {
+			return false
+		}
+		said[key] = true
+		return true
+	}
+
+	for _, e := range g.Edges {
+		for _, label := range sortedKeys(e.Routes) {
+			// Targets are deduplicated and sorted, so the writers of a
+			// channel come out in node order and a route naming one
+			// target twice does not collide with itself.
+			shared := sharedReplaceWrites(g, may, activatedTogether(g, sortedUnique(e.Routes[label])))
+			for _, name := range sortedKeys(shared) {
+				nodes := shared[name]
+				if !once(name, nodes) {
+					continue
+				}
+				if allCertain(always, nodes, name) {
+					add(Error, nodes[0], "writes channel %q in the same super-step as %v, and its replace reducer cannot combine them: route %q from %q activates them together, so declare the channel with the append reducer or sequence the nodes", name, nodes[1:], label, e.From)
+					continue
+				}
+				add(Warning, nodes[0], "may write channel %q in the same super-step as %v, and its replace reducer could not combine them: route %q from %q activates them together, but each only declares the channel as one it may write, so whether they meet depends on the route each takes", name, nodes[1:], label, e.From)
+			}
+		}
+	}
+
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		if n.Join == nil || n.Join.Any {
+			continue
+		}
+		shared := sharedReplaceWrites(g, may, sortedUnique(n.Join.Wait))
+		for _, name := range sortedKeys(shared) {
+			nodes := shared[name]
+			if !once(name, nodes) {
+				continue
+			}
+			add(Warning, nodes[0], "writes channel %q, which %v also writes, and node %q joins on all of them: its replace reducer cannot combine two writes, so the join reads whichever branch ran last, and a run landing them in one super-step stops at the merge barrier", name, nodes[1:], n.ID)
+		}
+	}
+}
+
+// activatedTogether drops the targets a route names but does not put into
+// the next super-step.
+//
+// advance does not run a wait-mode join the moment a route names it. It
+// records the arrival and holds the node until every predecessor the join
+// names has settled, which is a later super-step whenever one of those
+// runs after this route fires. Reading such a target as a sibling of the
+// rest is what reported a correctly sequenced graph as a collision. An
+// any-mode join is not held back: it runs on the first arrival, so a
+// route naming one does activate it.
+func activatedTogether(g *Graph, targets []string) []string {
+	out := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if n, ok := g.Node(t); ok && n.Join != nil && !n.Join.Any {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// sharedReplaceWrites returns the replace-reduced channels at least two of
+// nodes declare a write to, each naming its writers in the order given.
+//
+// An undeclared channel is already reported once per node by the caller,
+// and reporting the collision as well would say twice that a channel
+// nothing declares is wrong, the second time about a reducer that does
+// not exist.
+func sharedReplaceWrites(g *Graph, writes map[string]map[string]WriteKind, nodes []string) map[string][]string {
+	if len(nodes) < 2 {
+		return nil
+	}
+	byChannel := map[string][]string{}
+	for _, id := range nodes {
+		for _, name := range sortedWriteKinds(writes[id]) {
+			byChannel[name] = append(byChannel[name], id)
+		}
+	}
+	for name, ids := range byChannel {
+		ch, declared := g.Channel(name)
+		if len(ids) < 2 || !declared || ch.Reducer != ReducerReplace {
+			delete(byChannel, name)
+		}
+	}
+	return byChannel
+}
+
+// allCertain reports whether every node named promises the write rather
+// than only allowing for it.
+func allCertain(always map[string]map[string]WriteKind, nodes []string, channel string) bool {
+	for _, id := range nodes {
+		if _, ok := always[id][channel]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // nodeArgs returns the arguments a node maps onto channels, for the kinds

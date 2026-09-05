@@ -21,6 +21,7 @@ import (
 var Uppercase = Tool{
 	Name:        "uppercase",
 	Description: "Upper-cases a piece of text.",
+	Channels:    []string{"result"},
 	Parameters: map[string]any{
 		"type":       "object",
 		"properties": map[string]any{"text": map[string]any{"type": "string"}},
@@ -39,6 +40,7 @@ var Uppercase = Tool{
 var Add = Tool{
 	Name:        "add",
 	Description: "Adds two integers.",
+	Channels:    []string{"sum"},
 	Parameters: map[string]any{
 		"type": "object",
 		"properties": map[string]any{
