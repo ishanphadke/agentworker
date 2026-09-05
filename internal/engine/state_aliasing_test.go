@@ -96,14 +96,16 @@ func TestMutatingTheStateIsCaught(t *testing.T) {
 	}
 }
 
-// cloneValue deep copies []any and map[string]any, which is every shape a
-// channel holds once it has been through JSON, and nothing else. A node
-// handed a []string shares its backing array with the checkpoint, so the
-// copy does not contain that mutation. Comparing the state to its own
-// original would not see it either, since both sides would be looking at
-// the same mutated array. Rendering the values up front is what closes
-// that gap, and it is why the check is worth more than the copy alone.
-func TestMutationThroughAShallowCopyIsCaught(t *testing.T) {
+// The check reports a mutation whatever shape the value had, not only the
+// JSON shapes a decoded checkpoint holds.
+//
+// Rendering the state up front rather than comparing it to the original
+// it was copied from is what keeps that true independently of Clone. The
+// copy now reaches a []string, so a comparison against the original would
+// see this one too, but only because the copy reaches it: the rendering
+// costs a string per channel under go test and owes the copy nothing, so
+// the check does not quietly narrow if Clone ever falls short again.
+func TestMutationThroughATypedValueIsCaught(t *testing.T) {
 	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
 		if n.ID == "seed" {
 			return Result{Route: "go", Writes: Writes{"items": []string{"c", "a", "b"}}}, nil
@@ -121,10 +123,11 @@ func TestMutationThroughAShallowCopyIsCaught(t *testing.T) {
 }
 
 // Clone is what the copy above is worth, so how deep it goes is worth
-// pinning rather than assuming. It reaches all the way down through nested
-// []any and map[string]any, and no further: a []string is carried over by
-// reference, which is the gap TestMutationThroughAShallowCopyIsCaught
-// covers from the other side.
+// pinning rather than assuming. It reaches all the way down through
+// nested []any and map[string]any, and past them: a []string used to be
+// carried over by reference, which is the hole agentworker-wzc closed.
+// TestCloneCopiesAValueOfAnyShape covers the shapes; this covers the
+// depth.
 func TestCloneReachesEveryNestedJSONValue(t *testing.T) {
 	channels := []Channel{{Name: "deep", Type: TypeObject}, {Name: "typed", Type: TypeArray}}
 	s := NewState(channels)
@@ -154,8 +157,8 @@ func TestCloneReachesEveryNestedJSONValue(t *testing.T) {
 	liveTyped, _ := s.Get("typed")
 	liveTyped.([]string)[0] = "changed"
 	copiedTyped, _ := copied.Get("typed")
-	if copiedTyped.([]string)[0] != "changed" {
-		t.Error("cloneValue now deep copies []string, so the check's independent rendering may be reconsidered")
+	if copiedTyped.([]string)[0] != "a" {
+		t.Errorf("copy of the []string channel = %q, want the value at clone time", copiedTyped.([]string)[0])
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -2109,5 +2110,70 @@ edges:
 	if !parked.CreatedAt.After(before.CreatedAt) {
 		t.Errorf("the park is stamped %v, not later than the step before it at %v: the time was copied, not taken",
 			parked.CreatedAt, before.CreatedAt)
+	}
+}
+
+// TestExecuteRetryStartsFromTheStateTheStepBeganWith is the same claim
+// over the JSON shapes the retry snapshot was written for. This is the
+// claim over a value that is not one of them, and over the store a real
+// run uses.
+//
+// SQLite is the point rather than the setting. Its Save encodes each
+// channel to JSON to store it and then returns stored.Clone() rather than
+// re-reading, so the Go type a node wrote survives from one super-step to
+// the next inside a single Run and reaches the retry snapshot intact. A
+// resume decodes and gets []any back, which is why the hazard is confined
+// to one Run call and why it took a store to show it.
+func TestExecuteRetryIsNotPoisonedByAValueThatIsNotAJSONShape(t *testing.T) {
+	const def = `
+version: v1
+name: poisontyped
+entry: seed
+state:
+  items: array
+  saw: string
+nodes:
+  seed: { kind: function, fn: noop, routes: [go] }
+  work:
+    kind: tool
+    tool: web_fetch
+    retry: { per_entry: 3, max_entries: 1 }
+edges:
+  seed:
+    go: work
+`
+	undetected(t)
+
+	attempts := 0
+	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		if n.ID == "seed" {
+			return Result{Route: "go", Writes: Writes{"items": []string{"original"}}}, nil
+		}
+		items, _ := s.Get("items")
+		list := items.([]string)
+		attempts++
+		if attempts < 3 {
+			list[0] = fmt.Sprintf("poisoned by attempt %d", attempts)
+			return Result{}, errors.New("failed on the way out")
+		}
+		return Result{Writes: Writes{"saw": list[0]}}, nil
+	})
+
+	cp, err := OpenSQLite(filepath.Join(t.TempDir(), "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { cp.Close() })
+
+	e := &Executor{Graph: mustGraph(t, def), Runner: r, Checkpointer: cp}
+	final, err := e.Run(context.Background(), "t1")
+	if err != nil {
+		t.Fatalf("the third attempt succeeded, so the run should have: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("work ran %d times, want the two failures and the retry that succeeded", attempts)
+	}
+	if got, _ := final.State.Get("saw"); got != "original" {
+		t.Errorf("the retry read items[0] = %v, want %q", got, "original")
 	}
 }

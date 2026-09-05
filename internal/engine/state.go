@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 )
@@ -53,33 +54,185 @@ func (s *State) Get(channel string) (any, bool) {
 	return v, ok
 }
 
-// Clone returns a deep enough copy that the original is unaffected by
-// writes to the copy. Checkpointing takes one of these, so a resumed run
-// cannot be corrupted by whatever the live run does next.
+// Clone returns a copy nothing can reach through the original: a write
+// through one is invisible through the other, however deep it goes.
+//
+// Three things rest on that. Checkpointing takes a copy, so a resumed run
+// cannot be corrupted by whatever the live run does next. Every node in a
+// super-step reads a copy, so a node that changes what it was handed
+// cannot reach what its siblings are reading. And a retry starts from a
+// copy taken before the first attempt, so a failing attempt cannot hand
+// its leftovers down to its own retry. Each is worth exactly as far as
+// the copy reaches, which is why this reaches all the way.
 func (s *State) Clone() *State {
 	out := &State{values: make(map[string]any, len(s.values))}
+	var c cloner
 	for k, v := range s.values {
-		out.values[k] = cloneValue(v)
+		out.values[k] = c.value(v)
 	}
 	return out
 }
 
-func cloneValue(v any) any {
+// cloner copies values, remembering what it has already copied.
+//
+// One cloner covers a whole State, so a value two channels both hold is
+// one value in the copy too, and a value that reaches itself is copied
+// once instead of forever. seen is made when the first such value is met,
+// which is never for a state that has been through JSON.
+type cloner struct {
+	seen map[reference]reflect.Value
+}
+
+// reference identifies a value more than one path can reach. Type and
+// address name a pointer or a map. A slice needs its length and capacity
+// as well, since a sub-slice shares its array's address and is a
+// different value.
+type reference struct {
+	typ      reflect.Type
+	addr     uintptr
+	len, cap int
+}
+
+// value copies v and everything v can reach.
+//
+// The type switch is the whole of it for a state that came out of a
+// checkpoint, since JSON decodes into these shapes and nothing else. A
+// live run is not confined to them: reduce's replace returns the incoming
+// write verbatim, so a Runner returning a []string, a map[string]string
+// or a struct pointer in Writes puts that value in a channel, where it
+// stays until a resume decodes the state back into JSON shapes.
+// Reflection is what copies those, and it costs nothing until one turns
+// up.
+//
+// The alternative was a round trip through JSON, which reaches everything
+// too. It was not taken because it does not copy a value, it replaces it:
+// a Runner's []string comes back a []any and its ints come back float64s,
+// so a Runner that wrote a value and read it back one step later would
+// find a different one, and the reducer arithmetic toInt is careful about
+// would change under a live run. Reflection returns what was put in.
+func (c *cloner) value(v any) any {
 	switch t := v.(type) {
 	case []any:
 		out := make([]any, len(t))
 		for i, e := range t {
-			out[i] = cloneValue(e)
+			out[i] = c.value(e)
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, e := range t {
-			out[k] = cloneValue(e)
+			out[k] = c.value(e)
+		}
+		return out
+	case nil, bool, string, int, int64, float64:
+		return v
+	}
+	return c.reflected(reflect.ValueOf(v)).Interface()
+}
+
+// reflected copies a value of any other shape.
+//
+// A kind with nothing to share is returned as it is, which covers the
+// numbers and strings as well as the three that have no copy: a channel,
+// a function and an unsafe pointer are carried over. Nothing can put one
+// of those in state and keep it, since both stores encode channel values
+// as JSON and JSON refuses all three, so the value was not going to
+// survive its own step either way.
+//
+// A struct is copied whole first and then field by field, so the
+// unexported fields reflect cannot write are at least carried across.
+// They keep whatever they shared, which is the one place this stops short
+// of a full copy, and it is the price of not reaching into another
+// package's invariants with unsafe.
+func (c *cloner) reflected(v reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v
+		}
+		key := reference{typ: v.Type(), addr: v.Pointer()}
+		if done, ok := c.seen[key]; ok {
+			return done
+		}
+		out := reflect.New(v.Type().Elem())
+		c.mark(key, out)
+		out.Elem().Set(c.reflected(v.Elem()))
+		return out
+
+	case reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+		key := reference{typ: v.Type(), addr: v.Pointer(), len: v.Len(), cap: v.Cap()}
+		if done, ok := c.seen[key]; ok {
+			return done
+		}
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Cap())
+		c.mark(key, out)
+		for i := range v.Len() {
+			out.Index(i).Set(c.reflected(v.Index(i)))
+		}
+		return out
+
+	case reflect.Map:
+		if v.IsNil() {
+			return v
+		}
+		key := reference{typ: v.Type(), addr: v.Pointer()}
+		if done, ok := c.seen[key]; ok {
+			return done
+		}
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		c.mark(key, out)
+		// The key is carried over rather than copied. A map key is
+		// comparable, so in every shape a channel can hold it is a
+		// string, a number, a bool or an array or struct of those, none
+		// of which anything can write through. Copying a pointer key
+		// would make the copy a map the original's keys cannot look
+		// anything up in.
+		for it := v.MapRange(); it.Next(); {
+			out.SetMapIndex(it.Key(), c.reflected(it.Value()))
+		}
+		return out
+
+	case reflect.Array:
+		out := reflect.New(v.Type()).Elem()
+		for i := range v.Len() {
+			out.Index(i).Set(c.reflected(v.Index(i)))
+		}
+		return out
+
+	case reflect.Struct:
+		out := reflect.New(v.Type()).Elem()
+		out.Set(v)
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() {
+				out.Field(i).Set(c.reflected(v.Field(i)))
+			}
+		}
+		return out
+
+	case reflect.Interface:
+		if v.IsNil() {
+			return v
+		}
+		out := reflect.New(v.Type()).Elem()
+		// Back through value rather than straight on, so a []any or a
+		// map[string]any inside a typed value takes the switch above
+		// instead of being walked field by field.
+		if inner := c.value(v.Interface()); inner != nil {
+			out.Set(reflect.ValueOf(inner))
 		}
 		return out
 	}
 	return v
+}
+
+func (c *cloner) mark(key reference, copied reflect.Value) {
+	if c.seen == nil {
+		c.seen = map[reference]reflect.Value{}
+	}
+	c.seen[key] = copied
 }
 
 // Writes is what one node produced in a step, keyed by channel.

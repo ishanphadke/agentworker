@@ -407,15 +407,10 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 	// the state as it stood before the first attempt, and every retry gets
 	// its own copy of it.
 	//
-	// As far as Clone reaches, which is the JSON shapes a decoded
-	// checkpoint holds. cloneValue deep-copies []any and map[string]any
-	// and carries everything else by reference, so a channel a Runner
-	// filled with a []string or a map[string]string is shared with the
-	// retry and a failing attempt can still poison it. That is Clone's
-	// limit rather than this loop's, it is already written down at
-	// TestCloneReachesEveryNestedJSONValue, and it heals across a process
-	// boundary because a resumed run decodes its state from JSON. See
-	// agentworker-wzc.
+	// All the way, whatever shape the value has. Clone reaches past the
+	// JSON shapes a decoded checkpoint holds, so a channel a Runner
+	// filled with a []string or a map[string]string is copied for the
+	// retry like any other.
 	//
 	// The first attempt is handed s itself. A node that cannot retry would
 	// otherwise pay for a copy nothing ever reads, and the copy runNode

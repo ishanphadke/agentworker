@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -297,5 +298,266 @@ func TestCloneDeepCopiesNestedValues(t *testing.T) {
 	inner := got.(map[string]any)["inner"]
 	if !reflect.DeepEqual(inner, []any{1, 2}) {
 		t.Errorf("snapshot was mutated through the live state: %#v", inner)
+	}
+}
+
+// Clone is what three callers rest on: the copy runNodeIsolated hands a
+// node, the snapshot a retry starts from, and the checkpoint Fork copies.
+// None of them holds for a value that is not a JSON shape unless the copy
+// reaches it, so what Clone copies is the whole of what those guarantees
+// are worth.
+//
+// The Go type has to survive the copy as well. A Runner that wrote a
+// []string reads a []string back within the run, and a copy that handed it
+// a []any instead would break the type assertion that Runner's own next
+// step makes.
+func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
+	type box struct {
+		Tags  []string
+		Extra map[string]int
+	}
+
+	channels := []Channel{
+		{Name: "typedList", Type: TypeArray},
+		{Name: "typedMap", Type: TypeObject},
+		{Name: "pointer", Type: TypeObject},
+		{Name: "structValue", Type: TypeObject},
+		{Name: "underJSON", Type: TypeArray},
+	}
+	s := NewState(channels)
+	if err := s.Merge(channels, map[string]Writes{"n": {
+		"typedList":   []string{"original"},
+		"typedMap":    map[string]int{"n": 1},
+		"pointer":     &box{Tags: []string{"original"}, Extra: map[string]int{"n": 1}},
+		"structValue": box{Tags: []string{"original"}},
+		"underJSON":   []any{map[string]any{"typed": []string{"original"}}},
+	}}); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+
+	copied := s.Clone()
+
+	live := func(name string) any {
+		v, ok := s.Get(name)
+		if !ok {
+			t.Fatalf("channel %q missing", name)
+		}
+		return v
+	}
+	live("typedList").([]string)[0] = "changed"
+	live("typedMap").(map[string]int)["n"] = 99
+	live("pointer").(*box).Tags[0] = "changed"
+	live("pointer").(*box).Extra["n"] = 99
+	live("structValue").(box).Tags[0] = "changed"
+	live("underJSON").([]any)[0].(map[string]any)["typed"].([]string)[0] = "changed"
+
+	for _, tc := range []struct {
+		channel string
+		got     func(any) any
+		want    any
+	}{
+		{"typedList", func(v any) any { return v.([]string)[0] }, "original"},
+		{"typedMap", func(v any) any { return v.(map[string]int)["n"] }, 1},
+		{"pointer", func(v any) any { return v.(*box).Tags[0] }, "original"},
+		{"pointer", func(v any) any { return v.(*box).Extra["n"] }, 1},
+		{"structValue", func(v any) any { return v.(box).Tags[0] }, "original"},
+		{"underJSON", func(v any) any {
+			return v.([]any)[0].(map[string]any)["typed"].([]string)[0]
+		}, "original"},
+	} {
+		v, _ := copied.Get(tc.channel)
+		if got := tc.got(v); got != tc.want {
+			t.Errorf("copy of %q reads %#v, want %#v: the live state was mutated through it", tc.channel, got, tc.want)
+		}
+	}
+}
+
+// Two channels holding one object still hold one object afterwards, and a
+// value that reaches itself terminates instead of recursing until the
+// stack runs out. Both fall out of tracking what has already been copied,
+// which is the only thing that can answer either question.
+func TestCloneKeepsSharingAndTerminatesOnACycle(t *testing.T) {
+	type node struct {
+		Name string
+		Self *node
+	}
+
+	shared := &node{Name: "shared"}
+	loop := &node{Name: "loop"}
+	loop.Self = loop
+
+	channels := []Channel{
+		{Name: "a", Type: TypeObject},
+		{Name: "b", Type: TypeObject},
+		{Name: "cycle", Type: TypeObject},
+	}
+	s := NewState(channels)
+	if err := s.Merge(channels, map[string]Writes{"n": {
+		"a":     shared,
+		"b":     shared,
+		"cycle": loop,
+	}}); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+
+	copied := s.Clone()
+
+	a, _ := copied.Get("a")
+	b, _ := copied.Get("b")
+	if a.(*node) != b.(*node) {
+		t.Error("the two channels held one object and the copy split them in two")
+	}
+	if a.(*node) == shared {
+		t.Error("the copy is the original object, so a write to one is a write to the other")
+	}
+
+	cycle, _ := copied.Get("cycle")
+	if got := cycle.(*node); got.Self != got {
+		t.Errorf("the copy of a value that pointed at itself points at %p, want itself", got.Self)
+	}
+	if cycle.(*node) == loop {
+		t.Error("the cycle was carried over by reference rather than copied")
+	}
+}
+
+// What the copy cannot reach, said out loud. A channel and a function have
+// no copy that means anything, so they are carried over as they are.
+// Nothing can put one in state and keep it: both checkpoint stores encode
+// values as JSON, which refuses either, so this is the shape of a value
+// that was never going to survive its own step.
+func TestCloneCarriesOverWhatHasNoCopy(t *testing.T) {
+	ch := make(chan int)
+	channels := []Channel{{Name: "ch", Type: TypeObject}}
+	s := NewState(channels)
+	if err := s.Merge(channels, map[string]Writes{"n": {"ch": ch}}); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+
+	got, _ := s.Clone().Get("ch")
+	if got.(chan int) != ch {
+		t.Error("a channel came back as something other than itself")
+	}
+}
+
+// A fork continues a run in a thread of its own, and Fork's contract says
+// the source thread is not touched. That rests entirely on Clone: under
+// MemoryCheckpointer nothing between the source's stored checkpoint and
+// the state a node in the fork is handed does anything but Clone it, so a
+// value the copy does not reach is one object shared by both threads.
+//
+// It lives here rather than beside the other fork tests because the
+// subject is Clone's reach; Fork is how the shortfall becomes visible.
+func TestForkDoesNotShareAValueWithTheSourceThread(t *testing.T) {
+	const def = `
+version: v1
+name: forkalias
+entry: work
+state:
+  items: array
+nodes:
+  work: { kind: function, fn: noop }
+`
+	undetected(t)
+	ctx := context.Background()
+
+	r := RunnerFunc(func(ctx context.Context, n *Node, s *State) (Result, error) {
+		items, _ := s.Get("items")
+		items.([]string)[0] = "mutated by the fork"
+		return Result{}, nil
+	})
+
+	e, cp := newExec(t, def, r)
+	if _, err := e.Start(ctx, "t1", Writes{"items": []string{"original"}}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := e.Fork(ctx, "t1", 0, "t2"); err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if _, err := e.Run(ctx, "t2"); err != nil {
+		t.Fatalf("run of the fork: %v", err)
+	}
+
+	source, err := cp.Get(ctx, "t1", 0)
+	if err != nil {
+		t.Fatalf("Get of the source: %v", err)
+	}
+	items, _ := source.State.Get("items")
+	if got := items.([]string)[0]; got != "original" {
+		t.Errorf("the source thread's checkpoint reads %q, want %q: the fork reached into it", got, "original")
+	}
+}
+
+// largeJSONState is the shape a run actually carries: an append-only
+// message log and a nested object, in the []any and map[string]any a
+// decoded checkpoint holds. step clones one of these per super-step and
+// once more per node, so this is the path the cost has to stay off.
+func largeJSONState(messages int) *State {
+	log := make([]any, messages)
+	for i := range log {
+		log[i] = map[string]any{
+			"role":    "assistant",
+			"content": "a paragraph of model output, roughly the length of one turn in a long conversation",
+			"tokens":  128,
+			"tools":   []any{"read_file", "web_fetch"},
+			"meta":    map[string]any{"step": i, "cached": false},
+		}
+	}
+	channels := []Channel{{Name: "log", Type: TypeArray}, {Name: "notes", Type: TypeObject}}
+	s := NewState(channels)
+	if err := s.Merge(channels, map[string]Writes{"n": {
+		"log":   log,
+		"notes": map[string]any{"open": []any{"one", "two", "three"}, "count": 3},
+	}}); err != nil {
+		panic(err)
+	}
+	return s
+}
+
+// largeTypedState is the same content in the shapes only a live run holds,
+// which is the path reflection pays for.
+func largeTypedState(messages int) *State {
+	type message struct {
+		Role    string
+		Content string
+		Tokens  int
+		Tools   []string
+		Meta    map[string]int
+	}
+	log := make([]*message, messages)
+	for i := range log {
+		log[i] = &message{
+			Role:    "assistant",
+			Content: "a paragraph of model output, roughly the length of one turn in a long conversation",
+			Tokens:  128,
+			Tools:   []string{"read_file", "web_fetch"},
+			Meta:    map[string]int{"step": i},
+		}
+	}
+	channels := []Channel{{Name: "log", Type: TypeArray}, {Name: "notes", Type: TypeObject}}
+	s := NewState(channels)
+	if err := s.Merge(channels, map[string]Writes{"n": {
+		"log":   log,
+		"notes": map[string]string{"open": "one", "next": "two"},
+	}}); err != nil {
+		panic(err)
+	}
+	return s
+}
+
+func BenchmarkCloneJSONState(b *testing.B) {
+	s := largeJSONState(200)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		s.Clone()
+	}
+}
+
+func BenchmarkCloneTypedState(b *testing.B) {
+	s := largeTypedState(200)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		s.Clone()
 	}
 }

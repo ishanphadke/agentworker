@@ -59,9 +59,12 @@ var detectMutation = testing.Testing()
 // render renders each channel to a string.
 //
 // A string is what makes the comparison independent of the copy. Comparing
-// the state to the original it was copied from would miss a mutation
-// through anything cloneValue does not deep copy, since both sides would
-// be looking at the same mutated value and agree.
+// the state to the original it was copied from would answer the question
+// only as far as Clone reaches, since anything the copy left shared would
+// have both sides looking at one mutated value and agreeing. Clone now
+// reaches everything, so the two would agree today, and a rendering costs
+// a string per channel under go test: cheap enough that the check need
+// not rest on the thing it exists to check.
 func render(s *State) map[string]string {
 	out := make(map[string]string, len(s.values))
 	for name, v := range s.values {
