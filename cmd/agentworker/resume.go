@@ -228,7 +228,7 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	aliases, _, err := readModels(home, ro.models)
+	aliases, aliasSource, err := readModels(home, ro.models)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -276,6 +276,21 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: ro.modelURL, Aliases: aliases}, mem, embed, docRoot)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	// The same runner-aware pass "agent run" and "agent validate" run,
+	// here because this is the one path that applies an approval to a
+	// definition nobody has checked since the thread parked. Approve's own
+	// guard compares fingerprints, and a fingerprint deliberately ignores
+	// the channels: a reducer is real but it is not what an approval was
+	// about. So a channel edited from replace to add while the person
+	// decided passes that guard, and without this the parked tool's
+	// absolute write compounds into the new reducer, which is the exact
+	// corruption validate refuses at author time. Before Approve, so a
+	// definition the runners cannot honour is refused rather than half
+	// applied.
+	if failed := checkContracts(g, registry, aliases, aliasSource, o.path, stderr); failed {
 		return 1
 	}
 

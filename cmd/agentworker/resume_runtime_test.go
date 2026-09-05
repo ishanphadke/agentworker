@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/sqlitestore"
 )
 
@@ -87,6 +88,50 @@ nodes:
 edges:
   shout:
     next: total
+`
+
+// sumsDef is one tool node writing one integer channel, which is the
+// smallest graph a reducer edit can corrupt: "add" writes the value the
+// channel should hold, so switching the channel to the add reducer while
+// the run is parked makes that value compound with what is already there.
+const sumsDef = `
+version: v1
+name: sums
+entry: total
+
+state:
+  a:   { type: integer }
+  b:   { type: integer }
+  sum: { type: integer }
+
+nodes:
+  total:
+    kind: tool
+    tool: add
+    args:
+      a: a
+      b: b
+`
+
+// sumsAddReducerDef is sumsDef with sum switched to the add reducer, the
+// edit a person makes to the definition while the thread waits.
+const sumsAddReducerDef = `
+version: v1
+name: sums
+entry: total
+
+state:
+  a:   { type: integer }
+  b:   { type: integer }
+  sum: { type: integer, reducer: add }
+
+nodes:
+  total:
+    kind: tool
+    tool: add
+    args:
+      a: a
+      b: b
 `
 
 // TestAgentResumeInheritsTheRunsModelURL is the agent-node half of the
@@ -373,5 +418,57 @@ func forgetThreadOptions(t *testing.T, home, thread string) {
 	defer db.Close()
 	if _, err := db.Exec(`DELETE FROM thread_options WHERE thread_id = ?`, thread); err != nil {
 		t.Fatalf("forgetting thread %q's options: %v", thread, err)
+	}
+}
+
+// A channel edited while the thread waited is the corruption resume had no
+// guard against: the fingerprint deliberately ignores reducers, so Approve
+// admits the answer, and without a contract pass the tool's absolute write
+// compounds into the add reducer. Resume refuses instead, before Approve
+// records anything.
+func TestAgentResumeRefusesAChangedChannelReducer(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "sums.yaml", sumsDef)
+
+	code, stdout, stderr := runCLI(t, home,
+		"--thread", "sum-1",
+		"--set", "a=2", "--set", "b=3", "--set", "sum=5",
+		path)
+	if code != exitParked {
+		t.Fatalf("setup run exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+
+	// The edit lands while the person decides.
+	if err := os.WriteFile(path, []byte(sumsAddReducerDef), 0o600); err != nil {
+		t.Fatalf("editing the definition: %v", err)
+	}
+
+	code, stdout, stderr = resumeCLI(t, home, path, "sum-1", "approve")
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (refused)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "failed contract validation") {
+		t.Errorf("stderr does not report the contract failure:\n%s", stderr)
+	}
+	if !strings.Contains(stderr, "add reducer") {
+		t.Errorf("stderr does not name the reducer the write cannot go into:\n%s", stderr)
+	}
+
+	// Nothing was written: the thread is still waiting, so the answer can
+	// still be given against the definition it was asked under.
+	checkpoints, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("opening the checkpoint store: %v", err)
+	}
+	defer checkpoints.Close()
+	latest, err := checkpoints.Latest(context.Background(), "sum-1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if latest.Status != engine.StatusAwaitingApproval {
+		t.Errorf("thread is %s, want still awaiting approval: the refusal wrote a checkpoint", latest.Status)
+	}
+	if sum, _ := latest.State.Get("sum"); sum != int64(5) {
+		t.Errorf("sum = %#v, want 5 unchanged", sum)
 	}
 }
