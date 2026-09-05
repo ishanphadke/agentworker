@@ -25,6 +25,16 @@ import (
 // Handler does the work and returns the channel writes the call produced.
 // It must not be called for a call permissions did not allow; ToolRunner
 // enforces that, not the Handler itself.
+//
+// The context Handler is given carries Timeout as a deadline, and it is
+// cancelled when the run is. A Handler should pass it to everything it
+// calls that takes one, which is every database and network call in the
+// standard library: that is what lets work in flight stop rather than
+// run on unwatched. It is not what bounds the call. ToolRunner abandons
+// a Handler that overruns whether or not it cooperates, because Go's
+// file operations take no context at all and a stalled mount would
+// otherwise block forever (see ToolRunner.execute for what abandoning
+// does and does not buy).
 type Tool struct {
 	Name        string
 	Description string
