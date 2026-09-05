@@ -146,10 +146,12 @@ func TestEmbedSendsTheAliasTargetAndReportsIt(t *testing.T) {
 // reaches the server is the table's target and never the alias. Agent
 // nodes have no runner yet, so theirs are checked against the table
 // directly: the same names, the same table, once a runner exists. A model
-// node Run refuses before sending (house-style's grade declares routes
-// its enum does not match, which is the sample's own defect and nothing
-// to do with aliases) is checked the same way, and the refusal is logged
-// so it stays visible.
+// node Run refuses before sending is checked the same way, and the refusal
+// is logged so it stays visible. No shipped sample refuses today, since
+// Validate now rejects a model node whose routes and schema enum disagree
+// (agentworker-8mh) and that was the one thing making one refuse. The path
+// is kept because a refusal for some other reason must still not be read
+// as an alias failure.
 func TestShippedSamplesResolveTheirAliasesThroughATable(t *testing.T) {
 	root, err := filepath.Abs("../engine/testdata/workflows")
 	if err != nil {

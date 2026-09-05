@@ -14,7 +14,6 @@ state:
   copy: string
   html: string
   findings: { type: array, reducer: append }
-  severity: string
   build_log: string
   deploy_url: string
 

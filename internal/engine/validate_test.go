@@ -30,7 +30,11 @@ nodes:
     model: fast
     prompt: Route this.
     routes: [simple, hard]
-    output_schema: { type: object, properties: { score: { type: number } } }
+    output_schema:
+      type: object
+      properties:
+        score: { type: number }
+        difficulty: { type: string, enum: [simple, hard] }
     outputs: { score: scores }
   simple_answer:
     kind: model
@@ -810,5 +814,173 @@ edges:
 `
 	if _, err := Load([]byte(def), nil); err != nil {
 		t.Fatalf("a model node that only routes was rejected: %v", err)
+	}
+}
+
+// The rule validateModelRoutes restates from models.routeProperty, pinned
+// case by case so a change on either side of the package boundary has to be
+// deliberate. The mismatch case is the one the corpus shipped for a while:
+// house-style.yaml's grade node declared routes its schema never offered,
+// so the graph loaded, validated, and then failed on its first entry with
+// the model call already paid for.
+func TestValidateChecksRoutesAgainstTheSchemaEnum(t *testing.T) {
+	// def puts a schema and a route list on a model node with two ways out,
+	// which is the shape the rule applies to.
+	def := func(schema, routes string) string {
+		return "version: v1\nname: x\nentry: n\nnodes:\n" +
+			"  n: { kind: model, model: fast, prompt: p, output_schema: " + schema + ", outputs: {}, routes: " + routes + " }\n" +
+			"  a: { kind: function, fn: f }\n  b: { kind: function, fn: f }\n" +
+			"edges:\n  n:\n    a: a\n    b: b\n"
+	}
+
+	tests := []struct {
+		name    string
+		schema  string
+		routes  string
+		wantErr string
+	}{
+		{
+			"no property offers the labels",
+			"{ type: object, properties: { note: { type: string } } }",
+			"[a, b]",
+			`node "n" declares routes [a b] but its output_schema has no property whose enum matches them`,
+		},
+		{
+			"an enum offering more than the node routes on",
+			"{ type: object, properties: { pick: { type: string, enum: [a, b, c] } } }",
+			"[a, b]",
+			"has no property whose enum matches them",
+		},
+		{
+			"an enum offering fewer than the node routes on",
+			"{ type: object, properties: { pick: { type: string, enum: [a] } } }",
+			"[a, b]",
+			"has no property whose enum matches them",
+		},
+		{
+			"an enum of something other than strings",
+			"{ type: object, properties: { pick: { enum: [1, 2] } } }",
+			"[a, b]",
+			"has no property whose enum matches them",
+		},
+		{
+			"two properties both offering the labels",
+			"{ type: object, properties: { pick: { type: string, enum: [a, b] }, choice: { type: string, enum: [b, a] } } }",
+			"[a, b]",
+			`properties [choice pick] all declare an enum matching them`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := Validate(mustParse(t, def(tc.schema, tc.routes)))
+			if err == nil {
+				t.Fatalf("Validate accepted a definition it must reject: %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q\nwant it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("a matching enum is accepted", func(t *testing.T) {
+		good := def("{ type: object, properties: { pick: { type: string, enum: [b, a] } } }", "[a, b]")
+		if err := Validate(mustParse(t, good)); err != nil {
+			t.Fatalf("Validate rejected a node whose enum offers exactly its routes: %v", err)
+		}
+	})
+}
+
+// Order is not part of the match, and the property carrying the label need
+// not be named anything in particular nor be mapped to a channel. The
+// samples use "risk_level" and "severity", never "route".
+func TestValidateFindsTheRoutePropertyByItsEnumAlone(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: assess
+state:
+  risks: { type: array, reducer: append }
+nodes:
+  assess:
+    kind: model
+    model: smart
+    prompt: p
+    output_schema:
+      type: object
+      properties:
+        risk_level: { type: string, enum: [high, low, medium] }
+        risks: { type: array, items: { type: string } }
+    outputs: { risks: risks }
+    routes: [low, medium, high]
+  a: { kind: function, fn: f }
+  b: { kind: function, fn: f }
+  c: { kind: function, fn: f }
+edges:
+  assess:
+    low: a
+    medium: b
+    high: c
+`
+	if err := Validate(mustParse(t, def)); err != nil {
+		t.Fatalf("Validate rejected a node whose route property is found by its enum: %v", err)
+	}
+}
+
+// A node with one way out may leave its label unstated, and a node with
+// none emits nothing at all, so neither needs a property to pick from.
+// Demanding one would reject most of the corpus.
+func TestValidateDoesNotDemandAnEnumBelowTwoRoutes(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: draft
+state:
+  text: string
+nodes:
+  draft:
+    kind: model
+    model: fast
+    prompt: p
+    output_schema: { type: object, properties: { text: { type: string } } }
+    outputs: { text: text }
+    routes: [drafted]
+  send:
+    kind: model
+    model: fast
+    prompt: p
+    output_schema: { type: object, properties: { text: { type: string } } }
+    outputs: { text: text }
+edges:
+  draft:
+    drafted: send
+`
+	if err := Validate(mustParse(t, def)); err != nil {
+		t.Fatalf("Validate rejected a node that needs no route property: %v", err)
+	}
+}
+
+// Routes with no schema is already reported under its own message, and
+// saying it a second time in different words would make one mistake look
+// like two.
+func TestValidateReportsAMissingSchemaOnlyOnce(t *testing.T) {
+	const def = `
+version: v1
+name: x
+entry: n
+nodes:
+  n: { kind: model, model: fast, prompt: p, routes: [a, b] }
+  a: { kind: function, fn: f }
+  b: { kind: function, fn: f }
+edges:
+  n:
+    a: a
+    b: b
+`
+	err := Validate(mustParse(t, def))
+	if err == nil {
+		t.Fatal("a model node with routes and no output_schema should be rejected")
+	}
+	if got := strings.Count(err.Error(), "output_schema"); got != 1 {
+		t.Errorf("output_schema is named %d times, want once:\n%s", got, err)
 	}
 }

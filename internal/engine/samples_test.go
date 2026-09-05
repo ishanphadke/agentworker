@@ -241,7 +241,15 @@ func TestValidSamplesDeclareTheirModelIO(t *testing.T) {
 					continue
 				}
 				checked++
-				if n.Model.OutputSchema != nil && len(n.Model.Outputs) == 0 {
+				// nil rather than empty, which is the test validate.go
+				// makes on the same node. An absent outputs parses to a
+				// nil map and an empty one does not, and that difference
+				// is how an author says a node stores nothing on purpose.
+				// Reading the length instead collapses the two and fails
+				// every route-only node written in the documented style,
+				// which house-style.yaml grade node exists in the corpus
+				// to catch.
+				if n.Model.OutputSchema != nil && n.Model.Outputs == nil {
 					t.Errorf("node %q declares an output_schema with nowhere to put what it produces", n.ID)
 				}
 				props, _ := n.Model.OutputSchema["properties"].(map[string]any)
@@ -264,6 +272,66 @@ func TestValidSamplesDeclareTheirModelIO(t *testing.T) {
 	}
 	if checked == 0 {
 		t.Fatal("walked no model nodes, so this proves nothing")
+	}
+}
+
+// Every model node in a valid sample that can take more than one route has
+// to offer a schema property whose enum is exactly those routes, since that
+// property is where models.Runner reads the label out of.
+//
+// Validate enforces this, so this walks the corpus for the reason the model
+// IO walk does: three nodes across two samples once declared routes no enum
+// offered, and every one of them loaded clean and then failed on its first
+// entry with the model call already paid for. What this asserts is that the
+// corpus stays clean, not that the rule is right, which validate_test.go
+// pins on its own.
+//
+// The route-only count is here for a second reason. The corpus is what
+// keeps the outputs check in TestValidSamplesDeclareTheirModelIO honest,
+// and a corpus holding no outputs: {} at all would let that check drift
+// back to reading a length without anything noticing.
+func TestValidSamplesOfferAnEnumForEveryRoute(t *testing.T) {
+	resolver := dirResolver{root: samplesRoot}
+
+	var routing, routeOnly int
+	for _, path := range samplePaths(t, "valid") {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("reading: %v", err)
+			}
+			g, err := Load(data, resolver)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+
+			for _, n := range g.Nodes {
+				if n.Kind != KindModel {
+					continue
+				}
+				if n.Model.OutputSchema != nil && n.Model.Outputs != nil && len(n.Model.Outputs) == 0 {
+					routeOnly++
+				}
+				if len(n.Routes) <= 1 {
+					continue
+				}
+				routing++
+				if n.Model.OutputSchema == nil {
+					t.Errorf("node %q can take routes %v and declares no output_schema to pick one from", n.ID, n.Routes)
+					continue
+				}
+				if got := routePropertyNames(n.Model.OutputSchema, n.Routes); len(got) != 1 {
+					t.Errorf("node %q can take routes %v, and the properties whose enum offers exactly those are %v, want exactly one", n.ID, n.Routes, got)
+				}
+			}
+		})
+	}
+
+	if routing == 0 {
+		t.Fatal("walked no routing model nodes, so this proves nothing")
+	}
+	if routeOnly == 0 {
+		t.Error("no valid sample has a model node with outputs: {}, so nothing in the corpus exercises the route-only escape hatch")
 	}
 }
 

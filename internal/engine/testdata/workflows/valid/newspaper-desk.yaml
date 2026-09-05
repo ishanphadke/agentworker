@@ -9,6 +9,10 @@ description: Edits and publishes a submitted article.
 
 entry: triage
 
+# claims and evidence belong to the inlined fact-check subgraph rather than
+# to this workflow. Inlining renames only the channels the subgraph node
+# maps, so an unmapped one keeps its own name and binds to the parent
+# channel called that, which is why the parent has to declare it.
 state:
   submission: string
   article: string
@@ -17,7 +21,6 @@ state:
   evidence: { type: array, reducer: append }
   claims: { type: array, reducer: append }
   verdict: string
-  severity: string
   revisions: { type: integer, reducer: add }
 
 nodes:

@@ -25,13 +25,20 @@ nodes:
       text: text
     prompt: |
       List every checkable factual claim in the text. Do not evaluate them.
+      Say whether the text made any.
     output_schema:
       type: object
       properties:
         claims:
           type: array
           items: { type: string }
-      required: [claims]
+        outcome:
+          type: string
+          enum: [found, none]
+      required: [claims, outcome]
+    # outcome carries the route label and is deliberately unmapped: a
+    # property picks the edge whether or not it is also stored, and no later
+    # node asks which way this one went.
     outputs:
       claims: claims
     routes: [found, none]

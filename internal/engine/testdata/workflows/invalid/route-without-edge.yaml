@@ -25,7 +25,7 @@ nodes:
     output_schema:
       type: object
       properties:
-        urgency: { type: string }
+        urgency: { type: string, enum: [urgent, routine] }
       required: [urgency]
     outputs:
       urgency: urgency
