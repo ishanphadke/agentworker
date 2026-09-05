@@ -79,6 +79,13 @@ func (s *State) Clone() *State {
 // one value in the copy too, and a value that reaches itself is copied
 // once instead of forever. seen is made when the first such value is met,
 // which is never for a state that has been through JSON.
+//
+// The two shapes value handles without reflection are not tracked, so a
+// []any or a map[string]any holding itself still recurses until the stack
+// runs out, which is what it did before any of this. Tracking them would
+// cost the common path a lookup per container to catch a value neither
+// store could ever have written back, since both encode channel values as
+// JSON and JSON refuses a cycle.
 type cloner struct {
 	seen map[reference]reflect.Value
 }
