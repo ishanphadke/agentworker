@@ -1,6 +1,7 @@
 package functions
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -54,6 +55,96 @@ func TestChunkDocumentSplitsACRLFDocument(t *testing.T) {
 		if chunks[i] != want {
 			t.Errorf("chunk %d is %q, want %q: a stray carriage return rides into the record", i, chunks[i], want)
 		}
+	}
+}
+
+// The rest of the boundary cases a real corpus mixes together. Chunking
+// decides how many records one document becomes, so a boundary it misses
+// is a record that never exists, and one it invents is an empty record.
+func TestChunkDocumentParagraphBoundaryCases(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want []string
+	}{
+		// Two sources concatenated, or a CRLF file edited on a Unix
+		// machine. Each boundary has to count on its own terms rather than
+		// the document having to pick one convention throughout.
+		{
+			name: "mixed CRLF and LF boundaries",
+			text: "First.\r\n\r\nSecond.\n\nThird.\r\n\nFourth.",
+			want: []string{"First.", "Second.", "Third.", "Fourth."},
+		},
+		// A single line break wraps a paragraph, it does not end one, and
+		// normalizing must not leave a carriage return inside the record.
+		{
+			name: "CRLF wrapping inside one paragraph",
+			text: "One clause,\r\nwrapped across two lines.",
+			want: []string{"One clause,\nwrapped across two lines."},
+		},
+		{
+			name: "no paragraph break at all",
+			text: "A single unbroken sentence.",
+			want: []string{"A single unbroken sentence."},
+		},
+		// A trailing boundary ends the last chunk. It must not open an
+		// empty one: an empty record is indistinguishable from a real chunk
+		// that ingested as nothing.
+		{
+			name: "trailing LF break",
+			text: "First.\n\nSecond.\n\n",
+			want: []string{"First.", "Second."},
+		},
+		{
+			name: "trailing CRLF break",
+			text: "First.\r\n\r\nSecond.\r\n\r\n",
+			want: []string{"First.", "Second."},
+		},
+		{
+			name: "leading CRLF break",
+			text: "\r\n\r\nFirst.\r\n\r\nSecond.",
+			want: []string{"First.", "Second."},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writes, route, err := chunkDocument(map[string]any{"text": tc.text})
+			if err != nil {
+				t.Fatalf("chunkDocument: %v", err)
+			}
+			if route != "chunked" {
+				t.Errorf("route = %q, want %q", route, "chunked")
+			}
+			got, _ := writes["ingest_chunks"].([]any)
+			want := make([]any, len(tc.want))
+			for i, w := range tc.want {
+				want[i] = w
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("chunks = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
+// A CRLF document chunks identically to the LF spelling of the same text,
+// which is agentworker-6us's acceptance criterion stated directly: the
+// line-ending convention a file was authored under must not change how
+// many records it becomes.
+func TestChunkDocumentCRLFMatchesLF(t *testing.T) {
+	const lf = "Clause one.\n\nClause two.\nStill clause two.\n\nClause three."
+	crlfWrites, _, err := chunkDocument(map[string]any{
+		"text": strings.ReplaceAll(lf, "\n", "\r\n"),
+	})
+	if err != nil {
+		t.Fatalf("chunkDocument(CRLF): %v", err)
+	}
+	lfWrites, _, err := chunkDocument(map[string]any{"text": lf})
+	if err != nil {
+		t.Fatalf("chunkDocument(LF): %v", err)
+	}
+	if !reflect.DeepEqual(crlfWrites, lfWrites) {
+		t.Errorf("CRLF chunked to %#v, LF to %#v: the two spellings must agree", crlfWrites["ingest_chunks"], lfWrites["ingest_chunks"])
 	}
 }
 
