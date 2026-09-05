@@ -313,8 +313,11 @@ func TestCloneDeepCopiesNestedValues(t *testing.T) {
 // step makes.
 func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
 	type box struct {
-		Tags  []string
-		Extra map[string]int
+		Tags   []string
+		Extra  map[string]int
+		Any    any
+		Pair   [2][]string
+		Absent []string
 	}
 
 	channels := []Channel{
@@ -326,9 +329,14 @@ func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
 	}
 	s := NewState(channels)
 	if err := s.Merge(channels, map[string]Writes{"n": {
-		"typedList":   []string{"original"},
-		"typedMap":    map[string]int{"n": 1},
-		"pointer":     &box{Tags: []string{"original"}, Extra: map[string]int{"n": 1}},
+		"typedList": []string{"original"},
+		"typedMap":  map[string]int{"n": 1},
+		"pointer": &box{
+			Tags:  []string{"original"},
+			Extra: map[string]int{"n": 1},
+			Any:   []any{map[string]any{"under": "original"}},
+			Pair:  [2][]string{{"original"}, {"original"}},
+		},
 		"structValue": box{Tags: []string{"original"}},
 		"underJSON":   []any{map[string]any{"typed": []string{"original"}}},
 	}}); err != nil {
@@ -348,6 +356,8 @@ func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
 	live("typedMap").(map[string]int)["n"] = 99
 	live("pointer").(*box).Tags[0] = "changed"
 	live("pointer").(*box).Extra["n"] = 99
+	live("pointer").(*box).Any.([]any)[0].(map[string]any)["under"] = "changed"
+	live("pointer").(*box).Pair[1][0] = "changed"
 	live("structValue").(box).Tags[0] = "changed"
 	live("underJSON").([]any)[0].(map[string]any)["typed"].([]string)[0] = "changed"
 
@@ -360,6 +370,11 @@ func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
 		{"typedMap", func(v any) any { return v.(map[string]int)["n"] }, 1},
 		{"pointer", func(v any) any { return v.(*box).Tags[0] }, "original"},
 		{"pointer", func(v any) any { return v.(*box).Extra["n"] }, 1},
+		{"pointer", func(v any) any {
+			return v.(*box).Any.([]any)[0].(map[string]any)["under"]
+		}, "original"},
+		{"pointer", func(v any) any { return v.(*box).Pair[1][0] }, "original"},
+		{"pointer", func(v any) any { return v.(*box).Absent == nil }, true},
 		{"structValue", func(v any) any { return v.(box).Tags[0] }, "original"},
 		{"underJSON", func(v any) any {
 			return v.([]any)[0].(map[string]any)["typed"].([]string)[0]
@@ -376,6 +391,12 @@ func TestCloneCopiesAValueOfAnyShape(t *testing.T) {
 // value that reaches itself terminates instead of recursing until the
 // stack runs out. Both fall out of tracking what has already been copied,
 // which is the only thing that can answer either question.
+//
+// A slice is tracked by its length and capacity as well as its address,
+// since a sub-slice starts at the same address as the slice it came from
+// and is a different value. Without that the copy of the shorter one
+// would be the copy of the longer one, which is a value of the wrong
+// length nobody wrote.
 func TestCloneKeepsSharingAndTerminatesOnACycle(t *testing.T) {
 	type node struct {
 		Name string
@@ -385,22 +406,57 @@ func TestCloneKeepsSharingAndTerminatesOnACycle(t *testing.T) {
 	shared := &node{Name: "shared"}
 	loop := &node{Name: "loop"}
 	loop.Self = loop
+	full := []string{"a", "b", "c"}
+	counts := map[string]int{"n": 1}
+
+	// A slice of its own element type reaches itself the way a pointer
+	// does, and takes the same answer.
+	type ring []any
+	loopingSlice := ring{nil}
+	loopingSlice[0] = loopingSlice
 
 	channels := []Channel{
 		{Name: "a", Type: TypeObject},
 		{Name: "b", Type: TypeObject},
 		{Name: "cycle", Type: TypeObject},
+		{Name: "aliases", Type: TypeArray},
 	}
 	s := NewState(channels)
 	if err := s.Merge(channels, map[string]Writes{"n": {
-		"a":     shared,
-		"b":     shared,
-		"cycle": loop,
+		"a":       shared,
+		"b":       shared,
+		"cycle":   loop,
+		"aliases": []any{full, full, full[:1], counts, counts, loopingSlice},
 	}}); err != nil {
 		t.Fatalf("Merge: %v", err)
 	}
 
 	copied := s.Clone()
+
+	aliases, _ := copied.Get("aliases")
+	list := aliases.([]any)
+	if got := list[0].([]string); len(got) != 3 || got[0] != "a" {
+		t.Errorf("copy of the slice = %#v, want the three it held", got)
+	}
+	if reflect.ValueOf(list[0]).Pointer() != reflect.ValueOf(list[1]).Pointer() {
+		t.Error("one slice reached twice came back as two slices")
+	}
+	if got := list[2].([]string); len(got) != 1 {
+		t.Errorf("copy of the sub-slice = %#v, want the one element it held", got)
+	}
+	if reflect.ValueOf(list[3]).Pointer() != reflect.ValueOf(list[4]).Pointer() {
+		t.Error("one map reached twice came back as two maps")
+	}
+	if reflect.ValueOf(list[3]).Pointer() == reflect.ValueOf(counts).Pointer() {
+		t.Error("the map was carried over by reference rather than copied")
+	}
+	copiedRing := list[5].(ring)
+	if reflect.ValueOf(copiedRing[0]).Pointer() != reflect.ValueOf(copiedRing).Pointer() {
+		t.Error("the copy of a slice that held itself holds something else")
+	}
+	if reflect.ValueOf(copiedRing).Pointer() == reflect.ValueOf(loopingSlice).Pointer() {
+		t.Error("the slice that held itself was carried over by reference rather than copied")
+	}
 
 	a, _ := copied.Get("a")
 	b, _ := copied.Get("b")
