@@ -70,3 +70,20 @@ func initialMessages(prompt string, inputs map[string]any) []chatMessage {
 		{Role: "user", Content: prompt},
 	}
 }
+
+// withSystemPrompt puts the app-wide system prompt ahead of the
+// conversation as its system turn, leaving the user turns and their
+// order exactly as initialMessages built them.
+//
+// It is a step of its own because the prompt does not come from the
+// graph. The runner reads it from the memory store on the config path,
+// which is what keeps the data path free of instructions: a channel's
+// contents arrive as a user turn labelled data, and installation-wide
+// instructions arrive here. An empty prompt adds nothing, so an
+// installation with none sends the request it sent before.
+func withSystemPrompt(prompt string, messages []chatMessage) []chatMessage {
+	if prompt == "" {
+		return messages
+	}
+	return append([]chatMessage{{Role: "system", Content: prompt}}, messages...)
+}

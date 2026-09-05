@@ -377,6 +377,17 @@ func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *
 		}
 	}
 	if mem != nil {
+		// The app-wide system prompt reaches the model in the system
+		// role through the runner, never through a channel: a channel's
+		// contents reach a model node as data and a system prompt is
+		// instructions, so routing one through the data path would
+		// either demote it to data or void the labelling for everything
+		// else. internal/memory/prompt.go owns the other half of that
+		// boundary. Memory unconfigured means no source, so the runner
+		// builds exactly the request it built before memory existed.
+		model.SystemPrompt = mem
+		model.Recorder = rec
+
 		// The memory tools join the same registry as the builtins, so
 		// they are permission-gated and spanned like every other tool.
 		for _, t := range []tools.Tool{

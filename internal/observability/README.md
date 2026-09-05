@@ -13,7 +13,7 @@ Everything emits through this package; no other package calls a tracing API dire
 
 ## Current state
 
-Only the tool-call verdict slice below exists in code so far: `Span`, `Recorder`, and `SQLiteRecorder` (`span.go`, `sqlite.go`). Everything else this README describes — the nested agent-run/LLM-call/tool-call span tree, `gen_ai.*` attributes, OTLP export, cost and token accounting — is still aspirational; none of it exists yet. `Span` here is flat and tool-call-only, deliberately not a node in that future tree.
+Only the verdict slice below exists in code so far: `Span`, `Recorder`, and `SQLiteRecorder` (`span.go`, `sqlite.go`). Everything else this README describes — the nested agent-run/LLM-call/tool-call span tree, `gen_ai.*` attributes, OTLP export, cost and token accounting — is still aspirational; none of it exists yet. `Span` here is flat, deliberately not a node in that future tree.
 
 ## Permission decisions must be traced
 
@@ -29,4 +29,15 @@ Each tool-call span carries:
 
 This is a hard requirement, not a nice-to-have. The permission advisor (#7) is entirely retrospective, so a call that goes untraced here is invisible to it forever and no later migration recovers it. The window to get this right closes when `internal/tools` dispatch is written.
 
-`Span` (`span.go`) carries exactly these fields, taking `Rule` straight from `Decision.Rule` rather than re-deriving it. `Recorder.Record` assigns `Seq` and, if unset, `Time`, so a dispatch caller never invents either. `SQLiteRecorder` (`sqlite.go`) is the local-first implementation, one `tool_spans` table, `Rule` stored as `Rule.String()`. For an `ask` verdict, `Record` is meant to be called once resolution is known — the span's `Ask` field is required exactly when `Verdict` is `VerdictAsk` — so dispatch calls it after a parked call's checkpoint resumes with a human answer, not at the moment the question is raised.
+`Span` (`span.go`) carries exactly these fields, and dispatch takes `Rule` straight from `Decision.Rule` rather than re-deriving it. `Recorder.Record` assigns `Seq` and, if unset, `Time`, so a dispatch caller never invents either. `SQLiteRecorder` (`sqlite.go`) is the local-first implementation, one `tool_spans` table, `Rule` stored as `Rule.String()`. For an `ask` verdict, `Record` is meant to be called once resolution is known — the span's `Ask` field is required exactly when `Verdict` is `VerdictAsk` — so dispatch calls it after a parked call's checkpoint resumes with a human answer, not at the moment the question is raised.
+
+## Two producers
+
+Spans come from two places, and a reader tracing one back needs to know which:
+
+- **`internal/tools` dispatch** emits one span per tool call, whatever the verdict. This is the chokepoint the section above is about, and everything it says applies here.
+- **The `internal/models` runner** emits one when it reads the application-wide system prompt and places it in the system role (`internal/models/runner.go`). That read is not a tool call: nothing dispatches it, no `permissions.Decision` sits behind it, and no agent can call it. Its span carries the synthetic tool name `system_prompt`, an empty `Surface`, an allow verdict, and a nil `Rule`.
+
+The pairing `(allow, nil rule)` is what tells the two apart, because dispatch cannot produce it. `permissions.Evaluate` returns a nil `Rule` only on its default-ask fallthrough, so an allowed tool call always names the rule that allowed it. A span holding an allow verdict and no rule is therefore a runner-performed read rather than an agent's call, and that is the whole of the marking: no extra field distinguishes them.
+
+A nil `Rule` on its own is not new here. `Resume` already stores `(ask, nil rule)` spans whenever the default ask applied with no configured rule to name, so the runner adds a second producer of a state the store could already represent rather than a new state.
