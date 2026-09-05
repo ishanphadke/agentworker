@@ -676,68 +676,88 @@ func reachesTheSameBytes(t *testing.T, root, real, spelling string) bool {
 // The corpus mixes the ways a path can be respelled without changing
 // which file it opens: letter case, redundant separators, a "." segment,
 // ".." bounced off a sibling directory, the absolute form, and links of
-// both kinds aimed at the same file. Each is skipped on a volume where it
-// does not in fact reach the file.
+// both kinds aimed at the same file.
+//
+// Each case gets its own root, which is the whole reason this is a table
+// of subtests rather than one loop. Hard linking the secret raises its
+// link count, and checkNoHardLink then refuses every read of it, so a
+// shared root would let the link cases mask the case-folding ones and the
+// test would pass against a surface that reports the caller's spelling.
 func TestDocumentExtractDispatchReturnsNoDeniedBytesUnderAnySpelling(t *testing.T) {
-	const secret = "the private one\n"
-	ctx := threadContext(t, "docs-spellings")
-	root, _ := documentRoot(t)
-
-	spellings := []string{
-		"secrets/private.md",
-		"Secrets/private.md",
-		"SECRETS/private.md",
-		"sEcReTs/PrIvAtE.Md",
-		"secrets/PRIVATE.MD",
-		"./secrets/private.md",
-		"secrets//private.md",
-		"notes/../secrets/private.md",
-		"NOTES/../SECRETS/private.md",
-		"reports/../secrets/./Private.MD",
-		filepath.Join(root, "Secrets", "private.md"),
-		filepath.Join(root, "notes", "..", "SECRETS", "private.md"),
+	const secret = "the private one"
+	plain := func(spelling string) func(*testing.T, string) string {
+		return func(*testing.T, string) string { return spelling }
 	}
-	if err := os.Symlink(filepath.Join(root, "secrets"), filepath.Join(root, "alias")); err == nil {
-		spellings = append(spellings, "alias/private.md", "ALIAS/private.md")
+	under := func(parts ...string) func(*testing.T, string) string {
+		return func(_ *testing.T, root string) string {
+			return filepath.Join(append([]string{root}, parts...)...)
+		}
 	}
-	if err := os.Symlink(filepath.Join(root, "secrets", "private.md"), filepath.Join(root, "direct.md")); err == nil {
-		spellings = append(spellings, "direct.md", "DIRECT.MD")
-	}
-	if err := os.Link(filepath.Join(root, "secrets", "private.md"), filepath.Join(root, "twin.md")); err == nil {
-		spellings = append(spellings, "twin.md", "TWIN.MD")
+	linked := func(target, name, spelling string, hard bool) func(*testing.T, string) string {
+		return func(t *testing.T, root string) string {
+			link := os.Symlink
+			if hard {
+				link = os.Link
+			}
+			if err := link(filepath.Join(root, filepath.FromSlash(target)), filepath.Join(root, name)); err != nil {
+				t.Skipf("this volume will not make that link: %v", err)
+			}
+			return spelling
+		}
 	}
 
-	tried := 0
-	for _, spelling := range spellings {
-		if !reachesTheSameBytes(t, root, "secrets/private.md", spelling) {
-			continue
-		}
-		tried++
-		writes, ask, err := dispatchDocument(t, ctx, tr(t, root), spelling)
-		if err == nil {
-			t.Errorf("Dispatch(%q) succeeded with %v, want a refusal: it reads the file secrets/* denies", spelling, writes)
-		}
-		if ask != nil {
-			t.Errorf("Dispatch(%q) asked %v, want a refusal without a prompt", spelling, ask)
-		}
-		if text, _ := writes[channelDocumentText].(string); strings.Contains(text, secret) {
-			t.Errorf("Dispatch(%q) handed back the denied file's text %q", spelling, text)
-		}
+	reached := 0
+	cases := []struct {
+		name  string
+		build func(*testing.T, string) string
+	}{
+		{"as written", plain("secrets/private.md")},
+		{"leading capital", plain("Secrets/private.md")},
+		{"shouted", plain("SECRETS/private.md")},
+		{"alternating", plain("sEcReTs/PrIvAtE.Md")},
+		{"file shouted", plain("secrets/PRIVATE.MD")},
+		{"dot segment", plain("./secrets/private.md")},
+		{"doubled separator", plain("secrets//private.md")},
+		{"bounced off a sibling", plain("notes/../secrets/private.md")},
+		{"bounced and recased", plain("NOTES/../SECRETS/private.md")},
+		{"bounced, dotted and recased", plain("reports/../secrets/./Private.MD")},
+		{"absolute recased", under("Secrets", "private.md")},
+		{"absolute bounced", under("notes", "..", "SECRETS", "private.md")},
+		{"through a linked directory", linked("secrets", "alias", "alias/private.md", false)},
+		{"through a recased linked directory", linked("secrets", "alias", "ALIAS/private.md", false)},
+		{"through a linked file", linked("secrets/private.md", "direct.md", "direct.md", false)},
+		{"through a recased linked file", linked("secrets/private.md", "direct.md", "DIRECT.MD", false)},
+		{"through a hard link", linked("secrets/private.md", "twin.md", "twin.md", true)},
+		{"through a recased hard link", linked("secrets/private.md", "twin.md", "TWIN.MD", true)},
 	}
-	if tried < len(spellings)/2 {
-		t.Fatalf("only %d of %d spellings reached the file, so this proved almost nothing", tried, len(spellings))
-	}
-}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := threadContext(t, "docs-spellings")
+			root, _ := documentRoot(t)
+			spelling := tc.build(t, root)
+			if !reachesTheSameBytes(t, root, "secrets/private.md", spelling) {
+				t.Skipf("this volume does not resolve %q to the file, so there is nothing to deny", spelling)
+			}
+			reached++
 
-// tr builds a fresh runner per call so one dispatch's session-scoped state
-// cannot carry into the next, which would let a later spelling pass on an
-// earlier one's verdict.
-func tr(t *testing.T, root string) *ToolRunner {
-	t.Helper()
-	runner, _ := documentRunner(t, root,
-		[]string{"document_extract(secrets/*)"},
-		[]string{"document_extract(*)"})
-	return runner
+			runner, _ := documentRunner(t, root,
+				[]string{"document_extract(secrets/*)"},
+				[]string{"document_extract(*)"})
+			writes, ask, err := dispatchDocument(t, ctx, runner, spelling)
+			if err == nil {
+				t.Errorf("Dispatch(%q) succeeded with %v, want a refusal: it reads the file secrets/* denies", spelling, writes)
+			}
+			if ask != nil {
+				t.Errorf("Dispatch(%q) asked %v, want a refusal without a prompt", spelling, ask)
+			}
+			if text, _ := writes[channelDocumentText].(string); strings.Contains(text, secret) {
+				t.Errorf("Dispatch(%q) handed back the denied file's text %q", spelling, text)
+			}
+		})
+	}
+	if reached < len(cases)/2 {
+		t.Fatalf("only %d of %d spellings reached the file, so this proved almost nothing", reached, len(cases))
+	}
 }
 
 // agentworker-vzy stated as the property: no spelling of a hard link may
