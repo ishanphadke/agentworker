@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/ishanphadke/agentworker/internal/sqlitestore"
 )
@@ -413,8 +415,8 @@ func (s *SQLiteCheckpointer) loadState(ctx context.Context, c *Checkpoint) error
 		if err := rows.Scan(&name, &raw); err != nil {
 			return err
 		}
-		var v any
-		if err := json.Unmarshal(raw, &v); err != nil {
+		v, err := decodeChannelValue(raw)
+		if err != nil {
 			return fmt.Errorf("decoding channel %q: %w", name, err)
 		}
 		values[name] = v
@@ -470,6 +472,109 @@ func scanCheckpoint(row *sql.Row, threadID string, seq int) (*Checkpoint, error)
 		return nil, err
 	}
 	return &c, nil
+}
+
+// decodeChannelValue decodes one channel's stored JSON.
+//
+// The decoder is asked for UseNumber so a number arrives as the digits
+// that were written rather than as a float64 the decode has already
+// rounded. Without it an integer past 2^53 comes back as its neighbour: a
+// run that saved 9007199254740993 resumes holding 9007199254740992, and a
+// node rendering that channel then sends a different prompt than it sent
+// before the checkpoint. Nothing reports it, and the whole durability
+// model rests on re-running a node being safe.
+//
+// The rule is then that a state number's identity is the decimal it was
+// stored as: digits an int64 holds are an int64, and everything else is a
+// float64. There is no threshold anywhere in it, because a rule that
+// changed a value's Go type at some magnitude would make every reader that
+// behaves differently by type behave differently by magnitude. Which type
+// a value lands on is not a fact a reader may depend on, and the readers
+// have been made insensitive to it: state.go's add reducer and
+// internal/tools' resolveArgs each put the number into one form before
+// using it, internal/functions/args.go already took any of the numeric
+// types, and internal/models/inputs.go renders a whole float64 as the same
+// integer these digits are read back as.
+//
+// The stored decimal cannot say whether it was written from an int64 or a
+// float64, and past 2^53 the two readings differ. Reading it as the
+// integer is the one that keeps a counter exact, and the float64 it came
+// from is recovered to the last bit anyway, since the decimal stored for a
+// float64 is by construction one that parses back to it.
+//
+// A json.Number never leaves this function. Every reader of state expects
+// the Go shapes an ordinary decode produces, and a string-backed number
+// would reach them as neither a number nor anything they handle.
+func decodeChannelValue(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+
+	// A Decoder reads one value and leaves the rest of the stream alone,
+	// where json.Unmarshal rejects anything following it. Keeping that
+	// strictness is what stops "1 2" and `{"a":1}xyz` loading as valid
+	// state: a stored value that is not one JSON document is a corrupt
+	// row, and half of it is not a state to resume from.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, errors.New("unexpected data after the stored value")
+		}
+		return nil, fmt.Errorf("unexpected data after the stored value: %w", err)
+	}
+	return decodedNumbers(v)
+}
+
+// decodedNumbers replaces every json.Number in a decoded value, at any
+// depth, since a channel of counts is as ordinary as a bare count. The
+// tree has just been decoded and nothing else holds it, so it is rewritten
+// in place.
+func decodedNumbers(v any) (any, error) {
+	switch t := v.(type) {
+	case json.Number:
+		return numberValue(t)
+
+	case []any:
+		for i, e := range t {
+			converted, err := decodedNumbers(e)
+			if err != nil {
+				return nil, err
+			}
+			t[i] = converted
+		}
+		return t, nil
+
+	case map[string]any:
+		for k, e := range t {
+			converted, err := decodedNumbers(e)
+			if err != nil {
+				return nil, err
+			}
+			t[k] = converted
+		}
+		return t, nil
+	}
+	return v, nil
+}
+
+// numberValue turns one stored number into the Go type state holds it as.
+//
+// A number too large for a float64 is an error rather than an infinity,
+// which is what json.Unmarshal did with it and what saving one back would
+// fail on: encoding/json cannot write an infinity, so a state holding one
+// could never be checkpointed again.
+func numberValue(n json.Number) (any, error) {
+	if i, err := n.Int64(); err == nil {
+		return i, nil
+	}
+	f, err := n.Float64()
+	if err != nil {
+		return nil, fmt.Errorf("number %s: %w", n, err)
+	}
+	return f, nil
 }
 
 func decodeInto(raw string, dst any) error {

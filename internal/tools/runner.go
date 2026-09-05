@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/observability"
@@ -376,12 +378,94 @@ func prepare(n *engine.Node, s *engine.State) (Call, error) {
 
 // resolveArgs turns a ToolNode's Args (parameter name to channel name) into
 // the values a Handler and a Surface func see, by reading each named
-// channel out of the state as it stood at the start of this super-step.
+// channel out of the state as it stood at the start of this super-step,
+// with every number put into canonical form on the way through.
 func resolveArgs(argMap map[string]string, s *engine.State) map[string]any {
 	out := make(map[string]any, len(argMap))
 	for param, channel := range argMap {
 		v, _ := s.Get(channel)
-		out[param] = v
+		out[param] = canonicalNumbers(v)
 	}
 	return out
+}
+
+// canonicalNumbers returns v with every number, at any depth, in the one
+// Go type that value has once it has been through a checkpoint: an integer
+// the stored digits name becomes an int64, and everything else stays a
+// float64.
+//
+// State carries one number as several Go types. A channel seeded from the
+// command line holds an int, the add reducer produces an int, a model
+// hands back a float64, and a checkpoint reload produces whichever of
+// int64 and float64 the stored digits name (see
+// internal/engine/sqlite.go). A tool that behaved differently on any of
+// those would behave differently on a resumed run than on a live one, and
+// Surface makes that consequential: permission rules match the surface
+// string and nothing else, so fmt's %v printing float64(1e18) as 1e+18 and
+// int64(1e18) as 1000000000000000000 is the difference between a call a
+// person denied and the same call allowed.
+//
+// It is done here rather than in each tool because this is the one place
+// state becomes tool arguments, and resolve builds the Surface from what
+// this returns. A rule every tool author had to remember is a rule that
+// holds until the first third-party tool, which is the same reason the
+// VisibleTools filter lives in the request builder rather than in each
+// caller.
+//
+// Arrays and objects are rebuilt rather than rewritten, because the value
+// belongs to the state the node was handed and a node that changes that
+// state is reporting a write that reaches nothing (see
+// state_aliasing.go).
+func canonicalNumbers(v any) any {
+	switch t := v.(type) {
+	case int:
+		return int64(t)
+	case int64:
+		return t
+	case float32:
+		return canonicalFloat(float64(t), 32)
+	case float64:
+		return canonicalFloat(t, 64)
+
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = canonicalNumbers(e)
+		}
+		return out
+
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			out[k] = canonicalNumbers(e)
+		}
+		return out
+	}
+	return v
+}
+
+// canonicalFloat returns the int64 a float's stored form names, or the
+// float64 unchanged when that form is not an integer an int64 holds. bits
+// is the width the value was carried in, since that is what decides the
+// decimal it is stored as.
+//
+// The integer is the one the shortest decimal that reproduces f names,
+// since that is what encoding/json writes for it and so what the reload
+// reads back: 2^62 is stored as 4611686018427388000, and a tool has to see
+// the same number on both sides of that. Converting to the float64's exact
+// value instead would hand the tool 4611686018427387904 before the
+// checkpoint and 4611686018427388000 after it.
+func canonicalFloat(f float64, bits int) any {
+	// A fraction has no integer form, and finding that out here is cheaper
+	// than formatting and parsing it. NaN fails this comparison against
+	// itself and the infinities fail to parse, so neither reaches the
+	// conversion whichever way it goes.
+	if f != math.Trunc(f) {
+		return f
+	}
+	n, err := strconv.ParseInt(strconv.FormatFloat(f, 'f', -1, bits), 10, 64)
+	if err != nil {
+		return f
+	}
+	return n
 }

@@ -98,9 +98,9 @@ func renderValue(v any) string {
 	case int64:
 		return strconv.FormatInt(t, 10)
 	case float32:
-		return formatNumber(float64(t))
+		return formatNumber(float64(t), 32)
 	case float64:
-		return formatNumber(t)
+		return formatNumber(t, 64)
 	}
 
 	encoded, err := json.Marshal(normalize(v))
@@ -110,13 +110,14 @@ func renderValue(v any) string {
 	return string(encoded)
 }
 
-// formatNumber renders an integral float64 the int64 range holds as an
-// integer, so a count reads the same before and after a checkpoint.
-func formatNumber(f float64) string {
-	if n, ok := asInt64(f); ok {
+// formatNumber renders an integral float the int64 range holds as an
+// integer, so a count reads the same before and after a checkpoint. bits
+// is the width the value was carried in.
+func formatNumber(f float64, bits int) string {
+	if n, ok := asInt64(f, bits); ok {
 		return strconv.FormatInt(n, 10)
 	}
-	return strconv.FormatFloat(f, 'g', -1, 64)
+	return strconv.FormatFloat(f, 'g', -1, bits)
 }
 
 // normalize applies the same rule inside arrays and objects, since a list
@@ -124,11 +125,11 @@ func formatNumber(f float64) string {
 func normalize(v any) any {
 	switch t := v.(type) {
 	case float64:
-		if n, ok := asInt64(t); ok {
+		if n, ok := asInt64(t, 64); ok {
 			return n
 		}
 	case float32:
-		if n, ok := asInt64(float64(t)); ok {
+		if n, ok := asInt64(float64(t), 32); ok {
 			return n
 		}
 	case []any:
@@ -147,16 +148,31 @@ func normalize(v any) any {
 	return v
 }
 
-// asInt64 reports whether f is a whole number an int64 holds exactly. The
-// ceiling is exclusive for the reason internal/functions/args.go gives:
-// math.MaxInt64 rounds up on its way to a float64, so an inclusive bound
-// would admit one value no int64 can hold.
-func asInt64(f float64) (int64, bool) {
-	if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+// asInt64 reports the integer a whole number renders as, and whether it
+// has one an int64 holds. bits is the width the value was carried in,
+// since that is what decides the decimal it is stored as.
+//
+// The integer is the one the shortest decimal that reproduces f names,
+// rather than f's exact value. That decimal is what encoding/json writes
+// for the number and so what a checkpoint stores, and what a resumed run
+// reads back as an int64 (see internal/engine/sqlite.go). 2^62 is stored
+// as 4611686018427388000, so rendering the exact 4611686018427387904 for
+// it would print one number before a checkpoint and another after, which
+// is the divergence this file exists to close. Parsing also bounds the
+// range exactly, where comparing against math.MaxInt64 as a float64 had
+// to leave the ceiling exclusive to keep out the one value it rounds up
+// to.
+func asInt64(f float64, bits int) (int64, bool) {
+	// A fraction has no integer form, and finding that out here is cheaper
+	// than formatting and parsing it. NaN fails this comparison against
+	// itself and the infinities fail to parse, so neither reaches the
+	// conversion whichever way it goes.
+	if f != math.Trunc(f) {
 		return 0, false
 	}
-	if f < math.MinInt64 || f >= math.MaxInt64 {
+	n, err := strconv.ParseInt(strconv.FormatFloat(f, 'f', -1, bits), 10, 64)
+	if err != nil {
 		return 0, false
 	}
-	return int64(f), true
+	return n, true
 }

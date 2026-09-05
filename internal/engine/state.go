@@ -3,7 +3,9 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 )
 
 // State holds the values of a run's channels. Nodes never call each other,
@@ -198,16 +200,79 @@ func add(current, incoming any) (any, error) {
 	return cf + inf, nil
 }
 
+// toInt reports the integer v carries, whichever numeric type is carrying
+// it.
+//
+// One value reaches this reducer as more than one Go type. A live run
+// writes an int, a checkpoint reload hands back an int64 or a float64
+// depending on what the stored digits name, and a model's tool call
+// arrives as a float64. Keying the arithmetic on the type would make the
+// same channel add differently before and after a resume, which is the
+// hazard internal/engine/sqlite.go's decode comment describes: a counter
+// that stayed exact live would drift into floating point once the run had
+// been interrupted, or the other way around.
+//
+// A non-integral float64 is still not an integer. It falls through to the
+// float path, where 1.5 belongs.
 func toInt(v any) (int, bool) {
 	switch n := v.(type) {
 	case int:
 		return n, true
 	case int64:
-		return int(n), true
+		return narrowInt(n)
+	case float64:
+		return integerValue(n, 64)
+	case float32:
+		return integerValue(float64(n), 32)
 	}
 	return 0, false
 }
 
+// integerValue reports the integer a float stands for, and whether it has
+// one. bits is the width the value was carried in, since that is what
+// decides the decimal it is stored as.
+//
+// The integer is the one the shortest decimal that reproduces f names, not
+// f's exact value, because that decimal is what encoding/json writes for
+// it and therefore what a checkpoint reload reads back. 2^62 is stored as
+// 4611686018427388000, so that, and not 4611686018427387904, is the number
+// a resumed run adds to. The two differ by less than the float64's own
+// spacing, so neither reading loses information the value held; only
+// agreeing on one of them keeps a resumed counter equal to a live one.
+func integerValue(f float64, bits int) (int, bool) {
+	// A fraction has no integer form, and finding that out here is cheaper
+	// than formatting and parsing it. NaN fails this comparison against
+	// itself and the infinities fail to parse, so neither reaches the
+	// conversion whichever way it goes.
+	if f != math.Trunc(f) {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(strconv.FormatFloat(f, 'f', -1, bits), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return narrowInt(n)
+}
+
+// narrowInt converts to the int the reducer sums in, refusing a value the
+// build's int cannot hold rather than truncating to whatever fits.
+// modernc.org/sqlite is pure Go, so a 32-bit build is a real target, and
+// there a truncated counter would come back as a small or negative number
+// nobody wrote. Refusing sends the addition down the float path instead,
+// which loses precision the same way on both sides of a checkpoint and so
+// keeps a live run and a resumed one in step.
+func narrowInt(n int64) (int, bool) {
+	if int64(int(n)) != n {
+		return 0, false
+	}
+	return int(n), true
+}
+
+// toFloat is the fallback path's mirror of toInt, and needs no narrowing
+// of its own: every conversion here widens. An int64 past 2^53 loses
+// precision on its way to a float64, but it loses the same precision
+// whichever type was carrying it, so the two sides of a checkpoint still
+// agree.
 func toFloat(v any) (float64, bool) {
 	switch n := v.(type) {
 	case int:

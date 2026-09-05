@@ -20,10 +20,10 @@ func stateWith(t *testing.T, channels []engine.Channel, writes engine.Writes) *e
 }
 
 // roundTrip pushes state through a real checkpoint store and reads it
-// back, which is the only way to get the float64 a resumed run actually
-// sees. The store encodes each channel as JSON, and decoding into an any
-// turns every number into a float64 whatever the channel's declared type
-// says.
+// back, which is the only way to get the values a resumed run actually
+// holds. The store encodes each channel as JSON and reads it back as
+// whichever Go type the stored decimal names, so a channel comes back
+// carrying its value in a different type from the one it went in as.
 func roundTrip(t *testing.T, s *engine.State) *engine.State {
 	t.Helper()
 	cp, err := engine.OpenSQLite(":memory:")
@@ -79,33 +79,87 @@ func TestRenderValueSurvivesACheckpointRoundTrip(t *testing.T) {
 	if _, wasInt := before.(int); !wasInt {
 		t.Fatalf("live value is %T, want an int for this to be measuring anything", before)
 	}
-	if _, isFloat := after.(float64); !isFloat {
-		t.Fatalf("resumed value is %T, want the float64 a JSON round trip produces", after)
+	if _, isInt64 := after.(int64); !isInt64 {
+		t.Fatalf("resumed value is %T, want the int64 the checkpoint decode produces for these digits", after)
 	}
 	if got := renderValue(after); got != "1000000000000000" {
 		t.Errorf("resumed value renders as %q, want the digits rather than an exponent", got)
 	}
+
+	// The normalization itself, on the type it exists for. The store no
+	// longer manufactures a float64 for a whole number, so handing
+	// renderValue one directly is what keeps the rule under test: a model
+	// answering with a count, and every number a graph declares as a
+	// number rather than an integer, still arrives as one.
+	if got := renderValue(1e15); got != "1000000000000000" {
+		t.Errorf("renderValue(1e15) = %q, want the digits rather than an exponent", got)
+	}
 }
 
 // The same rule has to reach inside a collection, since a channel of
-// counts round-trips exactly as a bare count does.
+// counts renders exactly as a bare count does.
 //
-// The value is 2^62, which a float64 holds exactly and which is past the
-// point where encoding/json's own shortest-representation rendering of a
-// float stops agreeing with the integer it came from. Anything under 2^53
-// would pass here whether or not the numbers were normalized.
+// The values are handed over directly rather than through the store, for
+// the reason the scalar test gives: the store hands back an int64 for a
+// whole number now, and a collection of int64s would render the same
+// whether or not anything normalized it.
 func TestRenderValueNormalizesNumbersInsideCollections(t *testing.T) {
-	channels := []engine.Channel{{Name: "scores", Type: engine.TypeArray, Reducer: engine.ReducerAppend}}
-	live := stateWith(t, channels, engine.Writes{"scores": []any{int64(1) << 62, 2}})
-	resumed := roundTrip(t, live)
-
-	before, _ := live.Get("scores")
-	after, _ := resumed.Get("scores")
-	if got, want := renderValue(after), renderValue(before); got != want {
-		t.Errorf("scores render as %q after a resume, want %q", got, want)
+	got := renderValue([]any{1e15, map[string]any{"n": 2e15}})
+	if want := `[1000000000000000,{"n":2000000000000000}]`; got != want {
+		t.Errorf("collection renders as %s, want %s", got, want)
 	}
-	if got := renderValue(after); !strings.Contains(got, "4611686018427387904") {
-		t.Errorf("scores render as %q, want the count the run actually holds", got)
+}
+
+// A number past 2^53 has to render the same before and after a resume as
+// much as a small one does, and it is the case the rule is delicate for:
+// past that point the checkpoint stores an integer the run holds and a
+// whole float64 the run holds as the same digits, and only one reading of
+// those digits comes back.
+//
+// The float64 case is 2^62, which a float64 holds exactly and which is
+// past the point where encoding/json's shortest-representation rendering
+// of a float stops agreeing with the integer that float equals. Anything
+// under 2^53 would pass here whether or not the numbers were normalized.
+func TestRenderValueSurvivesACheckpointPast2To53(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		channel engine.Channel
+		value   any
+		want    string
+	}{
+		{
+			name:    "integer channel",
+			channel: engine.Channel{Name: "n", Type: engine.TypeInteger},
+			value:   int64(9007199254740993),
+			want:    "9007199254740993",
+		},
+		{
+			name:    "number channel",
+			channel: engine.Channel{Name: "n", Type: engine.TypeNumber},
+			value:   float64(1 << 62),
+			want:    "4611686018427388000",
+		},
+		{
+			name:    "number channel carrying a float32",
+			channel: engine.Channel{Name: "n", Type: engine.TypeNumber},
+			value:   float32(1e15),
+			want:    "1000000000000000",
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			channels := []engine.Channel{c.channel}
+			live := stateWith(t, channels, engine.Writes{"n": c.value})
+			resumed := roundTrip(t, live)
+
+			before, _ := live.Get("n")
+			after, _ := resumed.Get("n")
+			if got, want := renderValue(after), renderValue(before); got != want {
+				t.Errorf("the channel renders as %q live and %q after a resume, so the same node would see two different prompts", want, got)
+			}
+			if got := renderValue(before); got != c.want {
+				t.Errorf("the channel renders as %q, want %q: the digits the checkpoint stores", got, c.want)
+			}
+		})
 	}
 }
 
