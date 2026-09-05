@@ -41,6 +41,13 @@ type resumeOptions struct {
 
 	set   stringList
 	grant bool
+
+	// cli holds the runtime flags this invocation passed, and given names
+	// the ones it actually passed. Both are needed: an empty --model-url
+	// and an omitted --model-url leave the same empty string behind, and
+	// only one of them means "inherit what the run used".
+	cli   threadOptions
+	given map[string]bool
 }
 
 func runAgentResume(args []string, stdout, stderr io.Writer) int {
@@ -56,6 +63,17 @@ func runAgentResume(args []string, stdout, stderr io.Writer) int {
 	fset.IntVar(&o.at, "at", -1, "checkpoint the answer is given against (default: the thread's latest)")
 	fset.Var(&o.set, "set", "value a human node takes, as name=value, repeatable")
 	fset.BoolVar(&o.grant, "grant", false, "also allow this exact surface on this thread from now on")
+	// The runtime flags "agent run" takes, because the resumed half of a
+	// run has to reach the same model server, register the same tools and
+	// be judged by the same rules as the half that parked. Each defaults
+	// to what the thread's run used rather than to this build's default,
+	// so leaving them all out is the ordinary case and is what makes a
+	// parked agent resumable at all.
+	fset.StringVar(&o.cli.ModelURL, "model-url", "", "base URL of an OpenAI-compatible model server (default: the thread's)")
+	fset.StringVar(&o.cli.Rules, "permissions", "", "permission rules file (default: the thread's)")
+	fset.StringVar(&o.cli.Models, "models", "", "model configuration file mapping aliases to installed models (default: the thread's)")
+	fset.StringVar(&o.cli.MemoryDir, "memory-dir", "", "directory of the cross-run memory store, activating the memory tools (default: the thread's)")
+	fset.StringVar(&o.cli.MemoryGroup, "memory-group", "", "memory group this run reads and writes as (default: the thread's)")
 
 	if err := fset.Parse(args); err != nil {
 		return 2
@@ -64,20 +82,32 @@ func runAgentResume(args []string, stdout, stderr io.Writer) int {
 		fset.Usage()
 		return 2
 	}
+	// Visit walks only the flags that were passed, which is what separates
+	// an override from an omission. The names carry the dashes the report
+	// prints and runtimeFlags keys on.
+	o.given = map[string]bool{}
+	fset.Visit(func(f *flag.Flag) { o.given["--"+f.Name] = true })
 	o.atGiven = o.at >= 0
 	o.path, o.thread, o.route = fset.Arg(0), fset.Arg(1), fset.Arg(2)
 
 	return resumeDefinition(o, stdout, stderr)
 }
 
-// resumeDefinition answers a parked thread: it approves the pending ask
-// with the route the person chose, layers the thread's durable grants,
-// and then continues the run through the same loop "agent run" reaches
-// after Start (see driveToCompletion), so the two cannot drift.
+// resumeDefinition answers a parked thread: it rebuilds the runtime the
+// run was invoked with, approves the pending ask with the route the person
+// chose, layers the thread's durable grants, and then continues the run
+// through the same loop "agent run" reaches after Start (see
+// driveToCompletion), so the two cannot drift.
+//
+// The runtime is the run's rather than this build's defaults, which is
+// what makes a parked memory or model agent resumable at all: a flag left
+// out inherits what the thread's run used and a flag passed overrides it,
+// and the block printed before anything runs says which happened per flag.
 //
 // Everything it can refuse, it refuses before Approve writes anything. A
 // bad definition, a home it cannot open, a thread that is not waiting, a
-// stale --at: each of those is caught before the answer is recorded.
+// stale --at, a definition edited into one the runners cannot honour: each
+// of those is caught before the answer is recorded.
 func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	g, ok := loadDefinition(o.path, stderr)
 	if !ok {
@@ -96,12 +126,19 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	checkpoints, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
 	if err != nil {
 		fmt.Fprintf(stderr, "opening the checkpoint store: %v\n", err)
 		return 1
 	}
 	defer checkpoints.Close()
+
+	options, err := openOptions(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer options.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -121,6 +158,28 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	if latest.Status != engine.StatusAwaitingApproval {
 		fmt.Fprintf(stderr, "thread %q is %s, not waiting for a person\n", o.thread, latest.Status)
 		return 1
+	}
+
+	// The runtime this resume runs under: what the command line named,
+	// falling back to what the thread's run recorded. It is settled and
+	// reported before the grant is written, so a resume refused over its
+	// flags leaves the thread exactly as it found it, and so the block
+	// that explains the refusal is already on the terminal.
+	stored, recorded, err := options.Load(ctx, o.thread)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	resolved, inherited := resolveOptions(o.given, o.cli, stored, recorded)
+	reportOptions(stdout, o.thread, inherited)
+
+	// The same pairing "agent run" enforces at parse time, checked here
+	// instead because either half may have been inherited: a resume naming
+	// only --memory-dir is complete when the thread recorded a group, and
+	// the block above says which half came from where.
+	if (resolved.MemoryDir == "") != (resolved.MemoryGroup == "") {
+		fmt.Fprintln(stderr, "agent resume: --memory-dir and --memory-group configure memory together: give both or neither")
+		return 2
 	}
 
 	at := latest.Seq
@@ -150,17 +209,26 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// Every resume layers this thread's accumulated grants, whether or not
-	// this call adds one, so a surface granted on an earlier resume keeps
+	// The run's own options, plus the one thing only a resume has: every
+	// resume layers this thread's accumulated grants, whether or not this
+	// call adds one, so a surface granted on an earlier resume keeps
 	// running unattended on a later one.
-	ro := runOptions{home: home, grantThread: o.thread}
+	ro := runOptions{
+		home:        home,
+		grantThread: o.thread,
+		modelURL:    resolved.ModelURL,
+		rules:       resolved.Rules,
+		models:      resolved.Models,
+		memoryDir:   resolved.MemoryDir,
+		memoryGroup: resolved.MemoryGroup,
+	}
 	rules, err := ruleSet(home, ro)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 
-	aliases, _, err := readModels(home, "")
+	aliases, _, err := readModels(home, ro.models)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -173,6 +241,24 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	}
 	defer spans.Close()
 
+	// Memory opens here for the same reason "agent run" opens it late: the
+	// embedded store takes an exclusive lock on its directory and a real
+	// startup cost, so a thread whose run configured none pays neither.
+	mem, err := openMemory(ctx, ro)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if mem != nil {
+		defer mem.Close()
+	}
+
+	embed, err := recordEmbedder(ctx, ro.modelURL, aliases, mem)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
 	// The document root is the definition's own directory, derived the way
 	// runDefinition derives it, because resume is handed the same
 	// definition path the run was. So a thread parked on a document_extract
@@ -183,11 +269,11 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	// No memory store and no embedder: resume takes no memory flags of its
-	// own, so a thread parked on a memory tool still cannot be answered
-	// here. agentworker-jes carries the design for resume inheriting the
-	// run's flags, and this deliberately does not anticipate it.
-	registry, err := registryOver(rules, spans, &models.Runner{Aliases: aliases}, nil, nil, docRoot)
+	// The same table "agent run" builds, over the same backends, because
+	// the resumed half of a run must dispatch what the parked half would
+	// have: the endpoint the run used, the memory tools it registered, and
+	// the alias table it resolved through.
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: ro.modelURL, Aliases: aliases}, mem, embed, docRoot)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -203,7 +289,7 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "resuming %q as thread %s\n", g.Name, o.thread)
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
-	return driveToCompletion(ctx, e, nil, o.thread, stdout, stderr)
+	return driveToCompletion(ctx, e, mem, o.thread, stdout, stderr)
 }
 
 // decodeAsk recovers the tool and surface a permission ask parked with, so
