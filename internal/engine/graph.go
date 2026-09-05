@@ -191,8 +191,13 @@ type ModelNode struct {
 
 // AgentNode runs the full loop until the model decides it is done or the
 // budget stops it. Exhausting the budget is a failure, not a completion.
+//
+// Prompt is the task, and it is the whole of what the loop starts from: an
+// agent node declares no inputs, so unlike ModelNode there is no channel
+// whose contents precede it.
 type AgentNode struct {
 	Model  string
+	Prompt string
 	Tools  []string
 	Budget Budget
 }

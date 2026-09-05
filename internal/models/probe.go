@@ -192,7 +192,7 @@ var structuredSchema = map[string]any{
 // engine relies on. refused reports a non-200 from the server, which is
 // how an embedding-only model answers a chat request.
 func (p *Prober) probeStructured(ctx context.Context, model string) (c Capability, refused bool, err error) {
-	req := buildRequest(model, []chatMessage{{Role: "user", Content: structuredPrompt}}, structuredSchema)
+	req := buildRequest(model, []Message{{Role: "user", Content: structuredPrompt}}, structuredSchema)
 	status, body, err := p.post(ctx, "/chat/completions", req)
 	if err != nil {
 		return Capability{}, false, err
@@ -299,7 +299,7 @@ var probeToolSpecs = []map[string]any{
 // deterministic finding is what a re-run reproduces.
 type toolRequest struct {
 	Model       string           `json:"model"`
-	Messages    []chatMessage    `json:"messages"`
+	Messages    []Message        `json:"messages"`
 	Tools       []map[string]any `json:"tools"`
 	Temperature float64          `json:"temperature"`
 }
@@ -338,7 +338,7 @@ func (p *Prober) probeTools(ctx context.Context, model string) (calling, restrai
 	for i, trial := range toolTrials {
 		req := toolRequest{
 			Model: model,
-			Messages: []chatMessage{
+			Messages: []Message{
 				{Role: "system", Content: toolSystemPrompt},
 				{Role: "user", Content: trial.prompt},
 			},

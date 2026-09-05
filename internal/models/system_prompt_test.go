@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -244,18 +245,18 @@ func TestWithSystemPromptLeavesTheUserTurnsAlone(t *testing.T) {
 		t.Fatalf("empty prompt produced %d messages, want %d", len(withNone), len(base))
 	}
 	for i := range base {
-		if withNone[i] != base[i] {
+		if !reflect.DeepEqual(withNone[i], base[i]) {
 			t.Errorf("empty prompt changed messages[%d]: %#v, want %#v", i, withNone[i], base[i])
 		}
 	}
 
 	withOne := withSystemPrompt("be careful", base)
-	want := []chatMessage{{Role: "system", Content: "be careful"}, base[0], base[1]}
+	want := []Message{{Role: "system", Content: "be careful"}, base[0], base[1]}
 	if len(withOne) != len(want) {
 		t.Fatalf("got %d messages, want %d", len(withOne), len(want))
 	}
 	for i := range want {
-		if withOne[i] != want[i] {
+		if !reflect.DeepEqual(withOne[i], want[i]) {
 			t.Errorf("messages[%d] = %#v, want %#v", i, withOne[i], want[i])
 		}
 	}

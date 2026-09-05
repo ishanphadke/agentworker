@@ -401,7 +401,7 @@ func (w wireNode) toNode(id string) (Node, error) {
 	case KindModel:
 		n.Model = &ModelNode{Model: w.Model, Prompt: w.Prompt, Inputs: w.Inputs, OutputSchema: w.OutputSchema, Outputs: w.Outputs}
 	case KindAgent:
-		a := &AgentNode{Model: w.Model, Tools: w.Tools}
+		a := &AgentNode{Model: w.Model, Prompt: w.Prompt, Tools: w.Tools}
 		if w.Budget != nil {
 			a.Budget = Budget{Tokens: w.Budget.Tokens}
 		}

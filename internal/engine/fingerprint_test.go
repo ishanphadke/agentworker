@@ -307,3 +307,21 @@ func TestFingerprintIgnoresBookkeeping(t *testing.T) {
 		})
 	}
 }
+
+// An agent node's prompt is what its loop starts from, and a loop parked
+// mid-task replays it out of its own payload. Editing it while a run is
+// parked changes what the node does, so it has to move the fingerprint:
+// otherwise the approval a person gave against the old task is spent on a
+// new one. This is the agentworker-u72 scenario for the kind that has a
+// task rather than a tool.
+func TestFingerprintCoversAnAgentPrompt(t *testing.T) {
+	base := mustGraph(t, fingerprintGraph).Fingerprint()
+
+	g := mustGraph(t, fingerprintGraph)
+	n, _ := g.Node("research")
+	n.Agent.Prompt = "Find something else entirely."
+
+	if got := g.Fingerprint(); got == base {
+		t.Errorf("editing an agent node's prompt left the fingerprint at %s: a parked approval would carry over to a different task", base)
+	}
+}

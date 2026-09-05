@@ -63,8 +63,9 @@ type modelIdentity struct {
 }
 
 type agentIdentity struct {
-	Model string
-	Tools []string
+	Model  string
+	Prompt string
+	Tools  []string
 }
 
 type humanIdentity struct {
@@ -132,7 +133,7 @@ func identityOf(n Node) nodeIdentity {
 		}
 	}
 	if n.Agent != nil {
-		id.Agent = &agentIdentity{Model: n.Agent.Model, Tools: n.Agent.Tools}
+		id.Agent = &agentIdentity{Model: n.Agent.Model, Prompt: n.Agent.Prompt, Tools: n.Agent.Tools}
 	}
 	if n.Human != nil {
 		id.Human = &humanIdentity{Prompt: n.Human.Prompt}
