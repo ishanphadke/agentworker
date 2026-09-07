@@ -706,29 +706,38 @@ func TestDocumentExtractDispatchReturnsNoDeniedBytesUnderAnySpelling(t *testing.
 		}
 	}
 
-	reached := 0
+	reached, reachedPlain, wantPlain := 0, 0, 0
 	cases := []struct {
-		name  string
+		name string
+		// folds marks a spelling that only names the file on a volume
+		// that folds letter case. A case-sensitive volume resolves it to
+		// nothing, which is the volume's answer and not a defect.
+		folds bool
 		build func(*testing.T, string) string
 	}{
-		{"as written", plain("secrets/private.md")},
-		{"leading capital", plain("Secrets/private.md")},
-		{"shouted", plain("SECRETS/private.md")},
-		{"alternating", plain("sEcReTs/PrIvAtE.Md")},
-		{"file shouted", plain("secrets/PRIVATE.MD")},
-		{"dot segment", plain("./secrets/private.md")},
-		{"doubled separator", plain("secrets//private.md")},
-		{"bounced off a sibling", plain("notes/../secrets/private.md")},
-		{"bounced and recased", plain("NOTES/../SECRETS/private.md")},
-		{"bounced, dotted and recased", plain("reports/../secrets/./Private.MD")},
-		{"absolute recased", under("Secrets", "private.md")},
-		{"absolute bounced", under("notes", "..", "SECRETS", "private.md")},
-		{"through a linked directory", linked("secrets", "alias", "alias/private.md", false)},
-		{"through a recased linked directory", linked("secrets", "alias", "ALIAS/private.md", false)},
-		{"through a linked file", linked("secrets/private.md", "direct.md", "direct.md", false)},
-		{"through a recased linked file", linked("secrets/private.md", "direct.md", "DIRECT.MD", false)},
-		{"through a hard link", linked("secrets/private.md", "twin.md", "twin.md", true)},
-		{"through a recased hard link", linked("secrets/private.md", "twin.md", "TWIN.MD", true)},
+		{"as written", false, plain("secrets/private.md")},
+		{"leading capital", true, plain("Secrets/private.md")},
+		{"shouted", true, plain("SECRETS/private.md")},
+		{"alternating", true, plain("sEcReTs/PrIvAtE.Md")},
+		{"file shouted", true, plain("secrets/PRIVATE.MD")},
+		{"dot segment", false, plain("./secrets/private.md")},
+		{"doubled separator", false, plain("secrets//private.md")},
+		{"bounced off a sibling", false, plain("notes/../secrets/private.md")},
+		{"bounced and recased", true, plain("NOTES/../SECRETS/private.md")},
+		{"bounced, dotted and recased", true, plain("reports/../secrets/./Private.MD")},
+		{"absolute recased", true, under("Secrets", "private.md")},
+		{"absolute bounced", true, under("notes", "..", "SECRETS", "private.md")},
+		{"through a linked directory", false, linked("secrets", "alias", "alias/private.md", false)},
+		{"through a recased linked directory", true, linked("secrets", "alias", "ALIAS/private.md", false)},
+		{"through a linked file", false, linked("secrets/private.md", "direct.md", "direct.md", false)},
+		{"through a recased linked file", true, linked("secrets/private.md", "direct.md", "DIRECT.MD", false)},
+		{"through a hard link", false, linked("secrets/private.md", "twin.md", "twin.md", true)},
+		{"through a recased hard link", true, linked("secrets/private.md", "twin.md", "TWIN.MD", true)},
+	}
+	for _, tc := range cases {
+		if !tc.folds {
+			wantPlain++
+		}
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -739,6 +748,9 @@ func TestDocumentExtractDispatchReturnsNoDeniedBytesUnderAnySpelling(t *testing.
 				t.Skipf("this volume does not resolve %q to the file, so there is nothing to deny", spelling)
 			}
 			reached++
+			if !tc.folds {
+				reachedPlain++
+			}
 
 			runner, _ := documentRunner(t, root,
 				[]string{"document_extract(secrets/*)"},
@@ -755,9 +767,19 @@ func TestDocumentExtractDispatchReturnsNoDeniedBytesUnderAnySpelling(t *testing.
 			}
 		})
 	}
-	if reached < len(cases)/2 {
-		t.Fatalf("only %d of %d spellings reached the file, so this proved almost nothing", reached, len(cases))
+	// The guard measures what this volume can host, not a fixed fraction
+	// of the corpus. reachesTheSameBytes asks the filesystem, not the code
+	// under test, so a spelling that does not resolve is the volume
+	// declining to host that attack rather than a defect: a case-sensitive
+	// volume names no file for eleven of these, and CI runs on one.
+	//
+	// What must hold everywhere is the spellings that need no case fold.
+	// If one of those stops naming the file the corpus has quietly stopped
+	// testing, which is the failure this guard exists to catch.
+	if reachedPlain < wantPlain {
+		t.Fatalf("only %d of %d case-independent spellings reached the file, so this proved almost nothing", reachedPlain, wantPlain)
 	}
+	t.Logf("%d of %d spellings resolved to the file on this volume", reached, len(cases))
 }
 
 // agentworker-vzy stated as the property: no spelling of a hard link may
