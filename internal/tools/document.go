@@ -165,6 +165,16 @@ func DocumentExtractTool(root string) Tool {
 // such spelling, and falls back to the lexical one, which is what the
 // read will name in the refusal that follows.
 //
+// A name the filesystem would not confirm, because a directory on the
+// way could not be listed, falls back the same way, and that is a known
+// defect rather than a choice (agentworker-lds). Tool.Surface returns a
+// string and nothing else, so there is no way from here to refuse the
+// call before permissions see it. What this file can hold is that
+// readDocument refuses the same name, so no bytes come back under a
+// spelling nothing confirmed. The span still records whatever verdict
+// the fallback spelling reached, which is the half of that bead only
+// the chokepoint can close.
+//
 // The second form is what keeps the first honest. Reporting an escaping
 // path as written would leave ".." sitting in a string rules match
 // without separators (agentworker-iom), where "document_extract(notes/*)"
@@ -181,7 +191,7 @@ func documentSurface(root, path string) string {
 		return filepath.ToSlash(filepath.Clean(path))
 	}
 	if rel, ok := documentRel(root, path); ok {
-		if canonical, ok := documentCanonical(root, rel); ok {
+		if canonical, err := documentCanonical(root, rel); err == nil && canonical != "" {
 			return canonical
 		}
 		return rel
@@ -219,8 +229,13 @@ func documentRel(root, path string) (string, bool) {
 }
 
 // documentCanonical resolves rel, which documentRel has already placed
-// inside root, to the spelling the filesystem itself stores, reporting
-// false when no file there answers to it.
+// inside root, to the spelling the filesystem itself stores. It returns
+// "" when no file there answers to it, and an error when the filesystem
+// would not say either way, which canonicalName words by naming the
+// component it could not list or check. The two are kept apart because
+// they are refused differently: an absent file is missing, and an
+// unconfirmable one must not be matched against a rule or read under
+// the spelling that was asked for.
 //
 // This is what keeps the surface and the read talking about one file.
 // permissions.Match compares case-sensitively by documented contract,
@@ -247,33 +262,38 @@ func documentRel(root, path string) (string, bool) {
 // the handler being the integrity boundary, so the one thing that could
 // still put them out of step is the tree changing underneath both, which
 // is the window every re-derivation in this file already has.
-func documentCanonical(root, rel string) (string, bool) {
+func documentCanonical(root, rel string) (string, error) {
 	if root == "" || rel == "" || rel == "." {
-		return "", false
+		return "", nil
 	}
 	dir, err := os.OpenRoot(root)
 	if err != nil {
-		return "", false
+		return "", fmt.Errorf("cannot open the document root: %w", documentCause(err))
 	}
 	defer dir.Close()
 
 	parts := strings.Split(rel, "/")
 	parent := "."
 	for i, part := range parts {
-		name, ok := canonicalName(dir, parent, part)
-		if !ok {
-			return "", false
+		name, err := canonicalName(dir, parent, part)
+		if err != nil || name == "" {
+			return "", err
 		}
 		parts[i] = name
 		parent = under(parent, name)
 	}
-	return strings.Join(parts, "/"), true
+	return strings.Join(parts, "/"), nil
 }
 
 // canonicalName returns the name the directory at parent really holds
 // for want, which is want itself whenever that is already the stored
 // spelling. Otherwise the volume matched some other entry, and the one
-// sharing want's identity is that entry.
+// sharing want's identity is that entry. It returns "" when no entry
+// answers to want at all, and an error when it could not tell, because
+// parent would not list or an entry would not stat. The error names
+// what could not be read, and nothing guesses past it: the only thing
+// to fall back on would be the caller's own spelling, and that is the
+// string a rule would then be matched against (agentworker-lds).
 //
 // Identity rather than a string comparison is the point: os.SameFile
 // asks the same kernel that did the matching, so a volume folding case,
@@ -295,34 +315,47 @@ func documentCanonical(root, rel string) (string, bool) {
 // has to be the resolved name rather than the asked-for one. A document
 // is read once per ingestion rather than in a loop, and the alternative
 // price is a bypassable deny.
-func canonicalName(dir *os.Root, parent, want string) (string, bool) {
+func canonicalName(dir *os.Root, parent, want string) (string, error) {
+	where := parent
+	if parent == "." {
+		where = "the document root"
+	}
 	f, err := dir.Open(filepath.FromSlash(parent))
 	if err != nil {
-		return "", false
+		return "", fmt.Errorf("cannot list %s: %w", where, documentCause(err))
 	}
 	defer f.Close()
 	names, err := f.Readdirnames(-1)
 	if err != nil {
-		return "", false
+		return "", fmt.Errorf("cannot list %s: %w", where, documentCause(err))
 	}
 	if slices.Contains(names, want) {
-		return want, true
+		return want, nil
 	}
 
 	asked, err := dir.Lstat(filepath.FromSlash(under(parent, want)))
 	if err != nil {
-		return "", false
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("cannot check %s: %w", under(parent, want), documentCause(err))
 	}
 	for _, name := range names {
 		held, err := dir.Lstat(filepath.FromSlash(under(parent, name)))
 		if err != nil {
-			continue
+			// Listed a moment ago and gone now, so it is not what want
+			// resolved to. Anything else is a name that could not be
+			// checked, and that is not the same as checked and different.
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return "", fmt.Errorf("cannot check %s: %w", under(parent, name), documentCause(err))
 		}
 		if os.SameFile(asked, held) {
-			return name, true
+			return name, nil
 		}
 	}
-	return "", false
+	return "", fmt.Errorf("nothing listed in %s is the file %s names", where, under(parent, want))
 }
 
 // under joins a slash-separated path inside the root to one name below it.
@@ -355,8 +388,10 @@ func readDocument(root, path string) (string, error) {
 	}
 	// Then the file's own name for itself, so every check below and the
 	// open at the end are about the file the surface named rather than
-	// about the caller's spelling of it.
-	if canonical, ok := documentCanonical(root, rel); ok {
+	// about the caller's spelling of it. A name the filesystem would not
+	// confirm is kept as asked, for one check more, and then refused.
+	canonical, unconfirmed := documentCanonical(root, rel)
+	if canonical != "" {
 		rel = canonical
 	}
 
@@ -365,6 +400,14 @@ func readDocument(root, path string) (string, error) {
 	// of it, and so a path that resolves nowhere reports as missing.
 	if err := checkNoSymlink(root, rel); err != nil {
 		return "", err
+	}
+	// An unconfirmed name is refused here, before anything is opened.
+	// The surface fell back to the caller's spelling for it (see
+	// documentSurface), so whatever verdict let this call through was
+	// reached on a string nothing checked, and the read is what holds
+	// the line.
+	if unconfirmed != nil {
+		return "", fmt.Errorf("document_extract refuses %s: %v, so the name cannot be confirmed against the filesystem, and nothing is read under a spelling it did not confirm", rel, unconfirmed)
 	}
 
 	// os.Root is the enforcement rather than the checks above: it opens

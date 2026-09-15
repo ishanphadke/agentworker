@@ -934,3 +934,89 @@ func TestDocumentExtractRefusesAFileSwappedBetweenTheCheckAndTheOpen(t *testing.
 		t.Errorf("readApproved = %q, want the file now under the name", text)
 	}
 }
+
+// A directory the process may traverse but not list is the one shape
+// that defeats canonicalization, and the answer is to refuse rather than
+// guess (agentworker-lds): canonicalName cannot list the parent, says
+// which one, and readDocument refuses before anything is opened. The
+// refusal naming the component is what tells this property apart from
+// os.Root failing on its own further down. On this host os.Root also
+// will not traverse a 0111 directory, so without the guard the read
+// fails anyway, and a message saying only "permission denied" is that
+// accident rather than this code holding anything.
+//
+// The surface still falls back to the caller's spelling here, since
+// Tool.Surface cannot refuse. That residual is documented on
+// documentSurface and left unasserted.
+func TestDocumentExtractRefusesANameItCannotConfirm(t *testing.T) {
+	const (
+		secret = "the private one"
+		real   = "secrets/private.md"
+	)
+	root, _ := documentRoot(t)
+	secrets := filepath.Join(root, "secrets")
+	// A recased spelling names the file only where the volume folds
+	// case, and that is asked before the mode changes, since asking
+	// needs the directory open.
+	spellings := []string{real}
+	for _, recased := range []string{"Secrets/private.md", "SECRETS/private.md"} {
+		if sameFileUnderAnotherName(t, root, real, recased) {
+			spellings = append(spellings, recased)
+		}
+	}
+	if err := os.Chmod(secrets, 0o111); err != nil {
+		t.Skipf("this volume will not drop read permission: %v", err)
+	}
+	t.Cleanup(func() { os.Chmod(secrets, 0o755) })
+	if _, err := os.ReadDir(secrets); err == nil {
+		t.Skip("this volume lists a directory with no read bit, so there is nothing to prove here")
+	}
+
+	for _, spelling := range spellings {
+		text, err := extract(t, root, spelling)
+		if err == nil {
+			t.Errorf("extract(%q) succeeded with %q, want a refusal", spelling, text)
+			continue
+		}
+		if !strings.Contains(err.Error(), "cannot list secrets") {
+			t.Errorf("extract(%q) failed with %q, want it to say the directory could not be listed: a refusal has to name what the filesystem would not confirm rather than fall back to the spelling asked for", spelling, err)
+		}
+		if strings.Contains(text, secret) {
+			t.Errorf("extract(%q) handed back the denied file's text %q", spelling, text)
+		}
+	}
+}
+
+// A directory that lists but will not traverse (0444) leaves the same
+// lookup without an answer the other way round: the exact spelling is
+// confirmed from the listing alone, and any other needs a stat the
+// directory refuses, so it can say neither which file it is nor that it
+// is absent. That is an error, not an absence, because an absence would
+// let the surface report the spelling asked for. The read refuses it
+// either way, one check earlier, when checkNoSymlink cannot resolve the
+// path, so this is pinned on documentCanonical directly.
+func TestDocumentCanonicalDoesNotGuessWhenItCannotCheckAnEntry(t *testing.T) {
+	root, _ := documentRoot(t)
+	secrets := filepath.Join(root, "secrets")
+	if err := os.Chmod(secrets, 0o444); err != nil {
+		t.Skipf("this volume will not drop search permission: %v", err)
+	}
+	t.Cleanup(func() { os.Chmod(secrets, 0o755) })
+	if _, err := os.Lstat(filepath.Join(secrets, "private.md")); err == nil {
+		t.Skip("this volume traverses a directory with no search bit, so there is nothing to prove here")
+	}
+
+	if got, err := documentCanonical(root, "secrets/private.md"); err != nil || got != "secrets/private.md" {
+		t.Errorf("documentCanonical(exact spelling) = %q, %v; want the listing alone to confirm it", got, err)
+	}
+	for _, spelling := range []string{"secrets/Private.md", "secrets/absent.md"} {
+		got, err := documentCanonical(root, spelling)
+		if err == nil {
+			t.Errorf("documentCanonical(%q) = %q with no error, want a refusal to guess: the entry could not be checked, and that is not the same as absent", spelling, got)
+			continue
+		}
+		if !strings.Contains(err.Error(), "cannot check "+spelling) {
+			t.Errorf("documentCanonical(%q) failed with %q, want it to name the entry it could not check", spelling, err)
+		}
+	}
+}
