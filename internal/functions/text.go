@@ -11,11 +11,18 @@ import (
 // model or a downstream function can work section by section instead of on
 // one undifferentiated blob. A blank line is the cheapest section boundary
 // that survives most document formats.
+//
+// Line endings are normalized before the split. A document written on
+// Windows or lifted out of a PDF separates its paragraphs with \r\n\r\n,
+// which a \n\n boundary does not see, and left alone the whole document
+// arrives as a single section: the one thing this function exists to
+// prevent (agentworker-6us). chunkDocument normalizes for the same reason.
 func prepareSections(args map[string]any) (engine.Writes, string, error) {
 	text, err := argString(args, "text")
 	if err != nil {
 		return nil, "", err
 	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 
 	var parts []any
 	for _, p := range strings.Split(text, "\n\n") {

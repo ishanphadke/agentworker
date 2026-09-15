@@ -72,6 +72,42 @@ func TestPrepareSections(t *testing.T) {
 			wantW: engine.Writes{"parts": []any{"Just one block of text."}},
 			wantR: "ready",
 		},
+		// A document written on Windows or lifted out of a PDF separates
+		// its paragraphs with \r\n\r\n. Splitting on \n\n alone does not
+		// see that boundary, so the whole document arrives as one section
+		// and every downstream step works on a blob (agentworker-6us).
+		{
+			name:  "splits a CRLF document on its paragraph boundaries",
+			args:  map[string]any{"text": "Intro paragraph.\r\n\r\nSecond section.\r\n\r\nThird section."},
+			wantW: engine.Writes{"parts": []any{"Intro paragraph.", "Second section.", "Third section."}},
+			wantR: "ready",
+		},
+		// One document can carry both endings: a CRLF file edited on a Unix
+		// machine, or two sources concatenated. Each boundary counts on its
+		// own terms rather than the file having to pick one convention.
+		{
+			name:  "splits a document mixing CRLF and LF boundaries",
+			args:  map[string]any{"text": "First.\r\n\r\nSecond.\n\nThird.\r\n\nFourth."},
+			wantW: engine.Writes{"parts": []any{"First.", "Second.", "Third.", "Fourth."}},
+			wantR: "ready",
+		},
+		// A single CRLF line break is not a paragraph boundary, so a
+		// wrapped paragraph stays one section and its carriage returns do
+		// not ride into the text.
+		{
+			name:  "keeps a CRLF-wrapped paragraph whole and free of carriage returns",
+			args:  map[string]any{"text": "One clause,\r\nwrapped across lines."},
+			wantW: engine.Writes{"parts": []any{"One clause,\nwrapped across lines."}},
+			wantR: "ready",
+		},
+		// A trailing boundary ends the last section rather than opening an
+		// empty one.
+		{
+			name:  "a trailing CRLF break adds no empty section",
+			args:  map[string]any{"text": "First.\r\n\r\nSecond.\r\n\r\n"},
+			wantW: engine.Writes{"parts": []any{"First.", "Second."}},
+			wantR: "ready",
+		},
 		{name: "empty text errors", args: map[string]any{"text": "   \n\n  "}, wantErr: true},
 		{name: "missing arg errors", args: map[string]any{}, wantErr: true},
 		{name: "wrong type errors", args: map[string]any{"text": 5}, wantErr: true},
