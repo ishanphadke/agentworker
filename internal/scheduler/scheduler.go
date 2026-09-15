@@ -246,11 +246,18 @@ func (s *Scheduler) wakeEvery() time.Duration {
 	return WakeEvery
 }
 
+// now reads the clock stripped of its monotonic reading. Every time the
+// scheduler compares is built from one of these, and the monotonic
+// reading time.Now carries does not run while the machine sleeps: an
+// interval's next firing is the firing plus the interval, which Add
+// carries the reading into and After then compares by, so a job due
+// during a sleep was not due on the wake. Stripped, every comparison is
+// between wall clocks, and so is the gap wait sleeps for.
 func (s *Scheduler) now() time.Time {
 	if s.Now != nil {
-		return s.Now()
+		return s.Now().Round(0)
 	}
-	return time.Now()
+	return time.Now().Round(0)
 }
 
 func (s *Scheduler) logf(at time.Time, format string, args ...any) {

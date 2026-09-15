@@ -7,10 +7,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // clock is a settable time the scheduler reads instead of the wall. A
@@ -548,5 +550,69 @@ func TestAnOverdueScheduleDoesNotWaitForHousekeepingOnARestart(t *testing.T) {
 	}
 	if want := at(9, 50); !next.Equal(want) {
 		t.Errorf("next due = %v, want housekeeping at %v", next, want)
+	}
+}
+
+// slept is the reading time.Now gives on waking from a sleep: the wall
+// clock has moved on by wall since base, and the monotonic clock, which
+// does not count while the machine sleeps, by only running. time.Now
+// packs both clocks into one Time and offers no way to move them apart,
+// so the monotonic reading is set through the field that holds it. The
+// result is checked against what the package documents: Sub between two
+// readings that both carry a monotonic reading uses the monotonic clock,
+// and between two stripped of it the wall clock, so a layout the helper
+// no longer matches fails here rather than passing the test for nothing.
+func slept(t *testing.T, base time.Time, wall, running time.Duration) time.Time {
+	t.Helper()
+	if !strings.Contains(base.String(), " m=") {
+		t.Fatalf("base %v carries no monotonic reading", base)
+	}
+	woke := base.Add(wall)
+	monotonic := func(at *time.Time) reflect.Value {
+		f := reflect.ValueOf(at).Elem().FieldByName("ext")
+		return reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem()
+	}
+	monotonic(&woke).SetInt(monotonic(&base).Int() + int64(running))
+	if got := woke.Sub(base); got != running {
+		t.Fatalf("by the monotonic clock the wake is %v after base, want %v", got, running)
+	}
+	if got := woke.Round(0).Sub(base.Round(0)); got != wall {
+		t.Fatalf("by the wall clock the wake is %v after base, want %v", got, wall)
+	}
+	return woke
+}
+
+// The wake after a sleep reaches interval jobs too, which is housekeeping
+// and every "every" schedule. An interval's next firing is the firing
+// plus the interval, and a firing read from time.Now carries a monotonic
+// reading that Add keeps and After then compares, and the monotonic clock
+// does not run while the machine sleeps: an hourly job fired at eleven
+// was, on a wake at seven, still an hour from due by the clock the
+// comparison used, while a cron job, whose next firing is built with
+// time.Date and carries no such reading, ran. The scheduler reads its
+// clock stripped of the monotonic reading, so every comparison is between
+// wall clocks. The sleep is a reading eight hours on by the wall clock
+// and a minute on by the monotonic one.
+func TestAnIntervalJobDueDuringASleepRunsOnWake(t *testing.T) {
+	base := time.Now()
+	c := &clock{t: base}
+	job := &counting{}
+	s := &Scheduler{
+		Jobs: []Job{{Name: "hourly", Trigger: Interval{Every: time.Hour}, Run: job.run}},
+		Now:  c.now,
+	}
+	mustStart(t, s)
+	s.tick(context.Background())
+	if job.runs != 1 {
+		t.Fatalf("the first tick ran the job %d times, want 1", job.runs)
+	}
+
+	c.set(slept(t, base, 8*time.Hour, time.Minute))
+	next := s.tick(context.Background())
+	if job.runs != 2 {
+		t.Errorf("on a wake eight hours on by the wall clock and a minute on by the monotonic clock, the hourly job had run %d times in all, want 2: it was due seven hours ago", job.runs)
+	}
+	if want := base.Add(9 * time.Hour).Round(0); !next.Equal(want) {
+		t.Errorf("next due = %v, want an hour after the wake %v", next, want)
 	}
 }
