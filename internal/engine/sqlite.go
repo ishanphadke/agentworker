@@ -299,7 +299,7 @@ func (s *SQLiteCheckpointer) List(ctx context.Context, threadID string) ([]*Chec
 		if err := decodeInto(abanJSON, &c.Abandoned); err != nil {
 			return nil, err
 		}
-		if err := decodeInto(ansJSON, &c.Answer); err != nil {
+		if err := decodeAnswer(ansJSON, &c.Answer); err != nil {
 			return nil, err
 		}
 		out = append(out, &c)
@@ -465,7 +465,7 @@ func scanCheckpoint(row *sql.Row, threadID string, seq int) (*Checkpoint, error)
 	if err := decodeInto(firedJSON, &c.Fired); err != nil {
 		return nil, err
 	}
-	if err := decodeInto(ansJSON, &c.Answer); err != nil {
+	if err := decodeAnswer(ansJSON, &c.Answer); err != nil {
 		return nil, err
 	}
 	if err := decodeInto(abanJSON, &c.Abandoned); err != nil {
@@ -476,13 +476,13 @@ func scanCheckpoint(row *sql.Row, threadID string, seq int) (*Checkpoint, error)
 
 // decodeChannelValue decodes one channel's stored JSON.
 //
-// The decoder is asked for UseNumber so a number arrives as the digits
-// that were written rather than as a float64 the decode has already
-// rounded. Without it an integer past 2^53 comes back as its neighbour: a
-// run that saved 9007199254740993 resumes holding 9007199254740992, and a
-// node rendering that channel then sends a different prompt than it sent
-// before the checkpoint. Nothing reports it, and the whole durability
-// model rests on re-running a node being safe.
+// The decode asks for UseNumber so a number arrives as the digits that
+// were written rather than as a float64 the decode has already rounded.
+// Without it an integer past 2^53 comes back as its neighbour: a run that
+// saved 9007199254740993 resumes holding 9007199254740992, and a node
+// rendering that channel then sends a different prompt than it sent before
+// the checkpoint. Nothing reports it, and the whole durability model rests
+// on re-running a node being safe.
 //
 // The rule is then that a state number's identity is the decimal it was
 // stored as: digits an int64 holds are an int64, and everything else is a
@@ -506,26 +506,36 @@ func scanCheckpoint(row *sql.Row, threadID string, seq int) (*Checkpoint, error)
 // the Go shapes an ordinary decode produces, and a string-backed number
 // would reach them as neither a number nor anything they handle.
 func decodeChannelValue(raw []byte) (any, error) {
+	var v any
+	if err := decodeOne(raw, &v); err != nil {
+		return nil, err
+	}
+	return decodedNumbers(v)
+}
+
+// decodeOne decodes exactly one stored JSON document into dst, with
+// numbers arriving as json.Number so a caller decoding into an any can
+// decide what each one becomes.
+//
+// A Decoder reads one value and leaves the rest of the stream alone, where
+// json.Unmarshal rejects anything following it. Keeping that strictness is
+// what stops "1 2" and `{"a":1}xyz` loading as valid state: a stored value
+// that is not one JSON document is a corrupt row, and half of it is not a
+// state to resume from.
+func decodeOne(raw []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, err
+	if err := dec.Decode(dst); err != nil {
+		return err
 	}
-
-	// A Decoder reads one value and leaves the rest of the stream alone,
-	// where json.Unmarshal rejects anything following it. Keeping that
-	// strictness is what stops "1 2" and `{"a":1}xyz` loading as valid
-	// state: a stored value that is not one JSON document is a corrupt
-	// row, and half of it is not a state to resume from.
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		if err == nil {
-			return nil, errors.New("unexpected data after the stored value")
+			return errors.New("unexpected data after the stored value")
 		}
-		return nil, fmt.Errorf("unexpected data after the stored value: %w", err)
+		return fmt.Errorf("unexpected data after the stored value: %w", err)
 	}
-	return decodedNumbers(v)
+	return nil
 }
 
 // decodedNumbers replaces every json.Number in a decoded value, at any
@@ -582,6 +592,45 @@ func decodeInto(raw string, dst any) error {
 		return nil
 	}
 	return json.Unmarshal([]byte(raw), dst)
+}
+
+// decodeAnswer decodes a checkpoint's stored answer.
+//
+// Answer.Writes is what a person supplied when approving a parked run, and
+// the step that resumes the node merges it into state. It is therefore a
+// state number by the time anything reads it, and it carries the same
+// hazard a channel value does: decoded the ordinary way, an integer past
+// 2^53 comes back as its neighbour, so a run approved against one account
+// number resumes against a different one and nothing says so.
+//
+// The rule applied here is decodeChannelValue's, through the same
+// decodedNumbers, rather than a second rule that resembles it. A write and
+// a channel value land in the same state, and a number that read back
+// differently depending on which of the two carried it would be worse than
+// either reading on its own.
+//
+// Only Writes needs the conversion. Every other field of Answer decodes
+// into a concrete type, and UseNumber changes nothing that is not being
+// read into an any.
+func decodeAnswer(raw string, dst **Answer) error {
+	if raw == "" {
+		return nil
+	}
+	if err := decodeOne([]byte(raw), dst); err != nil {
+		return err
+	}
+	a := *dst
+	if a == nil {
+		return nil
+	}
+	for k, v := range a.Writes {
+		converted, err := decodedNumbers(v)
+		if err != nil {
+			return err
+		}
+		a.Writes[k] = converted
+	}
+	return nil
 }
 
 // payloadFromText returns the stored park payload, mapping the empty
