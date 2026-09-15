@@ -144,11 +144,16 @@ func aliasDiagnostics(g *engine.Graph, aliases models.Aliases, source string) []
 // changes no answer, and no call happens, so there is no span to record
 // and no model runner to configure: the alias table is checked by
 // aliasDiagnostics directly rather than through a runner that never
-// sends. Memory is nil for the same reason an unconfigured run registers
-// no memory tools: validate takes no memory configuration, so it checks
-// the table such a run would dispatch against.
+// sends. The memory tools are in the table over no store for the same
+// reason. Whether a run registers them is the one thing its configuration
+// decides about the table, and validate takes no memory configuration,
+// which is a fact about the machine and not about the definition, so it
+// checks against the larger of the two tables a run can build. A memory
+// tool called wrongly is then refused here as a run with memory
+// configured refuses it, instead of passed with a warning that the tool
+// is unimplemented.
 func validationRegistry() (*engine.Registry, error) {
-	return newRegistry(permissions.RuleSet{}, discardRecorder{}, "", nil)
+	return dispatchTable(permissions.RuleSet{}, discardRecorder{}, models.NewRunner(""), nil, nil, "", true)
 }
 
 // discardRecorder satisfies the Recorder a tool backend requires without a

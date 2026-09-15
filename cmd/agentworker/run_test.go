@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,11 @@ import (
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/memory"
+	"github.com/ishanphadke/agentworker/internal/models"
+	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/tools"
 )
 
 // shoutDef is the graph the run tests drive: a function node whose write is
@@ -786,5 +792,124 @@ func TestAgentRunAppliesTheGraphsRetentionPolicy(t *testing.T) {
 	}
 	if got := threadCheckpoints(t, home, "resumed"); got != 1 {
 		t.Errorf("a run finished by resume holds %d checkpoints, want only its last under report_only", got)
+	}
+}
+
+// registryKinds reports which node kinds a registry has a backend for, by
+// what it will say about a node of each without dispatching it: a backend
+// that describes its kind answers Describes, and one that parks answers
+// AskRoutes. A kind with no backend answers neither, which is how a
+// Registry says so. Human is in the list because a Registry has no backend
+// for it by design, and the two tables have to agree on that too.
+func registryKinds(r *engine.Registry) map[engine.NodeKind]bool {
+	out := map[engine.NodeKind]bool{}
+	for _, k := range []engine.NodeKind{engine.KindFunction, engine.KindTool, engine.KindModel, engine.KindAgent, engine.KindHuman} {
+		n := &engine.Node{ID: "probe", Kind: k}
+		out[k] = r.Describes(n) || r.AskRoutes(n) != nil
+	}
+	return out
+}
+
+// registryTools reports which of the tools this build ships a registry
+// dispatches, by the question engine.ValidateContracts asks of a tool
+// node: a tool the registry holds answers RequiredArgs with a list, empty
+// or not, and one it does not hold answers nil. The candidates are named
+// by their constructors rather than as strings, so a tool renamed or
+// removed from the build is a compile error here and not a probe of
+// nothing.
+func registryTools(r *engine.Registry) map[string]bool {
+	out := map[string]bool{}
+	for _, t := range []tools.Tool{
+		tools.Uppercase,
+		tools.Add,
+		tools.DocumentExtractTool(""),
+		memory.LoadMemoryTool(nil),
+		memory.ReadMemoryTool(nil),
+		memory.UpdateMemoryTool(nil, nil),
+	} {
+		n := &engine.Node{ID: "probe", Kind: engine.KindTool, Tool: &engine.ToolNode{Tool: t.Name}}
+		out[t.Name] = r.RequiredArgs(n) != nil
+	}
+	return out
+}
+
+// agent validate and agent run have to check and dispatch against one
+// table, or a graph validate passes dies at run time, which is the late
+// failure contract validation exists to prevent. A run's table depends on
+// one configuration choice, memory, and validate takes no memory
+// configuration, so validate builds the table a run with memory configured
+// dispatches against, over no store, since it dispatches nothing. This
+// pins that the two agree on every kind and every tool the build ships,
+// memory's included, and that agreeing is not merely agreeing on absence.
+func TestValidateChecksTheTableRunDispatches(t *testing.T) {
+	ctx := context.Background()
+	store, err := memory.Open(ctx, t.TempDir(), memory.Options{})
+	if err != nil {
+		t.Fatalf("opening a memory store: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	spans, err := observability.OpenSQLiteRecorder(filepath.Join(t.TempDir(), "spans.db"))
+	if err != nil {
+		t.Fatalf("opening the span store: %v", err)
+	}
+	t.Cleanup(func() { spans.Close() })
+
+	// The table runDefinition builds when --memory-dir and --memory-group
+	// are given, through the same call it makes.
+	runs, err := registryOver(permissions.RuleSet{}, spans, &models.Runner{}, store, nil, t.TempDir())
+	if err != nil {
+		t.Fatalf("registryOver: %v", err)
+	}
+	checks, err := validationRegistry()
+	if err != nil {
+		t.Fatalf("validationRegistry: %v", err)
+	}
+
+	if got, want := registryKinds(checks), registryKinds(runs); !maps.Equal(got, want) {
+		t.Errorf("validate has backends for %v, run for %v", got, want)
+	}
+	if got, want := registryTools(checks), registryTools(runs); !maps.Equal(got, want) {
+		t.Errorf("validate dispatches %v, run dispatches %v", got, want)
+	}
+	for name, has := range registryTools(runs) {
+		if !has {
+			t.Errorf("neither table dispatches %s, so agreeing on it proves nothing", name)
+		}
+	}
+}
+
+// memMiscalledDef calls update_memory without two of the arguments its
+// schema requires. A run with memory configured refuses it at its contract
+// check, before anything runs, and validate has to refuse it the same way
+// rather than pass it with a warning that the tool is unimplemented.
+const memMiscalledDef = `
+version: v1
+name: memmiscalled
+entry: remember
+
+state:
+  group:        string
+  memory_write: object
+
+nodes:
+  remember:
+    kind: tool
+    tool: update_memory
+    args:
+      group: group
+`
+
+func TestValidateRefusesAMiscalledMemoryTool(t *testing.T) {
+	path := write(t, "miscalled.yaml", memMiscalledDef)
+
+	var stdout, stderr bytes.Buffer
+	code := validateFile(path, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1: a memory tool called wrongly must be refused, as a run with memory configured refuses it\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"failed contract validation", `does not map arg "tier"`, `does not map arg "content"`} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+		}
 	}
 }

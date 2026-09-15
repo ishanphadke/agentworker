@@ -404,11 +404,6 @@ func expireStaleApprovals(ctx context.Context, cp engine.Checkpointer, g *engine
 // its table, and knows which definition it is about to run, so it
 // configures all three itself and hands them to registryOver, which this
 // is a shorthand for.
-//
-// Unrooted is right for the callers that reach for the shorthand: they
-// are checking that a definition's nodes have runners, not running it, and
-// a validation that read a document off the disk would be doing something
-// nobody asked it to.
 func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store) (*engine.Registry, error) {
 	return registryOver(rules, rec, models.NewRunner(modelURL), mem, nil, "")
 }
@@ -422,6 +417,20 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 // returns for a store with no vector tier. docRoot is the one directory
 // document_extract may read, and empty means it reads nothing.
 func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot string) (*engine.Registry, error) {
+	return dispatchTable(rules, rec, model, mem, embed, docRoot, mem != nil)
+}
+
+// dispatchTable is registryOver with the one thing a run's configuration
+// decides about the table spelled out: whether the memory tools are in
+// it. A run puts them in when it has a store to dispatch them to and
+// leaves them out otherwise, so a graph naming one fails as an
+// unregistered tool rather than against a store nobody configured.
+// validationRegistry puts them in over no store at all. It dispatches
+// nothing, and the table it checks a definition against has to be the
+// table a run with memory configured would dispatch it against, or a
+// memory tool called wrongly passes validate with a warning that the tool
+// is unimplemented and is refused by that run (agentworker-c6y).
+func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot string, memoryTools bool) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships, plus the document
 	// extractor builtin:ingest calls, which has to be here or that
@@ -452,7 +461,8 @@ func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *
 		// builds exactly the request it built before memory existed.
 		model.SystemPrompt = mem
 		model.Recorder = rec
-
+	}
+	if memoryTools {
 		// The memory tools join the same registry as the builtins, so
 		// they are permission-gated and spanned like every other tool.
 		for _, t := range []tools.Tool{
