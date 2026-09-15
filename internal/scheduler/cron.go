@@ -14,9 +14,10 @@ import (
 // shorthands, so an expression that means something reads the same way
 // here as in a crontab and one that would not is refused. Day of month
 // and day of week combine the way Vixie cron combines them: a field that
-// is exactly * is unrestricted, and when both are restricted a day
-// matching either fires. Times are read in the location of the time Next
-// is asked about, which for the daemon is the machine's.
+// begins with *, so * or */n, is the unrestricted one, and when both are
+// restricted a day matching either fires, where otherwise a day has to
+// satisfy both. Times are read in the location of the time Next is asked
+// about, which for the daemon is the machine's.
 //
 // A clock set forward or back is handled the way Vixie cron handles it.
 // An expression whose minute or hour field begins with * names moments on
@@ -78,7 +79,7 @@ func ParseCron(expr string) (Cron, error) {
 	}
 	c.minute, c.hour, c.dom, c.month, c.dow = sets[0], sets[1], sets[2], sets[3], sets[4]
 	c.anyDom, c.anyDow = stars[2], stars[4]
-	c.wild = strings.HasPrefix(fields[0], "*") || strings.HasPrefix(fields[1], "*")
+	c.wild = stars[0] || stars[1]
 	// Both 0 and 7 mean Sunday, so a match on either is a match on
 	// Sunday.
 	if c.dow.has(7) {
@@ -88,11 +89,14 @@ func ParseCron(expr string) (Cron, error) {
 }
 
 // parseCronField reads one field into the values it matches, and says
-// whether it was the bare * that leaves the field unrestricted.
+// whether it begins with *, which is Vixie's star: */2 restricts the
+// values as much as 1-31/2 does, and is still the field the day rule
+// treats as unrestricted.
 func parseCronField(spec string, f cronField) (fieldSet, bool, error) {
 	if spec == "*" {
 		return rangeSet(f.min, f.max, 1), true, nil
 	}
+	star := strings.HasPrefix(spec, "*")
 	var set fieldSet
 	for _, term := range strings.Split(spec, ",") {
 		lo, hi, step := f.min, f.max, 1
@@ -127,7 +131,7 @@ func parseCronField(spec string, f cronField) (fieldSet, bool, error) {
 		}
 		set |= rangeSet(lo, hi, step)
 	}
-	return set, false, nil
+	return set, star, nil
 }
 
 func cronNumber(text string, f cronField) (int, error) {
@@ -259,21 +263,16 @@ func afterSkip(wall time.Time, loc *time.Location) time.Time {
 	return start
 }
 
-// dayMatches applies the Vixie rule: an unrestricted field defers to the
-// other, and two restricted fields fire on a day either one names.
+// dayMatches applies the Vixie rule, in Vixie's own form: two restricted
+// fields fire on a day either one names, and otherwise a day has to be
+// in both, which for a bare * it always is and for a */n it is not.
 func (c Cron) dayMatches(t time.Time) bool {
 	dom := c.dom.has(t.Day())
 	dow := c.dow.has(int(t.Weekday()))
-	switch {
-	case c.anyDom && c.anyDow:
-		return true
-	case c.anyDom:
-		return dow
-	case c.anyDow:
-		return dom
-	default:
-		return dom || dow
+	if c.anyDom || c.anyDow {
+		return dom && dow
 	}
+	return dom || dow
 }
 
 // First is Next: a cron expression names moments, and a job that has

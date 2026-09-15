@@ -293,3 +293,31 @@ func TestCronNextIsStrictlyAfterItsInput(t *testing.T) {
 		}
 	}
 }
+
+// A day field that begins with * is Vixie's star whatever follows it:
+// "*/2" in the day of month leaves that field the unrestricted one, so a
+// day has to satisfy both fields rather than either. From Tuesday
+// 2026-09-15, "0 0 */2 * 1" is the next Monday with an odd date, the
+// twenty-first, not Thursday the seventeenth, and from there the fifth of
+// October, since the twenty-eighth is even. The same for a stepped day
+// of week against a fixed day of month.
+func TestCronAStepOverADayFieldIsStillAStar(t *testing.T) {
+	tests := []struct {
+		name  string
+		expr  string
+		after time.Time
+		want  time.Time
+	}{
+		{"stepped day of month", "0 0 */2 * 1", at(0, 0), time.Date(2026, time.September, 21, 0, 0, 0, 0, time.UTC)},
+		{"stepped day of month, even monday skipped", "0 0 */2 * 1", time.Date(2026, time.September, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, time.October, 5, 0, 0, 0, 0, time.UTC)},
+		{"stepped day of week", "0 0 15 * */2", at(0, 0), time.Date(2026, time.October, 15, 0, 0, 0, 0, time.UTC)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := mustCron(t, tt.expr)
+			if got := c.Next(tt.after); !got.Equal(tt.want) {
+				t.Errorf("%s: Next(%v) = %v, want %v", c, tt.after, got, tt.want)
+			}
+		})
+	}
+}
