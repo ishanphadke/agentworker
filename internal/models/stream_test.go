@@ -227,7 +227,7 @@ func TestTheTwoTransportsAgreeOnTheSameAnswer(t *testing.T) {
 			var deltas []string
 			streamed := &Runner{
 				BaseURL: sseServer(t, fx.chunks...).URL,
-				Stream:  func(text string) { deltas = append(deltas, text) },
+				Stream:  func(d Delta) { deltas = append(deltas, d.Text) },
 			}
 			gotStream, err := streamed.complete(context.Background(), fx.request("m"))
 			if err != nil {
@@ -269,8 +269,8 @@ func TestAConsumerSeesTextBeforeTheCallReturns(t *testing.T) {
 	})
 
 	var once sync.Once
-	r := &Runner{BaseURL: srv.URL, Stream: func(text string) {
-		if text == "first" {
+	r := &Runner{BaseURL: srv.URL, Stream: func(d Delta) {
+		if d.Text == "first" {
 			once.Do(func() { close(seen) })
 		}
 	}}
@@ -297,7 +297,7 @@ func TestAStreamCutMidWayFailsTheNodeAndWritesNothing(t *testing.T) {
 	})
 
 	var seen []string
-	r := &Runner{BaseURL: srv.URL, Stream: func(text string) { seen = append(seen, text) }}
+	r := &Runner{BaseURL: srv.URL, Stream: func(d Delta) { seen = append(seen, d.Text) }}
 	res, err := r.Run(context.Background(), assessNode(), nil)
 	if err == nil {
 		t.Fatalf("a cut stream produced a result: %+v", res)
@@ -331,7 +331,7 @@ func TestAStreamWithoutTheDoneSentinelFails(t *testing.T) {
 	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
 		writeChunks(w, `{"choices":[{"delta":{"content":"half an ans"}}]}`)
 	})
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err == nil || !strings.Contains(err.Error(), sseDone) {
 		t.Fatalf("err = %v, want a refusal naming the missing %s", err, sseDone)
@@ -351,7 +351,7 @@ func TestAModelNodeResolvesAStreamedAnswer(t *testing.T) {
 		`{"choices":[{"delta":{"content":"[\"auto-renews\"]}"}}]}`,
 	)
 	var seen strings.Builder
-	r := &Runner{BaseURL: srv.URL, Stream: func(text string) { seen.WriteString(text) }}
+	r := &Runner{BaseURL: srv.URL, Stream: func(d Delta) { seen.WriteString(d.Text) }}
 
 	res, err := r.Run(context.Background(), assessNode(), nil)
 	if err != nil {
@@ -380,7 +380,7 @@ func TestAStreamedRequestAdvertisesOnlyVisibleTools(t *testing.T) {
 		fmt.Fprintf(w, "data: %s\n\n", sseDone)
 	})
 
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	if _, err := r.Converse(context.Background(), "m", initialMessages("go", ""), rules(t, "send_email"), sampleTools()); err != nil {
 		t.Fatalf("Converse: %v", err)
 	}
@@ -405,7 +405,7 @@ func TestAnErrorChunkFailsLikeAnErrorBody(t *testing.T) {
 	whole := &Runner{BaseURL: wholeServer(t, body).URL}
 	_, wholeErr := whole.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 
-	streamed := &Runner{BaseURL: sseServer(t, body).URL, Stream: func(string) {}}
+	streamed := &Runner{BaseURL: sseServer(t, body).URL, Stream: func(Delta) {}}
 	_, streamErr := streamed.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 
 	if wholeErr == nil || streamErr == nil {
@@ -422,7 +422,7 @@ func TestAStreamOfNothingReportsNoChoices(t *testing.T) {
 	whole := &Runner{BaseURL: wholeServer(t, `{"choices":[]}`).URL}
 	_, wholeErr := whole.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 
-	streamed := &Runner{BaseURL: sseServer(t, `{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}}`).URL, Stream: func(string) {}}
+	streamed := &Runner{BaseURL: sseServer(t, `{"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}}`).URL, Stream: func(Delta) {}}
 	_, streamErr := streamed.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 
 	if wholeErr == nil || streamErr == nil {
@@ -440,7 +440,7 @@ func TestAStreamedRefusalIsReportedWhole(t *testing.T) {
 		`{"choices":[{"delta":{"refusal":"I cannot "}}]}`,
 		`{"choices":[{"delta":{"refusal":"help with that."}}]}`,
 	)
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err == nil || !strings.Contains(err.Error(), "I cannot help with that.") {
 		t.Fatalf("err = %v, want the whole refusal", err)
@@ -455,7 +455,7 @@ func TestAStreamThatSkipsAToolCallIsRefused(t *testing.T) {
 		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"get_weather","arguments":"{}"}}]}}]}`,
 		`{"choices":[{"delta":{"tool_calls":[{"index":2,"id":"c","function":{"name":"send_email","arguments":"{}"}}]}}]}`,
 	)
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	_, err := r.Converse(context.Background(), "m", initialMessages("go", ""), permissions.RuleSet{}, sampleTools())
 	if err == nil || !strings.Contains(err.Error(), "indexed 2") {
 		t.Fatalf("err = %v, want a refusal naming the index that skipped", err)
@@ -465,7 +465,7 @@ func TestAStreamThatSkipsAToolCallIsRefused(t *testing.T) {
 // A negative index is not a position a call can have.
 func TestAStreamWithANegativeToolCallIndexIsRefused(t *testing.T) {
 	srv := sseServer(t, `{"choices":[{"delta":{"tool_calls":[{"index":-1,"id":"a","function":{"name":"get_weather","arguments":"{}"}}]}}]}`)
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	_, err := r.Converse(context.Background(), "m", initialMessages("go", ""), permissions.RuleSet{}, sampleTools())
 	if err == nil || !strings.Contains(err.Error(), "indexed -1") {
 		t.Fatalf("err = %v, want a refusal naming the negative index", err)
@@ -480,7 +480,7 @@ func TestFragmentsWithNoIndexContinueTheOpenCall(t *testing.T) {
 		`{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"get_weather","arguments":"{\"city\""}}]}}]}`,
 		`{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":":\"Rome\"}"}}]}}]}`,
 	)
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	turn, err := r.Converse(context.Background(), "m", initialMessages("go", ""), permissions.RuleSet{}, sampleTools())
 	if err != nil {
 		t.Fatalf("Converse: %v", err)
@@ -499,7 +499,7 @@ func TestALaterFragmentDoesNotBlankTheIdOrName(t *testing.T) {
 		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"get_weather","arguments":""}}]}}]}`,
 		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":"{\"city\":\"Bern\"}"}}]}}]}`,
 	)
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	turn, err := r.Converse(context.Background(), "m", initialMessages("go", ""), permissions.RuleSet{}, sampleTools())
 	if err != nil {
 		t.Fatalf("Converse: %v", err)
@@ -515,7 +515,7 @@ func TestALaterFragmentDoesNotBlankTheIdOrName(t *testing.T) {
 // incomplete answer.
 func TestAMalformedChunkFailsTheCall(t *testing.T) {
 	srv := sseServer(t, `{"choices":[{"delta":{"content":"ok"}}]}`, `not json`)
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err == nil || !strings.Contains(err.Error(), "decoding a stream chunk") {
 		t.Fatalf("err = %v, want a refusal naming the chunk it could not decode", err)
@@ -532,7 +532,7 @@ func TestNonDataLinesAreSkipped(t *testing.T) {
 		fmt.Fprint(w, "\n\n")
 		fmt.Fprintf(w, "data:%s\n\n", sseDone) // no space after the colon
 	})
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err != nil {
 		t.Fatalf("complete: %v", err)
@@ -553,7 +553,7 @@ func TestAnEndlessStreamIsRefusedAtTheCap(t *testing.T) {
 		}
 		fmt.Fprintf(w, "data: %s\n\n", sseDone)
 	})
-	r := &Runner{BaseURL: srv.URL, MaxResponseBytes: 1024, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, MaxResponseBytes: 1024, Stream: func(Delta) {}}
 	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 
 	var limitErr *ResponseLimitError
@@ -575,7 +575,7 @@ func TestAStreamingCallReadsARefusalAsABody(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err == nil || !strings.Contains(err.Error(), "server returned status 429") || !strings.Contains(err.Error(), "slow down") {
 		t.Fatalf("err = %v, want the status and the body the server sent", err)
@@ -592,7 +592,7 @@ func TestAStreamedRequestAsksForTheStreamAndTheUsage(t *testing.T) {
 		writeChunks(w, `{"choices":[{"delta":{"content":"ok"}}]}`)
 		fmt.Fprintf(w, "data: %s\n\n", sseDone)
 	})
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	if _, err := r.complete(context.Background(), buildRequest("m", initialMessages("hi", ""), nil)); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
@@ -680,7 +680,7 @@ func TestASlowConsumerStillGetsTheWholeAnswer(t *testing.T) {
 		`{"choices":[{"delta":{"content":"a"}}]}`,
 		`{"choices":[{"delta":{"content":"b"}}]}`,
 	)
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) { time.Sleep(time.Millisecond) }}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) { time.Sleep(time.Millisecond) }}
 	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err != nil {
 		t.Fatalf("complete: %v", err)
@@ -699,7 +699,7 @@ func TestACancelledContextEndsAStream(t *testing.T) {
 		writeChunks(w, `{"choices":[{"delta":{"content":"one"}}]}`)
 		<-r.Context().Done()
 	})
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) { cancel() }}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) { cancel() }}
 	_, err := r.complete(ctx, buildRequest("m", initialMessages("go", ""), nil))
 	if err == nil {
 		t.Fatal("a cancelled stream came back as an answer")
@@ -712,7 +712,7 @@ func TestACancelledContextEndsAStream(t *testing.T) {
 // The engine.Runner contract is unchanged by streaming: a Runner with a
 // consumer is still the backend for a model node.
 func TestAStreamingRunnerIsStillAnEngineRunner(t *testing.T) {
-	var _ engine.Runner = &Runner{Stream: func(string) {}}
+	var _ engine.Runner = &Runner{Stream: func(Delta) {}}
 }
 
 // A server that fails part-way sends its reason and stops. It does not
@@ -729,7 +729,7 @@ func TestAnErrorChunkIsReportedWithoutTheDoneSentinel(t *testing.T) {
 		writeChunks(w, body)
 		// No [DONE]. The server has failed, so it closes the body.
 	})
-	streamed := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	streamed := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	_, streamErr := streamed.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 
 	if wholeErr == nil || streamErr == nil {
@@ -751,7 +751,7 @@ func TestTextBeforeAnErrorChunkIsNotAnAnswer(t *testing.T) {
 		)
 	})
 	var seen []string
-	r := &Runner{BaseURL: srv.URL, Stream: func(text string) { seen = append(seen, text) }}
+	r := &Runner{BaseURL: srv.URL, Stream: func(d Delta) { seen = append(seen, d.Text) }}
 	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err == nil {
 		t.Fatalf("a failed stream came back as an answer: %+v", c)
@@ -777,7 +777,7 @@ func TestAStreamTerminatedWithCRLFIsRead(t *testing.T) {
 		fmt.Fprintf(w, "data: %s\r\n\r\n", `{"choices":[{"delta":{"content":"ok"}}]}`)
 		fmt.Fprintf(w, "data: %s\r\n\r\n", sseDone)
 	})
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err != nil {
 		t.Fatalf("complete: %v", err)
@@ -802,7 +802,7 @@ func TestAStreamExactlyAtTheCapIsAnAnswer(t *testing.T) {
 	// cap is measured against.
 	counted := int64(strings.Index(body, sseDone) + len(sseDone) + len("\n"))
 
-	at := &Runner{BaseURL: srv.URL, MaxResponseBytes: counted, Stream: func(string) {}}
+	at := &Runner{BaseURL: srv.URL, MaxResponseBytes: counted, Stream: func(Delta) {}}
 	c, err := at.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err != nil {
 		t.Fatalf("a stream of exactly %d bytes was refused at a %d byte cap: %v", counted, counted, err)
@@ -811,7 +811,7 @@ func TestAStreamExactlyAtTheCapIsAnAnswer(t *testing.T) {
 		t.Errorf("content = %q, want ok", c.content)
 	}
 
-	under := &Runner{BaseURL: srv.URL, MaxResponseBytes: counted - 1, Stream: func(string) {}}
+	under := &Runner{BaseURL: srv.URL, MaxResponseBytes: counted - 1, Stream: func(Delta) {}}
 	_, err = under.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	var limitErr *ResponseLimitError
 	if !errors.As(err, &limitErr) {
@@ -833,7 +833,7 @@ func TestAnIndexlessFragmentContinuesTheLastCallNotTheFirst(t *testing.T) {
 		`{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"send_email","arguments":"{\"to\":"}}]}}]}`,
 		`{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"a@b.c\"}"}}]}}]}`,
 	)
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	turn, err := r.Converse(context.Background(), "m", initialMessages("go", ""), permissions.RuleSet{}, sampleTools())
 	if err != nil {
 		t.Fatalf("Converse: %v", err)
@@ -858,7 +858,7 @@ func TestAWholeBodyAnsweringAStreamedRequestIsDiagnosedAsOne(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err == nil {
 		t.Fatal("a whole body answering a streamed request came back as a stream")
@@ -875,7 +875,7 @@ func TestAWholeBodyAnsweringAStreamedRequestIsDiagnosedAsOne(t *testing.T) {
 // forgot a sentinel would describe a stream that never began.
 func TestAnEmptyBodyAnsweringAStreamedRequestIsDiagnosedAsOne(t *testing.T) {
 	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {})
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err == nil {
 		t.Fatal("an empty body came back as an answer")
@@ -914,7 +914,7 @@ func TestASecondChoiceIsNotFoldedIntoTheFirst(t *testing.T) {
 		`{"choices":[{"index":0,"delta":{"content":"answer"}}]}`,
 		`{"choices":[{"index":1,"delta":{"content":"answer"}}]}`,
 	)
-	s := &Runner{BaseURL: srv.URL, Stream: func(text string) { deltas = append(deltas, text) }}
+	s := &Runner{BaseURL: srv.URL, Stream: func(d Delta) { deltas = append(deltas, d.Text) }}
 	streamGot, err := s.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err != nil {
 		t.Fatalf("the streamed response failed: %v", err)
@@ -932,7 +932,7 @@ func TestASecondChoiceIsNotFoldedIntoTheFirst(t *testing.T) {
 // only choice there is, which is choice zero.
 func TestAChunkWithNoChoiceIndexIsTheOnlyChoice(t *testing.T) {
 	srv := sseServer(t, `{"choices":[{"delta":{"content":"ok"}}]}`)
-	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, Stream: func(Delta) {}}
 	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err != nil {
 		t.Fatalf("complete: %v", err)
@@ -959,7 +959,7 @@ func TestTheCapCountsWireBytesAndNotContent(t *testing.T) {
 		}
 		fmt.Fprintf(w, "data: %s\n\n", sseDone)
 	})
-	r := &Runner{BaseURL: srv.URL, MaxResponseBytes: 1024, Stream: func(string) {}}
+	r := &Runner{BaseURL: srv.URL, MaxResponseBytes: 1024, Stream: func(Delta) {}}
 	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 
 	var limitErr *ResponseLimitError
@@ -1009,7 +1009,7 @@ func TestACharacterSplitAcrossChunksIsLost(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &Runner{BaseURL: sseServer(t, tc.chunks...).URL, Stream: func(string) {}}
+			r := &Runner{BaseURL: sseServer(t, tc.chunks...).URL, Stream: func(Delta) {}}
 			c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 			if err != nil {
 				t.Fatalf("complete: %v", err)
@@ -1028,12 +1028,133 @@ func TestACharacterSplitAcrossChunksIsLost(t *testing.T) {
 
 	// Whole in one chunk, which is what every server measured does, it
 	// arrives intact.
-	r := &Runner{BaseURL: sseServer(t, `{"choices":[{"delta":{"content":"hi 😀!"}}]}`).URL, Stream: func(string) {}}
+	r := &Runner{BaseURL: sseServer(t, `{"choices":[{"delta":{"content":"hi 😀!"}}]}`).URL, Stream: func(Delta) {}}
 	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 	if err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	if c.content != "hi \U0001F600!" {
 		t.Errorf("content = %q, want the character a single chunk carried whole", c.content)
+	}
+}
+
+// block is what a consumer that groups by Delta.Start reconstructs: one
+// model call's output, in order. It is the smallest consumer that can
+// tell a discarded attempt from the answer that replaced it.
+func blocks(deltas []Delta) []string {
+	var out []string
+	for _, d := range deltas {
+		if d.Start || len(out) == 0 {
+			out = append(out, "")
+		}
+		out[len(out)-1] += d.Text
+	}
+	return out
+}
+
+// A model node whose first answer will not parse is re-prompted inside
+// one call to Run, and both attempts stream into the same consumer with
+// nothing else between them. Without a boundary a watcher shows the
+// rejected prose and the JSON that replaced it as one run of text.
+func TestARepairAttemptIsItsOwnBlockOnTheStream(t *testing.T) {
+	var n atomic.Int32
+	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		if n.Add(1) == 1 {
+			writeChunks(w,
+				`{"choices":[{"delta":{"content":"Sure! Here is "}}]}`,
+				`{"choices":[{"delta":{"content":"my assessment."}}]}`,
+			)
+		} else {
+			writeChunks(w,
+				`{"choices":[{"delta":{"content":"{\"risk_level\":\"high\","}}]}`,
+				`{"choices":[{"delta":{"content":"\"risks\":[\"auto-renews\"]}"}}]}`,
+			)
+		}
+		fmt.Fprintf(w, "data: %s\n\n", sseDone)
+	})
+
+	var seen []Delta
+	r := &Runner{BaseURL: srv.URL, Stream: func(d Delta) { seen = append(seen, d) }}
+	res, err := r.Run(context.Background(), assessNode(), nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Route != "high" {
+		t.Errorf("Route = %q, want the route the second attempt gave", res.Route)
+	}
+
+	want := []string{
+		"Sure! Here is my assessment.",
+		`{"risk_level":"high","risks":["auto-renews"]}`,
+	}
+	if got := blocks(seen); !reflect.DeepEqual(got, want) {
+		t.Errorf("a consumer grouping by Start saw:\n got  %q\n want %q", got, want)
+	}
+	// And the boundary is exactly where the calls are, not one per
+	// fragment and not one for the whole node.
+	starts := 0
+	for _, d := range seen {
+		if d.Start {
+			starts++
+		}
+	}
+	if starts != 2 {
+		t.Errorf("%d fragments marked Start over 2 model calls carrying 4 fragments", starts)
+	}
+}
+
+// Successive turns of a conversation are indistinguishable the same
+// way: Converse makes one call per turn into one consumer.
+func TestEachTurnOfAConversationIsItsOwnBlockOnTheStream(t *testing.T) {
+	var n atomic.Int32
+	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		if n.Add(1) == 1 {
+			writeChunks(w, `{"choices":[{"delta":{"content":"Let me "}}]}`, `{"choices":[{"delta":{"content":"check."}}]}`)
+		} else {
+			writeChunks(w, `{"choices":[{"delta":{"content":"It is "}}]}`, `{"choices":[{"delta":{"content":"raining."}}]}`)
+		}
+		fmt.Fprintf(w, "data: %s\n\n", sseDone)
+	})
+
+	var seen []Delta
+	r := &Runner{BaseURL: srv.URL, Stream: func(d Delta) { seen = append(seen, d) }}
+	conversation := initialMessages("what is the weather", "")
+	for i := 0; i < 2; i++ {
+		turn, err := r.Converse(context.Background(), "m", conversation, permissions.RuleSet{}, nil)
+		if err != nil {
+			t.Fatalf("Converse %d: %v", i, err)
+		}
+		conversation = append(conversation, turn.Assistant(), Message{Role: RoleUser, Content: "and?"})
+	}
+
+	want := []string{"Let me check.", "It is raining."}
+	if got := blocks(seen); !reflect.DeepEqual(got, want) {
+		t.Errorf("a consumer grouping by Start saw:\n got  %q\n want %q", got, want)
+	}
+}
+
+// One call is one block, so a consumer does not see a boundary where
+// the model merely paused.
+func TestOneCallIsOneBlock(t *testing.T) {
+	srv := sseServer(t,
+		`{"choices":[{"delta":{"content":"a"}}]}`,
+		`{"choices":[{"delta":{"content":"b"}}]}`,
+		`{"choices":[{"delta":{"content":"c"}}]}`,
+	)
+	var seen []Delta
+	r := &Runner{BaseURL: srv.URL, Stream: func(d Delta) { seen = append(seen, d) }}
+	if _, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil)); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if want := []string{"abc"}; !reflect.DeepEqual(blocks(seen), want) {
+		t.Errorf("blocks = %q, want %q", blocks(seen), want)
+	}
+	if !seen[0].Start {
+		t.Error("the first fragment of a call is not marked Start")
+	}
+	for _, d := range seen[1:] {
+		if d.Start {
+			t.Errorf("a fragment inside one call is marked Start: %+v", d)
+		}
 	}
 }

@@ -14,7 +14,8 @@ type EventKind string
 
 const (
 	// EventDelta is a fragment of the model's output, as the provider
-	// sent it. Text is the fragment, Node the node generating it.
+	// sent it. Text is the fragment, Node the node generating it, and
+	// Start says it opens a new block (see Event.Start).
 	EventDelta EventKind = "delta"
 
 	// EventNode is a transition: Node is the node the thread has
@@ -45,6 +46,17 @@ type Event struct {
 	Node  string    `json:"node,omitempty"`
 	Text  string    `json:"text,omitempty"`
 	Route string    `json:"route,omitempty"`
+
+	// Start marks a delta that opens a block: the first fragment of one
+	// model call. One node can make several calls with nothing between
+	// them, because a model node re-prompts itself when an answer will
+	// not parse and an agent loop takes a turn at a time, and a client
+	// that rendered them as one run of text would show a rejected
+	// answer and the answer that replaced it as one answer. It says
+	// where a call began, not whether that call was kept: which attempt
+	// survived is settled after the last fragment, so a client showing
+	// live output marks a block superseded when the next one starts.
+	Start bool `json:"start,omitempty"`
 }
 
 // stream is GET /threads/{thread}/stream: the thread's events as they

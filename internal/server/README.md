@@ -27,7 +27,7 @@ The bounded v1 agentworker-2v5 scoped for branch claude-one-shot: JSON over HTTP
 
 `GET /threads/{thread}/stream` is the live view, and the only endpoint that answers with something other than JSON. Each event is an SSE event whose name is its kind and whose `data` is the same event as a JSON object (`kind`, and the `node`, `text` and `route` it has):
 
-- `delta` — a fragment of the model's output, as the provider sent it. JSON is what makes this safe to send: a model's text contains newlines, and a raw newline would end the SSE field.
+- `delta` — a fragment of the model's output, as the provider sent it, with `start` true on the one that opens a block. JSON is what makes this safe to send: a model's text contains newlines, and a raw newline would end the SSE field. A block is one model call, and one node makes several with nothing between them: a model node re-prompts itself when an answer will not parse, and an agent loop takes a turn at a time. Without the boundary a client shows a rejected answer and the answer that replaced it as one run of text. It says where a call began and not whether the call was kept, so a client marks a block superseded when the next one starts.
 - `node` — a transition. `node` is the node the thread has entered and `route` the label the node before it left by, empty for the first node of a run.
 - `error` — the run failed, `text` says why.
 - `done` — the run ended. It is the endpoint's own, written when the backend closes the channel and never published, because a connection that simply stopped could as easily be a dropped one.

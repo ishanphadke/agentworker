@@ -9,17 +9,42 @@ import (
 	"strings"
 )
 
+// Delta is one fragment of the assistant's output, with the boundary
+// between one model call and the next.
+//
+// Text is all of the answer it carries. A tool call arrives fragmented
+// too, as incomplete JSON that names arguments nothing has finished
+// choosing yet, and handing that to a consumer would be offering a
+// decision the model has not made. Calls are assembled and come back
+// whole on the Turn, the same values the whole-response path yields, so
+// a consumer watching a stream sees what the model said and a caller
+// dispatching tools sees what it asked for.
+type Delta struct {
+	// Text is the fragment, as the provider sent it.
+	Text string
+
+	// Start marks the first fragment of one model call, so a consumer
+	// can tell one call's output from the next call's.
+	//
+	// It is load-bearing because several calls reach one consumer with
+	// nothing else between them. repair.go re-prompts within a single
+	// model node, so a node whose first answer is prose and whose
+	// second is the JSON the schema asked for sends both here, and the
+	// first is discarded by the caller after the consumer has already
+	// shown it. An agent loop's successive turns arrive the same way.
+	// Without a boundary a watcher renders a rejected answer and the
+	// answer that replaced it as one run of text.
+	//
+	// It says where a call began and not whether the call was kept:
+	// which attempt survived is decided above this layer, after the
+	// last fragment has been seen. A consumer that shows live output
+	// can mark the block superseded when the next one starts.
+	Start bool
+}
+
 // DeltaFunc receives the assistant's text as the server produces it,
 // one fragment per call, in order, before the call it belongs to has
 // returned.
-//
-// Text is all it receives. A tool call arrives fragmented too, as
-// incomplete JSON that names arguments nothing has finished choosing
-// yet, and handing that to a consumer would be offering a decision the
-// model has not made. Calls are assembled and come back whole on the
-// Turn, the same values the whole-response path yields, so a consumer
-// watching a stream sees what the model said and a caller dispatching
-// tools sees what it asked for.
 //
 // It returns nothing. A consumer is a watcher, and a watcher that has
 // stopped watching is not a failed completion: the run carries on and
@@ -29,7 +54,7 @@ import (
 // It is called on the goroutine reading the response, so a slow consumer
 // slows the read. Whoever hands one in owns that, and a consumer that
 // could block belongs behind a buffered channel of its own.
-type DeltaFunc func(text string)
+type DeltaFunc func(d Delta)
 
 // sseData is the field prefix of an SSE line carrying a payload. Every
 // other field the format defines (event, id, retry) and every comment
@@ -237,6 +262,7 @@ type streamAccumulator struct {
 	usage     *Usage
 	failure   *responseError
 	sawChoice bool
+	sentDelta bool
 }
 
 // add folds one chunk in, handing any text to onDelta.
@@ -273,7 +299,11 @@ func (a *streamAccumulator) add(payload string, onDelta DeltaFunc) error {
 	a.refusal.WriteString(delta.Refusal)
 	if delta.Content != "" {
 		a.content.WriteString(delta.Content)
-		onDelta(delta.Content)
+		// One accumulator reads one call, so the first fragment it
+		// sends is the first of that call and the boundary Delta.Start
+		// marks.
+		onDelta(Delta{Text: delta.Content, Start: !a.sentDelta})
+		a.sentDelta = true
 	}
 	for _, f := range delta.ToolCalls {
 		if err := a.addFragment(f); err != nil {

@@ -154,12 +154,14 @@ func TestStreamRendersEventsAsTheyHappen(t *testing.T) {
 	br := bufio.NewReader(res.Body)
 	published := []Event{
 		{Kind: EventNode, Node: "assess"},
-		{Kind: EventDelta, Node: "assess", Text: "Hello,\nworld"},
+		{Kind: EventDelta, Node: "assess", Text: "Hello,\nworld", Start: true},
+		{Kind: EventDelta, Node: "assess", Text: "!"},
 		{Kind: EventNode, Node: "report", Route: "high"},
 	}
 	want := []string{
 		"event: node\ndata: {\"kind\":\"node\",\"node\":\"assess\"}\n\n",
-		"event: delta\ndata: {\"kind\":\"delta\",\"node\":\"assess\",\"text\":\"Hello,\\nworld\"}\n\n",
+		"event: delta\ndata: {\"kind\":\"delta\",\"node\":\"assess\",\"text\":\"Hello,\\nworld\",\"start\":true}\n\n",
+		"event: delta\ndata: {\"kind\":\"delta\",\"node\":\"assess\",\"text\":\"!\"}\n\n",
 		"event: node\ndata: {\"kind\":\"node\",\"node\":\"report\",\"route\":\"high\"}\n\n",
 		"event: done\ndata: {\"kind\":\"done\"}\n\n",
 	}
