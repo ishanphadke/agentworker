@@ -846,3 +846,44 @@ func TestAnIndexlessFragmentContinuesTheLastCallNotTheFirst(t *testing.T) {
 		t.Errorf("tool calls = %#v, want %#v", turn.ToolCalls, want)
 	}
 }
+
+// A server that accepts stream:true and answers with the whole
+// completion anyway is a server that does not stream, not a stream that
+// was cut. Both end as a body that stopped arriving, and only one of
+// them is fixed by looking at the connection.
+func TestAWholeBodyAnsweringAStreamedRequestIsDiagnosedAsOne(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	if err == nil {
+		t.Fatal("a whole body answering a streamed request came back as a stream")
+	}
+	if !strings.Contains(err.Error(), "ignored") || !strings.Contains(err.Error(), "whole") {
+		t.Errorf("err = %v, want it to name the server that ignored the request", err)
+	}
+	if strings.Contains(err.Error(), sseDone) {
+		t.Errorf("a server that never streamed was reported as one that forgot %s: %v", sseDone, err)
+	}
+}
+
+// A 200 with nothing in it is not a whole body either, and saying it
+// forgot a sentinel would describe a stream that never began.
+func TestAnEmptyBodyAnsweringAStreamedRequestIsDiagnosedAsOne(t *testing.T) {
+	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {})
+	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	if err == nil {
+		t.Fatal("an empty body came back as an answer")
+	}
+	if !strings.Contains(err.Error(), "no SSE") {
+		t.Errorf("err = %v, want it to say the body was not a stream", err)
+	}
+	if strings.Contains(err.Error(), sseDone) {
+		t.Errorf("a body that was never a stream was reported as one that forgot %s: %v", sseDone, err)
+	}
+}

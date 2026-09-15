@@ -68,11 +68,27 @@ const sseDone = "[DONE]"
 // is a stream that carried an error chunk: that reason is what a caller
 // is owed, and requiring the sentinel after it would report the missing
 // sentinel in place of what the server actually said.
+//
+// A body that carried no data: line at all is refused as what it is
+// rather than as a stream missing its sentinel. The shape that reaches
+// this is a server that took stream:true and answered with the whole
+// completion anyway, and it is not fixed by looking at the connection
+// the other refusal points at. It stays a refusal: the caller set a
+// consumer because somebody is watching, and handing back an answer
+// that nobody saw arrive would leave a server that never streams
+// looking like one that does.
 func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, error) {
 	var (
 		acc  streamAccumulator
 		read int64
 		done bool
+		// Whether any line at all carried an SSE payload, and whether
+		// the body opened with "{". Together they tell a stream that
+		// stopped early from a body that was never a stream: see the
+		// refusals below.
+		sawPayload bool
+		first      = true
+		looksWhole bool
 	)
 	// The LimitReader stops a single unterminated line from being
 	// buffered without bound; the counter is what turns going over into
@@ -84,7 +100,14 @@ func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, e
 		if read > limit {
 			return chatResponse{}, &ResponseLimitError{Path: chatPath, Limit: limit}
 		}
+		if first && line != "" {
+			// A JSON document opens with "{" and an SSE line never
+			// does: the format's every field name is a bare word and
+			// its only other line is a comment opening with ":".
+			first, looksWhole = false, strings.HasPrefix(line, "{")
+		}
 		if payload, ok := streamPayload(line); ok {
+			sawPayload = true
 			if payload == sseDone {
 				// Nothing follows it, and a server holding the
 				// connection open afterwards is not waited on.
@@ -103,7 +126,16 @@ func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, e
 		}
 	}
 	if !done && acc.failure == nil {
-		return chatResponse{}, errors.New("the stream ended without the " + sseDone + " that closes one, so what arrived is part of an answer rather than an answer")
+		if sawPayload {
+			return chatResponse{}, errors.New("the stream ended without the " + sseDone + " that closes one, so what arrived is part of an answer rather than an answer")
+		}
+		// Not one line of it was a stream, so the sentinel is not what
+		// is missing and naming it would send whoever reads this to
+		// look at a connection that is fine.
+		if looksWhole {
+			return chatResponse{}, errors.New("the server answered with one whole JSON body and no SSE data: line, so it ignored the stream this request asked for rather than the stream being cut short")
+		}
+		return chatResponse{}, errors.New("the server answered with no SSE data: line at all, so what came back is not a stream")
 	}
 	// A stream that carried an error is finished whether or not it was
 	// closed: the server said why it stopped, and that reason is the
