@@ -20,6 +20,15 @@ import (
 	"time"
 )
 
+// WakeEvery bounds how long the scheduler sleeps in one stretch. A timer
+// armed for the whole gap to the next firing is the wrong tool on a
+// laptop: the monotonic clock a Go timer counts does not run while the
+// machine sleeps, so a job due at seven on a machine that slept from
+// eleven to nine would fire at five in the afternoon. Sleeping no longer
+// than this and reading the wall clock after each stretch notices a wake
+// within a minute, at the cost of a tick a minute that finds nothing due.
+const WakeEvery = time.Minute
+
 // Trigger says when a job fires.
 type Trigger interface {
 	// Next returns the first firing strictly after t.
@@ -85,6 +94,11 @@ type Scheduler struct {
 
 	lastRun map[string]time.Time
 	due     map[string]time.Time
+
+	// wake bounds one stretch of sleep. Zero is WakeEvery; a test sets it
+	// short so a wake it stages by moving the clock is noticed within
+	// the test's patience.
+	wake time.Duration
 }
 
 // Run ticks until ctx ends, and returns nil when it does: stopping is not a
@@ -203,9 +217,15 @@ func (s *Scheduler) tick(ctx context.Context) time.Time {
 	return next
 }
 
-// wait sleeps until next or until ctx ends, whichever is first.
+// wait sleeps until next, until a stretch of WakeEvery has passed, or
+// until ctx ends, whichever is first. Waking early is harmless: the loop
+// ticks, finds nothing due, and waits again, which is what lets it read
+// the clock a machine slept through.
 func (s *Scheduler) wait(ctx context.Context, next time.Time) error {
 	d := next.Sub(s.now())
+	if bound := s.wakeEvery(); d > bound {
+		d = bound
+	}
 	if d < 0 {
 		d = 0
 	}
@@ -217,6 +237,13 @@ func (s *Scheduler) wait(ctx context.Context, next time.Time) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+func (s *Scheduler) wakeEvery() time.Duration {
+	if s.wake > 0 {
+		return s.wake
+	}
+	return WakeEvery
 }
 
 func (s *Scheduler) now() time.Time {

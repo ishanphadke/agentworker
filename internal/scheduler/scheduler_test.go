@@ -8,14 +8,30 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-// clock is a settable time the scheduler reads instead of the wall.
-type clock struct{ t time.Time }
+// clock is a settable time the scheduler reads instead of the wall. A
+// test that ticks by hand writes t directly; one that moves the clock
+// while the scheduler runs in another goroutine uses set.
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
 
-func (c *clock) now() time.Time { return c.t }
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *clock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
 
 // counting is a job body that counts how often it ran.
 type counting struct{ runs int }
@@ -453,5 +469,49 @@ func TestAFiringIsRememberedBeforeTheJobRuns(t *testing.T) {
 	s.tick(context.Background())
 	if !seen["crasher"].Equal(at(9, 0)) {
 		t.Errorf("from inside its run the job found the state file holding %v, want its own firing at %v already written", seen, at(9, 0))
+	}
+}
+
+// A machine that slept through a firing notices it on waking. The
+// scheduler sleeps in stretches no longer than its wake bound and reads
+// the clock after each, so a job due at seven on a machine that slept
+// from eleven to nine runs when it wakes at nine rather than when a timer
+// armed at eleven for eight hours runs down, at five in the afternoon:
+// the monotonic clock a timer counts does not run while the machine
+// sleeps. The sleep is staged by moving the clock past the firing while
+// the scheduler waits.
+func TestAWakeAfterASleepThroughAFiringIsNoticed(t *testing.T) {
+	c := &clock{t: at(23, 0)}
+	ran := make(chan struct{}, 1)
+	s := &Scheduler{
+		Jobs: []Job{{Name: "morning", Trigger: mustCron(t, "0 7 * * *"), Run: func(context.Context) error {
+			ran <- struct{}{}
+			return nil
+		}}},
+		Now:  c.now,
+		wake: time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+
+	select {
+	case <-ran:
+		t.Fatal("the job ran at eleven, before seven")
+	case <-time.After(20 * time.Millisecond):
+	}
+	c.set(at(9, 0).AddDate(0, 0, 1))
+	select {
+	case <-ran:
+	case <-time.After(2 * time.Second):
+		t.Fatal("2s after the clock reached nine the job due at seven had not run: the scheduler was still on the timer it armed at eleven")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after its context was cancelled")
 	}
 }
