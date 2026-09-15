@@ -710,3 +710,81 @@ func TestAgentRunRejectsJSONOfTheWrongShape(t *testing.T) {
 		})
 	}
 }
+
+// keepAllDef is shoutDef under the one retention choice an author can make
+// for a success: keep every step.
+const keepAllDef = shoutDef + `
+retention:
+  on_success: keep_all
+`
+
+// threadCheckpoints counts what a thread still holds in the store agent
+// run wrote, which is the only view of what retention kept.
+func threadCheckpoints(t *testing.T, home, thread string) int {
+	t.Helper()
+	cp, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("opening the checkpoint store: %v", err)
+	}
+	defer cp.Close()
+	saved, err := cp.List(context.Background(), thread)
+	if err != nil {
+		t.Fatalf("listing thread %s: %v", thread, err)
+	}
+	return len(saved)
+}
+
+// Every graph declares a retention policy and agent run applied none: it
+// never called Retain, so six runs of a four-node graph left 24
+// checkpoints. The loop both commands finish a run through applies the
+// graph's policy once the run has reached its end. A success keeps its
+// final checkpoint only, a failure keeps every step, an author's keep_all
+// is honoured, and a run "agent resume" finishes is retained the same way
+// one "agent run" finishes is.
+func TestAgentRunAppliesTheGraphsRetentionPolicy(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "shout.yaml", shoutDef)
+
+	code, _, stderr := runCLI(t, home, "--thread", "done", "--allow", "uppercase", "--set", `parts=["ok"]`, path)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "done"); got != 1 {
+		t.Errorf("a successful run holds %d checkpoints, want only its last under report_only", got)
+	}
+
+	// assemble_brief joins strings, so numbers fail it.
+	code, _, stderr = runCLI(t, home, "--thread", "broken", "--set", "parts=[1,2]", path)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "broken"); got != 2 {
+		t.Errorf("a failed run holds %d checkpoints, want both the seed and the failure kept under keep_all", got)
+	}
+
+	keep := write(t, "keep.yaml", keepAllDef)
+	code, _, stderr = runCLI(t, home, "--thread", "kept", "--allow", "uppercase", "--set", `parts=["ok"]`, keep)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "kept"); got != 4 {
+		t.Errorf("a successful run under keep_all holds %d checkpoints, want all 4", got)
+	}
+
+	// No rule matches, so the run parks at the tool node and is finished by
+	// a resume, which reaches the same loop.
+	code, _, stderr = runCLI(t, home, "--thread", "resumed", "--set", `parts=["ok"]`, path)
+	if code != exitParked {
+		t.Fatalf("exit code = %d, want %d (parked)\nstderr:\n%s", code, exitParked, stderr)
+	}
+	if got := threadCheckpoints(t, home, "resumed"); got != 3 {
+		t.Fatalf("a parked run holds %d checkpoints, want the 3 it wrote: nothing is pruned while it waits", got)
+	}
+	code, _, stderr = resumeCLI(t, home, path, "resumed", "approve")
+	if code != 0 {
+		t.Fatalf("resume exit code = %d, want 0\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "resumed"); got != 1 {
+		t.Errorf("a run finished by resume holds %d checkpoints, want only its last under report_only", got)
+	}
+}

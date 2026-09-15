@@ -293,6 +293,11 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 // and discardRunMemory for the ordering, conflict, and crash-replay
 // decisions. A nil mem settles nothing, which is what an unconfigured run
 // wants.
+//
+// Each exit from a finished run also applies the graph's retention policy
+// to the thread's checkpoints (see retainThread), after the run's own
+// report for the same reason and before memory settles, so the two
+// commands retain alike as well.
 func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
 	g := e.Graph
 
@@ -306,6 +311,7 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 			fmt.Fprintf(stderr, "thread %s failed\n", threadID)
 		}
 		fmt.Fprintln(stderr, err)
+		retainThread(ctx, e, threadID, final, stderr)
 		discardRunMemory(ctx, mem, threadID, stderr)
 		return 1
 	}
@@ -314,6 +320,7 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 	case engine.StatusSucceeded:
 		fmt.Fprintf(stdout, "thread %s succeeded at checkpoint %d\n", threadID, final.Seq)
 		writeState(stdout, g, final.State)
+		retainThread(ctx, e, threadID, final, stderr)
 		return mergeRunMemory(ctx, mem, threadID, stderr)
 
 	case engine.StatusAwaitingApproval:
@@ -323,8 +330,40 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 	default:
 		fmt.Fprintf(stderr, "thread %s ended %s at checkpoint %d\n", threadID, final.Status, final.Seq)
 		writeState(stderr, g, final.State)
+		retainThread(ctx, e, threadID, final, stderr)
 		discardRunMemory(ctx, mem, threadID, stderr)
 		return 1
+	}
+}
+
+// retainThread applies the graph's retention policy to the thread a run
+// just finished on, from every exit driveToCompletion takes out of a
+// finished run, so "agent run" and "agent resume" retain alike. Until it
+// was called the policy every graph declares was applied by nothing, and
+// every intermediate checkpoint of every run stayed on disk.
+//
+// final is the checkpoint the run ended on, and its status is what Retain
+// is told. Retain refuses to prune when the thread's head disagrees with
+// the status it is given, since that means the thread has moved past the
+// run the caller saw end, and final is that head as the run itself read
+// it back rather than a status summarised from an exit code. A run that
+// ended before it wrote one, which is a store failing on the way to
+// recording a failure, has nothing to retain.
+//
+// Problems are reported and swallowed, the way discardRunMemory's are:
+// the run's outcome is already decided and on the terminal, pruning is
+// housekeeping, and a prune that could not happen leaves every checkpoint
+// where it was, which is the side to fail on. WithoutCancel for the reason
+// mergeRunMemory gives, and more so, since a Ctrl+C is how a run becomes
+// cancelled and must not also abort what its graph's policy says to do
+// with the record of it. Quiet otherwise: what the policy keeps is what
+// the author declared.
+func retainThread(ctx context.Context, e *engine.Executor, threadID string, final *engine.Checkpoint, stderr io.Writer) {
+	if final == nil {
+		return
+	}
+	if _, err := engine.Retain(context.WithoutCancel(ctx), e.Checkpointer, e.Graph, threadID, final.Status); err != nil {
+		fmt.Fprintf(stderr, "also: applying thread %s's retention policy failed, so every checkpoint is kept: %v\n", threadID, err)
 	}
 }
 
