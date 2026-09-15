@@ -577,3 +577,59 @@ func TestUnknownRoutesAndMethods(t *testing.T) {
 		t.Errorf("a refused request reached the backend: %v", c.list())
 	}
 }
+
+// Two runs launched together, with nothing between them: the losing
+// request reads what the winning one is recording, and only the run slot
+// stands between the two. This is the shape production has. The test
+// above does not have it, because its stub signals after the slot is
+// taken, which orders the winner's write before the loser's read and
+// hides a race under -race that a real pair of clients would find.
+func TestTwoConcurrentRunsRaceOnNothing(t *testing.T) {
+	c := &calls{}
+	b := stubBackend(c)
+	// The winner blocks here until the test frees it, so the first
+	// answer back is the loser's refusal. Nothing is signalled from
+	// inside the run: a signal here is the happens-before edge this test
+	// exists to do without.
+	free := make(chan struct{})
+	b.Run = func(r RunRequest, stdout, stderr io.Writer) (string, int) {
+		<-free
+		return "t-1", 0
+	}
+	h, err := New(b, testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	var once sync.Once
+	release := func() { once.Do(func() { close(free) }) }
+	defer release()
+
+	start := make(chan struct{})
+	statuses := make(chan int, 2)
+	for _, def := range []string{"/tmp/a.yaml", "/tmp/b.yaml"} {
+		go func() {
+			<-start
+			status, _ := call(t, ts, "POST", "/runs", `{"definition":"`+def+`"}`, testToken)
+			statuses <- status
+		}()
+	}
+	close(start)
+
+	var refused int
+	select {
+	case refused = <-statuses:
+	case <-time.After(30 * time.Second):
+		release()
+		t.Fatal("neither of two concurrent runs answered: one should have been refused at once")
+	}
+	if refused != http.StatusConflict {
+		t.Errorf("the request that did not get the slot: status %d, want 409", refused)
+	}
+	release()
+	if got := <-statuses; got != http.StatusOK {
+		t.Errorf("the request that got the slot: status %d, want 200", got)
+	}
+}

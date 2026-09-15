@@ -200,14 +200,22 @@ type handler struct {
 	token []byte
 	mux   *http.ServeMux
 
-	// running is held for the whole of a run or a resume, so the daemon
-	// runs one at a time the way the scheduler does: a second alongside
+	// inFlight names what holds the run slot, and is non-empty for
+	// exactly as long as it is held, so the daemon runs one run or
+	// resume at a time the way the scheduler does: a second alongside
 	// the first would be a second handle on a memory store embedded Dolt
-	// locks exclusively. A request that finds it held is refused with
-	// the thread in flight rather than queued behind a run that may take
+	// locks exclusively. A request that finds the slot held is refused
+	// naming what is in it rather than queued behind a run that may take
 	// minutes with nothing said. The scheduler's own jobs are not under
 	// it, which README.md says and what a collision costs.
-	running  sync.Mutex
+	//
+	// mu guards the field rather than a TryLock on a second mutex
+	// standing for the slot. A failed TryLock synchronises nothing, so
+	// the loser would read the name while the winner wrote it, which is
+	// a data race and a torn string in the refusal it prints. Holding
+	// one mutex across both the test and the write also closes the
+	// window in which the slot is taken but not yet named.
+	mu       sync.Mutex
 	inFlight string
 }
 
@@ -374,16 +382,22 @@ func (h *handler) schedule(w http.ResponseWriter, r *http.Request) {
 }
 
 // claim takes the run slot for the caller, or refuses the request naming
-// what holds it. The returned release gives it back.
+// what holds it. The returned release gives it back. what is the name
+// the refusal prints and is never empty, since an empty one would read
+// as a free slot.
 func (h *handler) claim(w http.ResponseWriter, what string) (release func(), ok bool) {
-	if !h.running.TryLock() {
-		writeError(w, http.StatusConflict, fmt.Sprintf("%s is in flight, and the daemon runs one at a time as the scheduler does: try again when it has finished", h.inFlight))
+	h.mu.Lock()
+	if held := h.inFlight; held != "" {
+		h.mu.Unlock()
+		writeError(w, http.StatusConflict, fmt.Sprintf("%s is in flight, and the daemon runs one at a time as the scheduler does: try again when it has finished", held))
 		return nil, false
 	}
 	h.inFlight = what
+	h.mu.Unlock()
 	return func() {
+		h.mu.Lock()
 		h.inFlight = ""
-		h.running.Unlock()
+		h.mu.Unlock()
 	}, true
 }
 
