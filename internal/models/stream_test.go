@@ -766,3 +766,83 @@ func TestTextBeforeAnErrorChunkIsNotAnAnswer(t *testing.T) {
 		t.Errorf("the consumer saw %q, want the one fragment that arrived before the failure", seen)
 	}
 }
+
+// SSE allows CRLF as a line terminator, and a server using it sends
+// "data: [DONE]\r\n". Trimming only "\n" would leave the carriage
+// return on the payload and reject the sentinel that closed the stream,
+// which would fail every answer such a server ever gave.
+func TestAStreamTerminatedWithCRLFIsRead(t *testing.T) {
+	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, ": a keepalive comment\r\n\r\n")
+		fmt.Fprintf(w, "data: %s\r\n\r\n", `{"choices":[{"delta":{"content":"ok"}}]}`)
+		fmt.Fprintf(w, "data: %s\r\n\r\n", sseDone)
+	})
+	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if c.content != "ok" {
+		t.Errorf("content = %q, want ok", c.content)
+	}
+}
+
+// The cap accepts a stream exactly at it and refuses the byte after,
+// which is the same boundary readCapped draws for a whole body: a
+// stream at the limit is a stream that fitted.
+func TestAStreamExactlyAtTheCapIsAnAnswer(t *testing.T) {
+	body := fmt.Sprintf("data: %s\n\ndata: %s\n\n",
+		`{"choices":[{"delta":{"content":"ok"}}]}`, sseDone)
+	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, body)
+	})
+	// What the reader counts is every line up to and including the one
+	// carrying [DONE]. The blank line after it is never read, because
+	// nothing follows the sentinel, so it is not part of the stream the
+	// cap is measured against.
+	counted := int64(strings.Index(body, sseDone) + len(sseDone) + len("\n"))
+
+	at := &Runner{BaseURL: srv.URL, MaxResponseBytes: counted, Stream: func(string) {}}
+	c, err := at.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	if err != nil {
+		t.Fatalf("a stream of exactly %d bytes was refused at a %d byte cap: %v", counted, counted, err)
+	}
+	if c.content != "ok" {
+		t.Errorf("content = %q, want ok", c.content)
+	}
+
+	under := &Runner{BaseURL: srv.URL, MaxResponseBytes: counted - 1, Stream: func(string) {}}
+	_, err = under.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	var limitErr *ResponseLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("err = %v (%T), want a *ResponseLimitError one byte under the stream", err, err)
+	}
+	if limitErr.Limit != counted-1 {
+		t.Errorf("limit error = %+v, want the cap it was given", limitErr)
+	}
+}
+
+// An indexless fragment belongs to the call already open, which is the
+// last one, not the first. A server that omits the index sends one call
+// at a time, so this only shows itself once two are open: folding the
+// fragment into call zero would concatenate one call's arguments onto
+// another's.
+func TestAnIndexlessFragmentContinuesTheLastCallNotTheFirst(t *testing.T) {
+	srv := sseServer(t,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"get_weather","arguments":"{\"city\":\"Oslo\"}"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"send_email","arguments":"{\"to\":"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"a@b.c\"}"}}]}}]}`,
+	)
+	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	turn, err := r.Converse(context.Background(), "m", initialMessages("go", ""), permissions.RuleSet{}, sampleTools())
+	if err != nil {
+		t.Fatalf("Converse: %v", err)
+	}
+	want := []ToolCall{
+		{ID: "a", Name: "get_weather", Arguments: map[string]any{"city": "Oslo"}},
+		{ID: "b", Name: "send_email", Arguments: map[string]any{"to": "a@b.c"}},
+	}
+	if !reflect.DeepEqual(turn.ToolCalls, want) {
+		t.Errorf("tool calls = %#v, want %#v", turn.ToolCalls, want)
+	}
+}
