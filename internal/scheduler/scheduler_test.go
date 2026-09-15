@@ -515,3 +515,38 @@ func TestAWakeAfterASleepThroughAFiringIsNoticed(t *testing.T) {
 		t.Fatal("Run did not return after its context was cancelled")
 	}
 }
+
+// Housekeeping is first in line, not ahead of every schedule: on a
+// restart it is due an hour after its last remembered pass, and a
+// schedule missed in the meantime runs at once without waiting for it.
+// Remembered at ten to nine, housekeeping is not due at nine; the hourly
+// schedule remembered at seven is, and is the only job the first tick
+// runs.
+func TestAnOverdueScheduleDoesNotWaitForHousekeepingOnARestart(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	writeState(t, state, map[string]time.Time{HousekeepingJob: at(8, 50), "hourly": at(7, 0)})
+
+	var order []string
+	ran := func(name string) func(context.Context) error {
+		return func(context.Context) error {
+			order = append(order, name)
+			return nil
+		}
+	}
+	s := &Scheduler{
+		Jobs: []Job{
+			{Name: HousekeepingJob, Trigger: Interval{Every: HousekeepingEvery}, Run: ran(HousekeepingJob)},
+			{Name: "hourly", Trigger: Interval{Every: time.Hour}, Run: ran("hourly")},
+		},
+		StatePath: state,
+		Now:       (&clock{t: at(9, 0)}).now,
+	}
+	mustStart(t, s)
+	next := s.tick(context.Background())
+	if strings.Join(order, ",") != "hourly" {
+		t.Errorf("the first tick ran %v, want only the overdue schedule", order)
+	}
+	if want := at(9, 50); !next.Equal(want) {
+		t.Errorf("next due = %v, want housekeeping at %v", next, want)
+	}
+}

@@ -24,8 +24,12 @@ type SpanStore interface {
 }
 
 // Housekeeping is the engine's own periodic work, which had nothing to run
-// it until there was a scheduler: it is the first job and runs before any
-// schedule. Three sweeps.
+// it until there was a scheduler. It is the first job in line: due at
+// once on a first start, so nothing runs before the store has been
+// swept, and ahead of any schedule due at the same moment. It is not
+// ahead of every schedule: on a restart it is due an hour after its last
+// remembered pass, and a schedule overdue in the meantime runs without
+// waiting for it. Three sweeps.
 //
 // First, for each definition the machine schedules, engine.ExpireApprovals
 // abandons the threads that graph parked past their approval expiry, and

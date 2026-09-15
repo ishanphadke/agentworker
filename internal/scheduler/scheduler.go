@@ -78,7 +78,7 @@ type Job struct {
 // catching up in full, is a policy this version does not have.
 type Scheduler struct {
 	// Jobs run in this order whenever more than one is due at once, which
-	// is how housekeeping runs before the user's schedules.
+	// is how housekeeping runs ahead of a schedule due at the same moment.
 	Jobs []Job
 
 	// StatePath is the file that remembers each job's last firing across

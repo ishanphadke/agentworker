@@ -379,8 +379,9 @@ schedules:
 	}
 }
 
-// Housekeeping is the first job and runs before any schedule, over the
-// stores under the home: a failed run past the default lifetime is
+// Housekeeping is the first job in line, and on a first start every job
+// is due at once, so it runs before the first schedule, over the stores
+// under the home: a failed run past the default lifetime is
 // deleted, a span past the configured span_ttl is deleted, and both are
 // reported before the first schedule runs.
 func TestScheduleRunHousekeepsBeforeTheFirstSchedule(t *testing.T) {
