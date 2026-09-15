@@ -1,0 +1,387 @@
+package mcp
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"sync"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/memory"
+	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/tools"
+)
+
+// AskExpiry bounds how long the server waits for the person behind the
+// client to answer a permission ask raised through elicitation. It is the
+// engine's own default for a parked run, because it is the same question
+// asked of the same kind of person, and a request that nobody answers in
+// that long is abandoned the way ExpireApprovals abandons a park.
+const AskExpiry = engine.DefaultApprovalExpiry
+
+// approvalSchema is the form an ask elicits: no fields, since the answer
+// is the person's accept or decline of the question in the message.
+var approvalSchema = map[string]any{"type": "object", "properties": map[string]any{}}
+
+// MemoryServer serves one memory store's three tools, load_memory,
+// read_memory and update_memory, to an MCP client over a stdio
+// connection. It holds the store, and with it the directory's lock, for as
+// long as it is open: the process running it is the memory system, and a
+// CLI run on the same machine reaches the store through it or not at all.
+//
+// Every call is a tools.ToolRunner.Dispatch, so it is judged by the
+// operator's rules and recorded as a span before this type sees the
+// outcome. What the server adds around that is the run a graph would
+// have had: a session per connection that the spans are keyed by and the
+// memory writes branch under, and the completion step that carries each
+// write into its group.
+type MemoryServer struct {
+	store  *memory.Store
+	runner *tools.ToolRunner
+	rec    observability.Recorder
+	server *sdk.Server
+
+	// calls serializes tool calls across the connection. A connection is
+	// one thread as far as the store is concerned, so its writes share
+	// one run branch, and a write's fork, commit and merge are separate
+	// store operations that another call on the same branch must not
+	// interleave with. Reads queue behind writes for simplicity, at the
+	// cost of waiting out an ask in flight.
+	calls sync.Mutex
+
+	// sessions maps each client session to the id its spans and branches
+	// carry. Entries are never removed: a stdio server has exactly one
+	// session, and it ends when the process does.
+	mu       sync.Mutex
+	sessions map[*sdk.ServerSession]string
+}
+
+// NewMemoryServer builds the server over store, judging every call by
+// rules and recording every verdict through rec.
+//
+// The tools are the memory package's own constructors, registered into a
+// fresh tools.Registry exactly as cmd/agentworker registers them for a
+// run, so this server and a graph run dispatch the same handlers under
+// the same names. search and embed are the store's own keyword search
+// and the write-time embedder, or nil for the reasons ReadMemoryTool and
+// UpdateMemoryTool give.
+//
+// rules is applied as given. memory.DefaultRules is not layered in,
+// because it allows one group's own access and a client is not in a
+// group: which groups a client may touch is the operator's to say, and
+// a machine with no rules fails closed to an ask on every call.
+func NewMemoryServer(store *memory.Store, search memory.Searcher, embed memory.Embedder, rules permissions.RuleSet, rec observability.Recorder) (*MemoryServer, error) {
+	if store == nil {
+		return nil, errors.New("mcp: NewMemoryServer needs a store")
+	}
+	reg := tools.NewRegistry()
+	for _, t := range []tools.Tool{
+		memory.LoadMemoryTool(store),
+		memory.ReadMemoryTool(search),
+		memory.UpdateMemoryTool(store, embed),
+	} {
+		if err := reg.Register(t); err != nil {
+			return nil, fmt.Errorf("mcp: registering memory tools: %w", err)
+		}
+	}
+	runner, err := tools.NewToolRunner(reg, rules, rec)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: %w", err)
+	}
+
+	s := &MemoryServer{
+		store:    store,
+		runner:   runner,
+		rec:      rec,
+		sessions: map[*sdk.ServerSession]string{},
+	}
+	// The SDK's own log lines are dropped: what it would log it also
+	// returns from Serve, and stderr is the operator's to read.
+	s.server = sdk.NewServer(&sdk.Implementation{Name: "agentworker-memory", Version: "dev"},
+		&sdk.ServerOptions{Logger: slog.New(slog.DiscardHandler)})
+	for _, name := range reg.Names() {
+		t, _ := reg.Get(name)
+		s.server.AddTool(&sdk.Tool{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: t.Parameters,
+		}, s.handle(t.Name))
+	}
+	return s, nil
+}
+
+// Serve speaks the protocol on in and out, newline-delimited JSON-RPC,
+// until the client disconnects or ctx ends. A CLI passes its stdin and
+// stdout, a test passes the ends of two pipes.
+//
+// in is closed when the session ends, and it has to be: the SDK's Close
+// waits for its read loop, and the read loop returns only when the
+// stream it is blocked on does, so a reader it could not close would
+// hold a cancelled Serve open until the client happened to write. out is
+// never closed, since closing a process's stdout is not this server's
+// call to make, which is the SDK's own choice for its stdio transport.
+func (s *MemoryServer) Serve(ctx context.Context, in io.ReadCloser, out io.Writer) error {
+	return s.server.Run(ctx, &sdk.IOTransport{Reader: in, Writer: nopCloser{out}})
+}
+
+type nopCloser struct{ io.Writer }
+
+func (nopCloser) Close() error { return nil }
+
+// handle returns the SDK handler for one registered tool. It decodes the
+// arguments, names the session, dispatches, settles the connection's
+// memory branch, and renders the outcome.
+//
+// Every outcome of the dispatched call, a denial, a timeout, a handler
+// error, a merge conflict, is returned inside the result with isError set
+// rather than as a protocol error, the way the SDK asks tools to report
+// their own failures, so the model behind the client can read what
+// happened and adjust. Arguments that are not a JSON object never reach
+// dispatch and are the one protocol-level error.
+func (s *MemoryServer) handle(name string) sdk.ToolHandler {
+	return func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
+		args, err := decodeArguments(req.Params.Arguments)
+		if err != nil {
+			return nil, err
+		}
+		session, err := s.sessionID(req.Session)
+		if err != nil {
+			return nil, err
+		}
+		ctx = engine.WithThreadID(ctx, session)
+
+		s.calls.Lock()
+		defer s.calls.Unlock()
+
+		writes, err := s.dispatch(ctx, req.Session, tools.Call{Tool: name, Args: args})
+		if err = s.settle(ctx, session, err); err != nil {
+			return &sdk.CallToolResult{
+				IsError: true,
+				Content: []sdk.Content{&sdk.TextContent{Text: err.Error()}},
+			}, nil
+		}
+		text, err := json.Marshal(writes)
+		if err != nil {
+			return nil, fmt.Errorf("encoding %s's result: %w", name, err)
+		}
+		return &sdk.CallToolResult{
+			Content:           []sdk.Content{&sdk.TextContent{Text: string(text)}},
+			StructuredContent: writes,
+		}, nil
+	}
+}
+
+// dispatch runs one call through the chokepoint and resolves an ask
+// verdict, which Dispatch hands back for its caller to act on because
+// only the caller knows how to reach a person.
+//
+// Here the person is behind the client, and the protocol's elicitation is
+// how a server puts a question to them mid-request. A client that
+// advertises it is asked, and the answer finishes the call through
+// tools.ToolRunner.Finish with the real outcome: approved or not, and how
+// long the person took. That is the same Ask span a resumed graph run
+// records. A client that does not advertise elicitation cannot be asked,
+// and the ask becomes a denial that names the rule to write, so that
+// every decision this server cannot get a person for turns into a rule an
+// operator can (issue #111).
+func (s *MemoryServer) dispatch(ctx context.Context, ss *sdk.ServerSession, call tools.Call) (engine.Writes, error) {
+	writes, ask, err := s.runner.Dispatch(ctx, call)
+	if err != nil || ask == nil {
+		return writes, err
+	}
+	asked := time.Now()
+
+	if !elicits(ss) {
+		return nil, s.abandon(ctx, *ask, asked,
+			fmt.Sprintf("%s, and this client does not support elicitation, so nobody can be asked: add allow: [%s(%s)] to permissions.yaml to allow it", askReason(*ask), ask.Tool, ask.Surface))
+	}
+
+	elicitCtx, cancel := context.WithTimeout(ctx, AskExpiry)
+	defer cancel()
+	res, err := ss.Elicit(elicitCtx, &sdk.ElicitParams{
+		Message:         fmt.Sprintf("agentworker asks: allow %s(%s)? %s", ask.Tool, ask.Surface, askReason(*ask)),
+		RequestedSchema: approvalSchema,
+	})
+	if err != nil {
+		return nil, s.abandon(ctx, *ask, asked, fmt.Sprintf("%s, and the question got no answer: %v", askReason(*ask), err))
+	}
+	outcome := observability.AskOutcome{Approved: res.Action == "accept", Latency: time.Since(asked)}
+	return s.runner.Finish(ctx, call, *ask, outcome)
+}
+
+// elicits reports whether the client on ss said at initialize that it
+// can put a question to its user.
+func elicits(ss *sdk.ServerSession) bool {
+	p := ss.InitializeParams()
+	return p != nil && p.Capabilities != nil && p.Capabilities.Elicitation != nil
+}
+
+// askReason says why the call needed a person, in the terms the rule set
+// uses: the ask rule that matched, or that nothing did.
+func askReason(ask tools.Ask) string {
+	if ask.Rule == "" {
+		return fmt.Sprintf("no rule matches %s(%s)", ask.Tool, ask.Surface)
+	}
+	return fmt.Sprintf("rule %q asks about %s(%s)", ask.Rule, ask.Tool, ask.Surface)
+}
+
+// abandon records that an ask was raised and never answered, and returns
+// the denial the caller reports. The span is the shape ExpireApprovals
+// records for a park nobody answered in time: VerdictAsk, Abandoned, and
+// the wait measured from when the verdict came back. It is the honest
+// shape for a client that cannot be asked as much as for one that never
+// answered, since in both the question existed and no person decided,
+// and it is what keeps the call visible to the permission advisor
+// instead of dropped for lack of a decision.
+//
+// A wait that measures as zero cannot be recorded, since the span format
+// reads a zero wait as a question that expired the instant it was raised,
+// and a call whose span cannot be recorded fails, the way Dispatch fails
+// one, rather than proceeding untraced.
+func (s *MemoryServer) abandon(ctx context.Context, ask tools.Ask, asked time.Time, reason string) error {
+	threadID, _ := engine.ThreadID(ctx)
+	rule, err := parsedRule(ask.Rule)
+	if err != nil {
+		return fmt.Errorf("tool %q: %w", ask.Tool, err)
+	}
+	span := observability.Span{
+		SessionID: threadID,
+		Tool:      ask.Tool,
+		Surface:   ask.Surface,
+		Verdict:   permissions.VerdictAsk,
+		Rule:      rule,
+		Abandoned: true,
+		Waited:    time.Since(asked),
+	}
+	if _, err := s.rec.Record(ctx, span); err != nil {
+		return fmt.Errorf("tool %q: recording span: %w", ask.Tool, err)
+	}
+	return &tools.DeniedError{Tool: ask.Tool, Surface: ask.Surface, Rule: rule, Reason: reason}
+}
+
+// parsedRule recovers the rule an Ask carries as text. Empty is the
+// engine's default ask with nothing configured to name, and comes back
+// nil, which is how observability.Span.Rule records that case.
+func parsedRule(text string) (*permissions.Rule, error) {
+	if text == "" {
+		return nil, nil
+	}
+	rule, err := permissions.ParseRule(text)
+	if err != nil {
+		return nil, fmt.Errorf("the ask's rule %q no longer parses: %w", text, err)
+	}
+	return &rule, nil
+}
+
+// settle completes the connection's memory run for one call, the way
+// cmd/agentworker completes a graph run: the branch update_memory wrote
+// on is merged into its group when the call succeeded and discarded when
+// it did not. A graph run settles once, at its end. Here each call is the
+// whole run, because a client that writes and then reads has to see what
+// it wrote, and the read tools serve the group.
+//
+// callErr is the call's own error and is what comes back unless settling
+// fails. A branch that could not be listed or merged is left where it is
+// and the next call's settle sweeps it, which is the replay the store's
+// idempotent Merge and Discard are built for.
+//
+// A merge conflict means another connection changed the same key while
+// this write was in flight. The CLI keeps a conflicted branch for a
+// person, since an inbox will one day carry it. A client mid-request has
+// no inbox and a kept branch would conflict again on every later write
+// from this connection, so the branch is discarded and the error says
+// what collided and to read the group again before retrying.
+func (s *MemoryServer) settle(ctx context.Context, session string, callErr error) error {
+	// The call's outcome is decided; a client cancelling now must not
+	// strand a write half merged.
+	ctx = context.WithoutCancel(ctx)
+	runs, err := s.store.RunsForThread(ctx, session)
+	if err != nil {
+		return errors.Join(callErr, fmt.Errorf("listing this connection's memory branches, so nothing was merged into the group: %w", err))
+	}
+	for _, run := range runs {
+		if callErr != nil {
+			if err := s.store.Discard(ctx, run); err != nil {
+				return errors.Join(callErr, fmt.Errorf("discarding memory branch %s: %w", run.Branch, err))
+			}
+			continue
+		}
+		err := s.store.Merge(ctx, run)
+		var conflict *memory.MergeConflictError
+		switch {
+		case err == nil:
+		case errors.As(err, &conflict):
+			if derr := s.store.Discard(ctx, run); derr != nil {
+				return errors.Join(err, fmt.Errorf("discarding the conflicting branch %s: %w", run.Branch, derr))
+			}
+			return fmt.Errorf("the write conflicts with what group %q accumulated meanwhile, so it was discarded; read the group again and retry: %w", run.Group, err)
+		default:
+			return fmt.Errorf("merging the write into group %q, so the write is on branch %s and not in the group: %w", run.Group, run.Branch, err)
+		}
+	}
+	return callErr
+}
+
+// sessionID names the session ss's spans are keyed by and its memory
+// writes branch under: "mcp:<client name>:<random>", the shape issue #111
+// chose so the span store sees one more session and needs no new field.
+// The client name is what the client said it was at initialize, and may
+// be empty. The random part is what keeps two connections from one
+// client apart, and it is new on every connection, so a client that
+// reconnects starts a new session (the trace fragments, as #111 accepts).
+func (s *MemoryServer) sessionID(ss *sdk.ServerSession) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id, ok := s.sessions[ss]; ok {
+		return id, nil
+	}
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("naming the session: %w", err)
+	}
+	client := ""
+	if p := ss.InitializeParams(); p != nil && p.ClientInfo != nil {
+		client = p.ClientInfo.Name
+	}
+	id := fmt.Sprintf("mcp:%s:%x", client, b)
+	s.sessions[ss] = id
+	return id, nil
+}
+
+// decodeArguments reads a call's arguments as the map a Handler takes.
+// The SDK hands a plain handler the raw JSON; nothing and null are no
+// arguments, and anything that is not an object is refused before
+// dispatch, since no tool here takes one.
+func decodeArguments(raw any) (map[string]any, error) {
+	var data []byte
+	switch a := raw.(type) {
+	case nil:
+		return map[string]any{}, nil
+	case map[string]any:
+		return a, nil
+	case json.RawMessage:
+		data = a
+	default:
+		encoded, err := json.Marshal(a)
+		if err != nil {
+			return nil, fmt.Errorf("arguments: %w", err)
+		}
+		data = encoded
+	}
+	var args map[string]any
+	if err := json.Unmarshal(data, &args); err != nil {
+		return nil, fmt.Errorf("arguments are not a JSON object: %w", err)
+	}
+	if args == nil {
+		return map[string]any{}, nil
+	}
+	return args, nil
+}
