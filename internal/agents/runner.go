@@ -1,7 +1,7 @@
 // Package agents runs the loop where a model chooses what happens next:
 // ask the model, dispatch whatever tools it named, feed the results back,
-// and go round again until it stops asking for tools or the budget runs
-// out.
+// and go round again until it stops asking for tools, calls finish to name
+// the route the node takes, or the budget runs out.
 //
 // It is its own package because internal/models and internal/tools are
 // independent of each other by design, and the loop is the one thing that
@@ -18,6 +18,7 @@ import (
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/models"
 	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/permissions"
 	"github.com/ishanphadke/agentworker/internal/tools"
 )
 
@@ -28,7 +29,8 @@ import (
 // tool node's Run and Resume go through, so permission evaluation and
 // tracing happen in exactly one place for both. Growing a second path
 // here is the failure internal/tools/README.md's fixed order exists to
-// prevent.
+// prevent. The one call the loop answers itself is finish, which is not a
+// tool but the loop's own way of ending: see finishTool.
 //
 // The tools array the model is offered is likewise not filtered here.
 // models.Converse builds it through permissions.VisibleTools, so a
@@ -133,8 +135,9 @@ type Park struct {
 }
 
 // Run implements engine.Runner. It starts the conversation from the
-// node's prompt and runs the loop until the model stops asking for tools,
-// the budget stops it, or a tool call needs a person, which parks the run.
+// node's prompt and runs the loop until the model stops asking for tools
+// or calls finish, the budget stops it, or a tool call needs a person,
+// which parks the run.
 //
 // The loop runs to its end inside one call rather than returning
 // Result.More between iterations. More keeps the node active for another
@@ -213,7 +216,7 @@ func (r *Runner) AskRoutes(n *engine.Node) []string {
 //
 // The order inside one turn is: check the budget, settle whatever the last
 // assistant turn asked for, ask the model, and stop if it asked for
-// nothing.
+// nothing or called finish.
 //
 // Settling before the model call is what makes Resume's entry work: it
 // arrives with the rest of a turn still owed results, and the model must
@@ -266,9 +269,21 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 		p.Conversation = append(p.Conversation, turn.Assistant())
 
 		if len(turn.ToolCalls) == 0 {
-			// The model asked for nothing, which is the only way it has
-			// of saying it is finished.
+			// The model asked for nothing, which is how it says it is
+			// finished on a node with nothing to choose. On a node that
+			// was offered finish and stopped without calling it, this is
+			// an empty route too, and the executor refuses that rather
+			// than this loop choosing on the model's behalf.
 			return engine.Result{Writes: p.Writes}, nil
+		}
+		if offersFinish(n) {
+			route, called, err := finishCalled(n, turn.ToolCalls)
+			if err != nil {
+				return engine.Result{}, err
+			}
+			if called {
+				return engine.Result{Writes: p.Writes, Route: route}, nil
+			}
 		}
 		p.Pending = turn.ToolCalls
 	}
@@ -352,22 +367,40 @@ func (p *Park) record(call models.ToolCall, writes engine.Writes) {
 }
 
 // specs describes the node's tools to the model, in the order the node
-// declares them. Which of them the model is actually told about is
+// declares them, with finish after them on a node that has routes to
+// choose between. Which of them the model is actually told about is
 // models.Converse's to decide, through permissions.VisibleTools.
 //
 // A name no registry implements fails the node before the first call is
 // paid for, rather than at whatever iteration the model happens to reach
-// for it.
+// for it. So does a node declaring a tool named finish: that name is the
+// loop's, and a node's own tool by it would send a call named finish
+// through dispatch, which no such call may reach.
+//
+// The same early failure covers a bare deny rule on finish. Converse
+// would hide it from the model, which is right for a tool and wrong for
+// finish, since a node that cannot say which route it took cannot end.
+// Better to refuse here than to find an empty route after the model has
+// been paid.
 func (r *Runner) specs(n *engine.Node) ([]models.ToolSpec, error) {
-	out := make([]models.ToolSpec, 0, len(n.Agent.Tools))
+	out := make([]models.ToolSpec, 0, len(n.Agent.Tools)+1)
 	for _, name := range n.Agent.Tools {
+		if name == finishTool {
+			return nil, fmt.Errorf("agents: node %q declares a tool named %q, which is the name the loop reserves for ending a node", n.ID, finishTool)
+		}
 		t, ok := r.Tools.Tools.Get(name)
 		if !ok {
 			return nil, fmt.Errorf("agents: node %q declares tool %q, which no registry implements", n.ID, name)
 		}
 		out = append(out, models.ToolSpec{Name: t.Name, Description: t.Description, Parameters: t.Parameters})
 	}
-	return out, nil
+	if !offersFinish(n) {
+		return out, nil
+	}
+	if len(permissions.VisibleTools(r.Tools.Rules, []string{finishTool})) == 0 {
+		return nil, fmt.Errorf("agents: node %q: a bare deny rule hides %s from the model, and the node needs it to choose between its %d routes", n.ID, finishTool, len(n.Routes))
+	}
+	return append(out, finishSpec(n.Routes)), nil
 }
 
 // offered reports whether the node declared this tool. The model is only
