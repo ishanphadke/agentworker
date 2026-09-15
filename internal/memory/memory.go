@@ -65,7 +65,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -98,7 +97,11 @@ type Options struct {
 // exclusive lock on the directory, so a process opens at most one Store
 // per directory and all operations serialize on it.
 type Store struct {
-	mu   sync.Mutex
+	// sem is the store lock: a one-slot channel rather than a mutex so
+	// that acquiring it can be selected against a context. A call queued
+	// behind another operation then returns on cancellation instead of
+	// waiting out its turn, and never runs against a dead context.
+	sem  chan struct{}
 	db   *sql.DB
 	opts Options
 }
@@ -142,7 +145,7 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 		return nil, fmt.Errorf("opening %s: %w", abs, err)
 	}
 
-	s := &Store{db: db, opts: opts}
+	s := &Store{sem: make(chan struct{}, 1), db: db, opts: opts}
 	if err := s.init(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -198,10 +201,11 @@ func (s *Store) init(ctx context.Context) error {
 	return nil
 }
 
-// Close releases the store and the directory's lock.
+// Close releases the store and the directory's lock once any operation
+// in flight has finished.
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.sem <- struct{}{}
+	defer func() { <-s.sem }()
 	return s.db.Close()
 }
 
@@ -225,16 +229,24 @@ func useBranch(ctx context.Context, conn *sql.Conn, ref string) error {
 }
 
 // withConn runs fn with the store lock held on a connection checked out
-// for just this operation. It is the plumbing under withDB, withRef, and
-// withWrite, and nothing else calls it: the driver discards sessions
-// between pool checkouts, so a fresh connection has no database
-// selected, and an operation built directly on withConn could forget the
-// re-select and silently read whatever branch the pool last had. The
-// wrappers each re-select before fn runs, which is what makes them the
-// safe entry points.
+// for just this operation. The lock is taken against ctx: a call whose
+// context ends while it is queued returns ctx.Err() without ever holding
+// the lock, so a cancelled memory tool does not keep its place in line
+// and run later against a context that is already dead.
+//
+// It is the plumbing under withDB, withRef, and withWrite, and nothing
+// else calls it: the driver discards sessions between pool checkouts, so
+// a fresh connection has no database selected, and an operation built
+// directly on withConn could forget the re-select and silently read
+// whatever branch the pool last had. The wrappers each re-select before
+// fn runs, which is what makes them the safe entry points.
 func (s *Store) withConn(ctx context.Context, fn func(conn *sql.Conn) error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
