@@ -47,6 +47,12 @@ const rulesName = "permissions.yaml"
 // directory when --models names none.
 const modelsName = "models.yaml"
 
+// spansName is the span database under the home directory. It is named
+// here for "schedule run", which opens the store its housekeeping expires
+// spans from; the commands that record spans still spell the file out
+// where they open it.
+const spansName = "spans.db"
+
 // transcriptsDir is the directory under the home that holds one
 // transcript per thread, <thread>.jsonl, appended by the agent loop as it
 // goes (see agents.Runner.Transcripts).
@@ -128,7 +134,7 @@ func runAgentRun(args []string, stdout, stderr io.Writer) int {
 	}
 	o.path = fset.Arg(0)
 
-	return runDefinition(o, stdout, stderr)
+	return runDefinition(context.Background(), o, stdout, stderr)
 }
 
 // runDefinition is the composition root: it loads the definition, builds
@@ -140,7 +146,11 @@ func runAgentRun(args []string, stdout, stderr io.Writer) int {
 // --set, a permission file that does not parse, a thread id already in use:
 // each of those costs nothing to catch here and costs a half-finished run
 // to catch later.
-func runDefinition(o runOptions, stdout, stderr io.Writer) int {
+//
+// ctx is the run's parent: "agent run" has none to give and passes the
+// background, and the scheduler passes its own so that stopping it stops
+// the run in flight. The interrupt handler below sits under it.
+func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) int {
 	g, ok := loadDefinition(o.path, stderr)
 	if !ok {
 		return 1
@@ -199,7 +209,7 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 	// that point stays on disk to be rewound or forked from. It exists
 	// before the memory store opens so a Ctrl+C during a wait on the
 	// store's directory lock aborts the open too.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
 
 	expireStaleApprovals(ctx, checkpoints, g, stderr)

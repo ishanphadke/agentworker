@@ -279,3 +279,28 @@ func scanSpan(rows *sql.Rows) (Span, error) {
 // nowFunc is the clock Record uses to fill in a zero Time, replaceable in
 // tests.
 var nowFunc = time.Now
+
+// Expire deletes every span recorded before the given time and returns
+// how many it deleted. It is the age-based half of what keeps this store
+// bounded, and it lives here rather than in whatever runs it because the
+// table is this package's: a sweep that reached into tool_spans from
+// outside would be a second owner of a schema that has one.
+//
+// What it costs is real and is the caller's to weigh. A span is the only
+// record the permission advisor will ever have of the call it describes
+// (see README.md), and the per-day rollup internal/engine/DESIGN.md pairs
+// with span expiry does not exist yet, so a span deleted here is gone for
+// good. That is why this takes a cutoff rather than a lifetime with a
+// default: the choice to expire spans at all belongs to whoever holds the
+// configuration, and nothing here makes it for them.
+func (r *SQLiteRecorder) Expire(ctx context.Context, before time.Time) (int, error) {
+	res, err := r.db.ExecContext(ctx, `DELETE FROM tool_spans WHERE time < ?`, before.UnixNano())
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}

@@ -19,6 +19,13 @@ import (
 // unattended prompts.
 const DefaultApprovalExpiry = 3 * 24 * time.Hour
 
+// DefaultFailureExpiry is how long a failed run's checkpoints are kept
+// before ExpireFailures deletes them, the seven days DESIGN.md gives a
+// failure to be rewound and looked at. It is the default the sweep's
+// caller configures around, and the sweep itself takes the lifetime it
+// is given.
+const DefaultFailureExpiry = 7 * 24 * time.Hour
+
 // ToolUsage is one tool's activity in a run, split by what the permission
 // engine decided. The split is what makes a report useful for tuning rules
 // rather than only for reading after the fact.
@@ -70,8 +77,14 @@ type Report struct {
 // Everything here is derivable from the checkpoint history. The fields that
 // are not, meaning tool calls with their verdicts and token usage, come
 // from spans and are filled in by the observability layer. Keeping the two
-// sources separate matters: checkpoints are pruned when a run succeeds,
-// while spans live under their own TTL and feed the permission advisor.
+// sources separate matters because the two stores are kept on different
+// terms. Checkpoints are operational: Retain prunes a successful run's to
+// its last step when the run finishes, and ExpireFailures deletes a failed
+// run's once they have aged past a lifetime. Spans are analytical: nothing
+// in this package touches them, and whether they are ever expired, and
+// after how long, is the span store's own affair (see
+// internal/observability), decided by whoever runs the sweeps, since they
+// feed the permission advisor and it reads nothing else.
 func BuildReport(ctx context.Context, cp Checkpointer, threadID, graph string) (*Report, error) {
 	saved, err := cp.List(ctx, threadID)
 	if err != nil {
@@ -236,6 +249,66 @@ func ExpireApprovals(ctx context.Context, cp Checkpointer, g *Graph, now time.Ti
 		// run ended the instant it stopped to ask.
 		abandoned.CreatedAt = now
 		if _, err := cp.Save(ctx, abandoned); err != nil {
+			return nil, err
+		}
+		expired = append(expired, id)
+	}
+	return expired, nil
+}
+
+// ExpireFailures sweeps the threads whose runs failed and deletes every
+// checkpoint of the ones that have sat for ttl or longer, returning the
+// thread ids it emptied.
+//
+// Failure is what keeps a run's checkpoints (see Retain), because failure
+// is when someone wants to rewind and look, and nobody rewinds into a
+// failure from months ago. The checkpoints of a run that failed, was
+// cancelled, exhausted its budget or was abandoned waiting for a person
+// hold whatever passed through its channels, in full, and are the bulk of
+// a store that otherwise only grows. ttl is the age at which looking is
+// over, measured from the thread's newest checkpoint, which for every
+// failure is the one that recorded it: an abandoned approval is stamped
+// with the time it was swept, so its lifetime starts when it was given up
+// on rather than when it parked.
+//
+// Nothing else is touched, and each exclusion is deliberate. A run that
+// succeeded keeps what Retain left it however old it is: that last
+// checkpoint is the record that the run happened and what it produced,
+// and the report that would outlive it does not exist yet. A run parked
+// for a person is ExpireApprovals' to judge, by the limit its own graph
+// sets, including never, which an age alone would override. A run whose
+// newest checkpoint says running is left alone too, whatever its age: the
+// store cannot tell a run in flight in another process from one whose
+// process died mid-step, and a thread an executor may still append to is
+// not the sweep's to empty.
+//
+// The graph's retention policy is not consulted, since it says what to
+// keep of a run and never for how long, and neither is the thread's
+// fingerprint: age is a fact about the store, and whoever runs the store
+// is who sets ttl. A ttl of zero or less is refused rather than read as
+// now, since that would empty every failure on the first sweep.
+//
+// now is passed in so the sweep is testable without waiting a week.
+func ExpireFailures(ctx context.Context, cp Checkpointer, now time.Time, ttl time.Duration) ([]string, error) {
+	if ttl <= 0 {
+		return nil, fmt.Errorf("expiring failed runs needs a positive lifetime, not %v", ttl)
+	}
+
+	threads, err := cp.Threads(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var expired []string
+	for _, id := range threads {
+		latest, err := cp.Latest(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !latest.Status.Failure() || now.Sub(latest.CreatedAt) < ttl {
+			continue
+		}
+		if _, err := cp.Prune(ctx, id, nil); err != nil {
 			return nil, err
 		}
 		expired = append(expired, id)

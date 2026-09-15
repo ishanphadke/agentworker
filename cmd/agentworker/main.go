@@ -1,9 +1,9 @@
 // Command agentworker is the CLI entrypoint described in cmd/agentworker/README.md.
 //
 // "init", "agent validate", "agent run", "agent list", "agent resume",
-// "agent spans" and "memory serve" are implemented. Every other command
-// prints a clear "not implemented yet" message instead of pretending to
-// work.
+// "agent spans", "memory serve" and "schedule run" are implemented. Every
+// other command prints a clear "not implemented yet" message instead of
+// pretending to work.
 //
 // Exit codes are shared across the subcommands: 0 succeeded, 1 the command
 // ran and the answer was no, 2 the command line was wrong, and 3 the run
@@ -35,6 +35,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runInit(args[1:], stdout, stderr)
 	case "memory":
 		return runMemory(args[1:], stdout, stderr)
+	case "schedule":
+		return runSchedule(args[1:], stdout, stderr)
 	case "chat", "up":
 		fmt.Fprintf(stderr, "agentworker %s: not implemented yet\n", args[0])
 		return 1
@@ -82,6 +84,7 @@ Commands:
   agent spans <thread>               show every tool call recorded for a thread
   init                               create ~/.agentworker with starter configuration
   memory serve --memory-dir DIR      serve a memory store to an MCP client over stdio
+  schedule run                       run housekeeping and the machine's schedule.yaml until interrupted
   chat                               not implemented yet
   up                                 not implemented yet
 `)
