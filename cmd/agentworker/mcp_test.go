@@ -1,0 +1,234 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/mcp/mcptest"
+	"github.com/ishanphadke/agentworker/internal/models"
+	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/tools"
+)
+
+// TestMain turns this test binary into the fake MCP server when it is
+// started with mcptest.Arg, so a CLI run under test can mount a real
+// stdio server named in its home's mcp.yaml.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == mcptest.Arg {
+		mcptest.Main()
+	}
+	os.Exit(m.Run())
+}
+
+// writeFakeMCP puts an mcp.yaml in home naming this test binary as the one
+// server, the way an operator names a server on their machine.
+func writeFakeMCP(t *testing.T, home string) {
+	t.Helper()
+	body := fmt.Sprintf("mcp:\n  fake:\n    command: %q\n    args: [%q]\n", os.Args[0], mcptest.Arg)
+	if err := os.WriteFile(filepath.Join(home, mcpName), []byte(body), 0o600); err != nil {
+		t.Fatalf("writing %s: %v", mcpName, err)
+	}
+}
+
+// mcpEchoDef calls a tool the binary does not compile in. It runs only
+// when the machine mounts a server offering fake_echo, and its state
+// declares the channel a mounted tool writes, the one named after it.
+const mcpEchoDef = `
+version: v1
+name: mcpecho
+entry: echo
+
+state:
+  text:      string
+  fake_echo: string
+
+nodes:
+  echo:
+    kind: tool
+    tool: fake_echo
+    args:
+      text: text
+`
+
+func TestReadMCPTreatsAMissingFileAsNoServers(t *testing.T) {
+	cfg, err := readMCP(t.TempDir())
+	if err != nil {
+		t.Fatalf("readMCP: %v", err)
+	}
+	if len(cfg.Servers) != 0 {
+		t.Errorf("servers = %v, want none", cfg.Servers)
+	}
+}
+
+func TestReadMCPRefusesAFileThatDoesNotParse(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, mcpName)
+	if err := os.WriteFile(path, []byte("mcp:\n  fake:\n    comand: x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := readMCP(home)
+	if err == nil || !strings.Contains(err.Error(), path) {
+		t.Fatalf("err = %v, want one naming %s", err, path)
+	}
+}
+
+// A mounted tool joins the run's table under its own name and cannot take
+// a builtin's: Register would replace the builtin, and a graph naming it
+// would reach a different implementation here than on every other
+// machine.
+func TestDispatchTableMountsToolsBesideTheBuiltins(t *testing.T) {
+	spans, err := observability.OpenSQLiteRecorder(filepath.Join(t.TempDir(), "spans.db"))
+	if err != nil {
+		t.Fatalf("opening the span store: %v", err)
+	}
+	t.Cleanup(func() { spans.Close() })
+	stub := func(name string) tools.Tool {
+		return tools.Tool{
+			Name:    name,
+			Surface: func(map[string]any) string { return "" },
+			Handler: func(context.Context, map[string]any) (engine.Writes, error) { return nil, nil },
+		}
+	}
+
+	reg, err := registryOver(permissions.RuleSet{}, spans, &models.Runner{}, nil, nil, "", "", []tools.Tool{stub("remote_thing")})
+	if err != nil {
+		t.Fatalf("registryOver: %v", err)
+	}
+	n := &engine.Node{ID: "probe", Kind: engine.KindTool, Tool: &engine.ToolNode{Tool: "remote_thing"}}
+	if reg.RequiredArgs(n) == nil {
+		t.Error("the table does not dispatch the mounted tool")
+	}
+
+	_, err = registryOver(permissions.RuleSet{}, spans, &models.Runner{}, nil, nil, "", "", []tools.Tool{stub(tools.Uppercase.Name)})
+	if err == nil || !strings.Contains(err.Error(), `"uppercase" is already a builtin`) {
+		t.Fatalf("err = %v, want a refusal naming the builtin", err)
+	}
+}
+
+// The whole path, from the file on the machine to the span in its store:
+// "agent run" mounts the server mcp.yaml names, the graph's node reaches
+// the tool through the run's own table, and the call is judged and
+// spanned like a builtin's. Allowed, it runs and its answer lands on the
+// tool's channel; denied, it does not run and the run fails at the node.
+func TestAgentRunMountsTheMachinesMCPServers(t *testing.T) {
+	home := t.TempDir()
+	writeFakeMCP(t, home)
+	path := write(t, "mcpecho.yaml", mcpEchoDef)
+
+	code, stdout, stderr := runCLI(t, home,
+		"--allow", mcptest.Echo,
+		"--set", "text=hi",
+		"--thread", "mcp-allowed",
+		path)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, `fake_echo = "echo: hi"`) {
+		t.Errorf("stdout does not carry the mounted tool's write on its channel:\n%s", stdout)
+	}
+	if got := spanTools(t, home, "mcp-allowed"); len(got) != 1 || got[0] != mcptest.Echo {
+		t.Errorf("spans for the allowed run = %v, want [%s]", got, mcptest.Echo)
+	}
+
+	code, stdout, stderr = runCLI(t, home,
+		"--deny", mcptest.Echo,
+		"--set", "text=hi",
+		"--thread", "mcp-denied",
+		path)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1: the denied call ran\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "denied") {
+		t.Errorf("stderr does not say the call was denied:\n%s", stderr)
+	}
+	if got := spanTools(t, home, "mcp-denied"); len(got) != 1 || got[0] != mcptest.Echo {
+		t.Errorf("spans for the denied run = %v, want [%s]: a denied call is traced too", got, mcptest.Echo)
+	}
+}
+
+// No rule for the mounted tool is the engine's default ask, and the park
+// shows the person the JSON surface the rules were matched against. The
+// resumed half of the run mounts the same servers, or the approved call
+// would have no tool to finish through.
+func TestAgentResumeMountsTheMachinesMCPServers(t *testing.T) {
+	home := t.TempDir()
+	writeFakeMCP(t, home)
+	path := write(t, "mcpecho.yaml", mcpEchoDef)
+
+	code, stdout, stderr := runCLI(t, home, "--set", "text=hi", "--thread", "mcp-asked", path)
+	if code != exitParked {
+		t.Fatalf("exit code = %d, want %d\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+	if !strings.Contains(stdout, `surface    {"text":"hi"}`) {
+		t.Errorf("the park does not show the call's JSON surface:\n%s", stdout)
+	}
+
+	code, stdout, stderr = resumeCLI(t, home, path, "mcp-asked", "approve")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, `fake_echo = "echo: hi"`) {
+		t.Errorf("the resumed run does not carry the approved call's write:\n%s", stdout)
+	}
+}
+
+// The contract pass a run makes covers a mounted tool: its required
+// parameters are the server's own, so a node missing one is refused
+// before anything runs rather than failing at the server.
+func TestAgentRunRefusesAGraphMiscallingAMountedTool(t *testing.T) {
+	home := t.TempDir()
+	writeFakeMCP(t, home)
+	path := write(t, "miscalled.yaml", `
+version: v1
+name: miscalled
+entry: echo
+
+state:
+  fake_echo: string
+
+nodes:
+  echo:
+    kind: tool
+    tool: fake_echo
+`)
+
+	code, stdout, stderr := runCLI(t, home, "--allow", mcptest.Echo, "--thread", "mcp-miscalled", path)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, `does not map arg "text"`) {
+		t.Errorf("stderr does not name the missing argument:\n%s", stderr)
+	}
+	if got := spanTools(t, home, "mcp-miscalled"); len(got) != 0 {
+		t.Errorf("spans = %v, want none: nothing was dispatched", got)
+	}
+}
+
+// A server the file names and the machine cannot start refuses the run
+// before its first node, naming the server, rather than leaving a tool
+// nobody registered for the graph to die on.
+func TestAgentRunRefusesToStartWhenAnMCPServerCannotStart(t *testing.T) {
+	home := t.TempDir()
+	body := fmt.Sprintf("mcp:\n  broken:\n    command: %q\n", filepath.Join(t.TempDir(), "no-such-server"))
+	if err := os.WriteFile(filepath.Join(home, mcpName), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := write(t, "shout.yaml", shoutDef)
+
+	code, stdout, stderr := runCLI(t, home, "--allow", "uppercase", "--set", `parts=["x"]`, "--thread", "mcp-broken", path)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, `starting server "broken"`) {
+		t.Errorf("stderr does not name the server that could not start:\n%s", stderr)
+	}
+	if strings.Contains(stdout, "running") {
+		t.Errorf("the run started anyway:\n%s", stdout)
+	}
+}

@@ -153,7 +153,7 @@ func aliasDiagnostics(g *engine.Graph, aliases models.Aliases, source string) []
 // configured refuses it, instead of passed with a warning that the tool
 // is unimplemented.
 func validationRegistry() (*engine.Registry, error) {
-	return dispatchTable(permissions.RuleSet{}, discardRecorder{}, models.NewRunner(""), nil, nil, "", "", true)
+	return dispatchTable(permissions.RuleSet{}, discardRecorder{}, models.NewRunner(""), nil, nil, "", "", true, nil)
 }
 
 // discardRecorder satisfies the Recorder a tool backend requires without a

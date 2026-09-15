@@ -229,7 +229,17 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed, docRoot, filepath.Join(home, transcriptsDir))
+	// The servers this machine's mcp.yaml names start here, before the
+	// table is built, so every tool they offer is in the registry the
+	// contract pass checks. They end with the run.
+	mounts, err := mountMCP(ctx, home, stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer mounts.Close()
+
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed, docRoot, filepath.Join(home, transcriptsDir), mounts.Tools())
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -410,7 +420,7 @@ func expireStaleApprovals(ctx context.Context, cp engine.Checkpointer, g *engine
 // configures all three itself and hands them to registryOver, which this
 // is a shorthand for.
 func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store) (*engine.Registry, error) {
-	return registryOver(rules, rec, models.NewRunner(modelURL), mem, nil, "", "")
+	return registryOver(rules, rec, models.NewRunner(modelURL), mem, nil, "", "", nil)
 }
 
 // registryOver builds the dispatch table over the real backends, around
@@ -422,9 +432,10 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 // returns for a store with no vector tier. docRoot is the one directory
 // document_extract may read, and empty means it reads nothing. transcripts
 // is the directory the agent loop appends each thread's transcript into,
-// and empty keeps none.
-func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot, transcripts string) (*engine.Registry, error) {
-	return dispatchTable(rules, rec, model, mem, embed, docRoot, transcripts, mem != nil)
+// and empty keeps none. mounted is the tools this machine's MCP servers
+// offer (see mountMCP), and nil mounts none.
+func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot, transcripts string, mounted []tools.Tool) (*engine.Registry, error) {
+	return dispatchTable(rules, rec, model, mem, embed, docRoot, transcripts, mem != nil, mounted)
 }
 
 // dispatchTable is registryOver with the one thing a run's configuration
@@ -437,7 +448,7 @@ func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *
 // table a run with memory configured would dispatch it against, or a
 // memory tool called wrongly passes validate with a warning that the tool
 // is unimplemented and is refused by that run (agentworker-c6y).
-func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot, transcripts string, memoryTools bool) (*engine.Registry, error) {
+func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot, transcripts string, memoryTools bool, mounted []tools.Tool) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships, plus the document
 	// extractor builtin:ingest calls, which has to be here or that
@@ -480,6 +491,19 @@ func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model 
 			if err := toolReg.Register(t); err != nil {
 				return nil, fmt.Errorf("registering memory tools: %w", err)
 			}
+		}
+	}
+	// Tools mounted over MCP join the same registry on the same terms:
+	// one chokepoint, the same rules, a span per call. A mounted tool may
+	// not take a name already in the table, since Register would replace
+	// the builtin and a graph naming it would reach a different
+	// implementation on this machine than on every other.
+	for _, t := range mounted {
+		if _, taken := toolReg.Get(t.Name); taken {
+			return nil, fmt.Errorf("mounting MCP tools: %q is already a builtin, and a mounted tool cannot replace one", t.Name)
+		}
+		if err := toolReg.Register(t); err != nil {
+			return nil, fmt.Errorf("mounting MCP tools: %w", err)
 		}
 	}
 

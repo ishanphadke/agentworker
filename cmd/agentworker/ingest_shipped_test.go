@@ -143,7 +143,7 @@ func TestBuiltinIngestRunsOnTheShippedRegistry(t *testing.T) {
 	rec := &spanLog{inner: spans}
 
 	sink := newIngestModelSink(t)
-	runners, err := registryOver(rules, rec, &models.Runner{BaseURL: sink.URL}, store, nil, docs, "")
+	runners, err := registryOver(rules, rec, &models.Runner{BaseURL: sink.URL}, store, nil, docs, "", nil)
 	if err != nil {
 		t.Fatalf("registryOver: %v", err)
 	}

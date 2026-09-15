@@ -871,7 +871,7 @@ func TestValidateChecksTheTableRunDispatches(t *testing.T) {
 
 	// The table runDefinition builds when --memory-dir and --memory-group
 	// are given, through the same call it makes.
-	runs, err := registryOver(permissions.RuleSet{}, spans, &models.Runner{}, store, nil, t.TempDir(), "")
+	runs, err := registryOver(permissions.RuleSet{}, spans, &models.Runner{}, store, nil, t.TempDir(), "", nil)
 	if err != nil {
 		t.Fatalf("registryOver: %v", err)
 	}
