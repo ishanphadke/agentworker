@@ -729,3 +729,134 @@ func TestParkedRunEventuallyReachesRetention(t *testing.T) {
 		t.Errorf("report status = %v, want approval_abandoned", r.Status)
 	}
 }
+
+// A rewind appends the step it went back to as the thread's new head, so
+// the newest checkpoint is no longer the one the run finished on. Pruning
+// to the newest here deletes the checkpoint that recorded the success, and
+// nothing left in the thread could then say the run ever finished.
+func TestRetainLeavesAThreadRewoundPastItsEnd(t *testing.T) {
+	ctx := context.Background()
+	e, cp := newExec(t, linearGraph, logRunner())
+
+	final, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Fatalf("the run ended %v, want succeeded, so this test proves nothing", final.Status)
+	}
+
+	rewound, err := e.Rewind(ctx, "t1", 0)
+	if err != nil {
+		t.Fatalf("Rewind: %v", err)
+	}
+	if rewound.Status.Terminal() {
+		t.Fatalf("the rewound head is %v, want a running one, so this test proves nothing", rewound.Status)
+	}
+
+	history, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+
+	deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), StatusSucceeded)
+	if err != nil {
+		t.Fatalf("Retain: %v", err)
+	}
+	if deleted != 0 {
+		t.Errorf("Retain deleted %d checkpoints from a thread that is running again, want none", deleted)
+	}
+
+	switch kept, err := cp.Get(ctx, "t1", final.Seq); {
+	case err != nil:
+		t.Errorf("the checkpoint the run succeeded on (seq %d) was deleted: %v", final.Seq, err)
+	case kept.Status != StatusSucceeded:
+		t.Errorf("seq %d reads back as %v, want succeeded", final.Seq, kept.Status)
+	}
+
+	all, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List after Retain: %v", err)
+	}
+	if len(all) != len(history) {
+		t.Errorf("the thread holds %d checkpoints, want the %d it had", len(all), len(history))
+	}
+	var records bool
+	for _, c := range all {
+		if c.Status == StatusSucceeded {
+			records = true
+		}
+	}
+	if !records {
+		t.Error("no checkpoint in the thread records that the run succeeded, so no report built from it can say it did")
+	}
+
+	r, err := BuildReport(ctx, cp, "t1", "linear")
+	if err != nil {
+		t.Fatalf("BuildReport: %v", err)
+	}
+	if r.Steps != len(history) {
+		t.Errorf("the report describes a %d-step run, want the %d steps the thread took", r.Steps, len(history))
+	}
+	if r.Duration <= 0 {
+		t.Errorf("the report covers %v, want the span of a thread that took several steps", r.Duration)
+	}
+}
+
+// The same assumption from the other side. The status Retain is given is
+// the caller's account of a run that ended, and the thread may have moved
+// on since it looked: here a run succeeded, was rewound, and failed the
+// second time round. Pruning under the success policy would delete the
+// failure that the failure policy exists to keep.
+func TestRetainRefusesAStatusTheThreadHasMovedPast(t *testing.T) {
+	ctx := context.Background()
+	r := newRunner().
+		on("a", scripted{res: Result{Route: "next"}}).
+		on("b", scripted{res: Result{Route: "next"}}).
+		on("c", scripted{res: Result{}}, scripted{err: errors.New("boom")})
+	e, cp := newExec(t, linearGraph, r)
+
+	succeeded, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if succeeded.Status != StatusSucceeded {
+		t.Fatalf("the first run ended %v, want succeeded, so this test proves nothing", succeeded.Status)
+	}
+
+	if _, err := e.Rewind(ctx, "t1", 0); err != nil {
+		t.Fatalf("Rewind: %v", err)
+	}
+	if _, err := e.Run(ctx, "t1"); err == nil {
+		t.Fatal("want the second time round to fail, so this test proves nothing")
+	}
+
+	head, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if head.Status != StatusFailed {
+		t.Fatalf("the thread is now %v, want failed", head.Status)
+	}
+	before, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+
+	// The caller still holds the outcome of the run it started, which is
+	// no longer the thread's.
+	deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), succeeded.Status)
+	if err != nil {
+		t.Fatalf("Retain: %v", err)
+	}
+	if deleted != 0 {
+		t.Errorf("Retain deleted %d checkpoints under a status the thread has moved past, want none: the thread failed, and a failure keeps everything", deleted)
+	}
+	after, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List after Retain: %v", err)
+	}
+	if len(after) != len(before) {
+		t.Errorf("the thread holds %d checkpoints, want the %d it had: rewinding and looking is what keeping a failure is for", len(after), len(before))
+	}
+}
