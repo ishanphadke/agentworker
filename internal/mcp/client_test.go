@@ -363,6 +363,57 @@ func TestMountedToolRunsUnderTheToolTimeout(t *testing.T) {
 	}
 }
 
+// The runner abandons a call that overruns its timeout, and the SDK
+// cancels it on the server: its call() sends notifications/cancelled for
+// the request when the caller's context ends (v1.6.0 mcp/transport.go),
+// the server cancels the handler, and a handler honouring its context
+// stops. The fake announces that on stderr, which is the witness the
+// cancellation reached the server and was acted on: a slept-through call
+// would have answered "woke" instead. The abandoned session.CallTool
+// flushes that notification on a goroutine the runner has let go of, so
+// the test waits for the witness rather than assuming it beat this line.
+//
+// Once the server's handler has stopped, Close, which closes the
+// server's stdin and waits for it to exit, returns promptly: well under
+// the SDK's five-second grace before it escalates to a signal, and
+// nowhere near the ten seconds the abandoned call asked to sleep. A
+// server still running its handler would hold its own shutdown for the
+// graceful-close wait and cost Close the whole grace.
+func TestCloseReturnsPromptlyAfterAnAbandonedCall(t *testing.T) {
+	m, stderr := mountFake(t, "fake")
+	var mounted []tools.Tool
+	for _, tool := range m.Tools() {
+		if tool.Name == mcptest.Sleep {
+			tool.Timeout = 200 * time.Millisecond
+		}
+		mounted = append(mounted, tool)
+	}
+	tr := runnerOver(t, mounted, rules(t, nil, nil, []string{mcptest.Sleep}), &spanLog{})
+
+	_, _, err := tr.Dispatch(engine.WithThreadID(context.Background(), "t1"), tools.Call{Tool: mcptest.Sleep, Args: map[string]any{"ms": 10000}})
+	var timedOut *tools.TimeoutError
+	if !errors.As(err, &timedOut) {
+		t.Fatalf("err = %v, want a *tools.TimeoutError", err)
+	}
+
+	witness := "fake-mcp-server: cancelled " + mcptest.Sleep + "\n"
+	deadline := time.Now().Add(4 * time.Second)
+	for !strings.Contains(stderr.String(), witness) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the server never saw the cancellation, so the call ran on unwatched:\n%s", stderr.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	start := time.Now()
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("Close took %s after the call was cancelled, want well under the SDK's 5s grace", elapsed)
+	}
+}
+
 func TestMountRefusesTwoServersOfferingOneToolName(t *testing.T) {
 	exited := filepath.Join(t.TempDir(), "exited")
 	t.Setenv(mcptest.ExitFileEnv, exited)

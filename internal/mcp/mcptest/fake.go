@@ -43,8 +43,10 @@ const (
 	// Fail answers a result with isError set and "text" as its message.
 	Fail = "fake_fail"
 
-	// Sleep waits "ms" milliseconds, or until the request is cancelled,
-	// before answering "woke".
+	// Sleep waits "ms" milliseconds before answering "woke", or until
+	// the request is cancelled, which it announces on stderr as
+	// "fake-mcp-server: cancelled fake_sleep": the witness that a
+	// notifications/cancelled reached the server and was acted on.
 	Sleep = "fake_sleep"
 
 	// Image answers one image content block, which the client refuses to
@@ -124,6 +126,7 @@ func Main(args []string) {
 					case <-time.After(time.Duration(ms) * time.Millisecond):
 						return text("woke"), nil
 					case <-ctx.Done():
+						fmt.Fprintf(os.Stderr, "fake-mcp-server: cancelled %s\n", t.name)
 						return nil, ctx.Err()
 					}
 				}

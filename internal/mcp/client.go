@@ -198,10 +198,17 @@ func start(ctx context.Context, name string, srv Server, stderr io.Writer) (*sdk
 // "required" list and the model layer is told the server's own schema.
 // Timeout is left at the package default: a remote tool has no author
 // here to say what is reasonable for it. A call the runner abandons on
-// that timeout keeps running on the server: this SDK sends no
-// cancellation for a call whose context ended, so what the timeout
-// bounds is the run, exactly as tools.ToolRunner.execute says of a
-// builtin, and Close waits for the server to finish or terminates it.
+// that timeout is cancelled on the server too: the SDK's call sends
+// notifications/cancelled for the request when the caller's context
+// ends (v1.6.0 mcp/transport.go, call), the server's SDK cancels the
+// handler's context on receiving it, and a handler that honours its
+// context stops. What the timeout bounds is still the run, exactly as
+// tools.ToolRunner.execute says of a builtin, since a handler that
+// ignores its context runs on regardless; but a server built on the SDK
+// is done with the call promptly, so Close, which closes its stdin and
+// waits for it to exit, returns well within the SDK's five-second grace
+// rather than escalating to a signal. TestCloseReturnsPromptlyAfterAn
+// AbandonedCall pins both halves.
 //
 // The one channel a mounted tool writes is named after the tool: what
 // fetch answers lands on "fetch". Declaring it is what lets
