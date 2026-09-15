@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/memory"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/scheduler"
 )
@@ -139,6 +140,14 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 	}
 	if cfg.Dreaming != nil {
 		if err := checkRuntimePaths(scheduler.Schedule{Options: cfg.Dreaming.Options}); err != nil {
+			fmt.Fprintf(stderr, "dreaming: %v\n", err)
+			return 1
+		}
+		// The block's definition is the pass over the group it names, so
+		// building it here is what loading a schedule's definition is: a
+		// group the store would refuse is refused at startup rather than
+		// at three tomorrow, and every morning after.
+		if _, err := memory.Dreaming(cfg.Dreaming.Options.MemoryGroup); err != nil {
 			fmt.Fprintf(stderr, "dreaming: %v\n", err)
 			return 1
 		}

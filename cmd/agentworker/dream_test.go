@@ -467,3 +467,61 @@ func TestScheduleRunRefusesADreamingBlockNamingAStoreThatIsNotThere(t *testing.T
 		t.Errorf("a refused block wrote to stdout:\n%s", stdout)
 	}
 }
+
+// The block's definition is the pass over the group it names, so a group
+// the store would refuse is refused when the scheduler starts, the way a
+// schedule naming a definition that does not load is, rather than at
+// three tomorrow and every morning after.
+func TestScheduleRunRefusesADreamingBlockNamingAGroupTheStoreWouldRefuse(t *testing.T) {
+	home, dir := t.TempDir(), t.TempDir()
+	writeSchedule(t, home, "dreaming: {every: 1d, memory_dir: "+dir+", memory_group: runs}\n")
+
+	d := serve(t, home)
+	var code int
+	select {
+	case code = <-d.done:
+	case <-time.After(5 * time.Second):
+		d.stop()
+		t.Fatalf("schedule run started and ran for 5s instead of refusing the group\nstdout:\n%s\nstderr:\n%s", d.out.String(), d.errs.String())
+	}
+	stdout, stderr := d.out.String(), d.errs.String()
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if want := `dreaming: group name "runs" is reserved`; !strings.Contains(stderr, want) {
+		t.Errorf("stderr does not say %q:\n%s", want, stderr)
+	}
+	if stdout != "" {
+		t.Errorf("a refused block wrote to stdout:\n%s", stdout)
+	}
+}
+
+// A store and a group are what the pass consolidates, so a call missing
+// either is refused before anything is opened, saying which. Without
+// this the group alone still fails, at the contract pass over a registry
+// built with no memory in it, naming the tools rather than the reason.
+func TestRunDreamingWithoutAStoreAndGroupRefusesSayingSo(t *testing.T) {
+	for _, tt := range []struct{ name, dir, group string }{
+		{"neither", "", ""},
+		{"no group", "somewhere", ""},
+		{"no store", "", "notes"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			model := &scriptedModel{}
+			var stdout, stderr bytes.Buffer
+			code := runDreaming(context.Background(), runOptions{home: t.TempDir(), modelURL: model.start(t), memoryDir: tt.dir, memoryGroup: tt.group}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+			}
+			if want := "dreaming: a memory store and group are what the pass consolidates"; !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+			}
+			if stdout.String() != "" {
+				t.Errorf("a refused pass wrote to stdout:\n%s", stdout.String())
+			}
+			if got := len(model.requests()); got != 0 {
+				t.Errorf("the model was called %d times, want none", got)
+			}
+		})
+	}
+}
