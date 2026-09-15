@@ -171,9 +171,10 @@ func NewToolRunner(tools *Registry, rules permissions.RuleSet, rec observability
 //
 // It has three outcomes, one per verdict:
 //   - Allow: the tool ran under its Tool.Timeout, its writes come back,
-//     and an Allow span is recorded. A call that ran past that timeout is
-//     abandoned and comes back as a *TimeoutError, with the Allow span
-//     recorded all the same: see execute.
+//     and an Allow span is recorded carrying what followed as its
+//     Outcome: ran, failed, or timed_out. A call that ran past that
+//     timeout is abandoned and comes back as a *TimeoutError, with the
+//     Allow span recorded all the same: see execute.
 //   - Deny: the tool did not run, a Deny span is recorded, and the error
 //     is a *DeniedError the graph can route around.
 //   - Ask: the tool did not run and nothing is recorded. The *Ask is
@@ -205,14 +206,26 @@ func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *
 		// abandoned on its timeout included. The verdict is what a span
 		// records, the verdict here was Allow, and dropping the span for
 		// a call that was killed would hide from the permission advisor
-		// that this rule allows a tool that hangs.
+		// that this rule allows a tool that hangs. What execute came back
+		// with goes on the span as its Outcome, never as a different
+		// verdict: a Deny here would name the allowing rule as the one
+		// that refused the call.
 		writes, err := tr.execute(ctx, tool, surface, call.Args)
+		outcome := observability.OutcomeRan
+		var timedOut *TimeoutError
+		switch {
+		case errors.As(err, &timedOut):
+			outcome = observability.OutcomeTimedOut
+		case err != nil:
+			outcome = observability.OutcomeFailed
+		}
 		if recErr := tr.record(ctx, observability.Span{
 			SessionID: threadID,
 			Tool:      tool.Name,
 			Surface:   surface,
 			Verdict:   permissions.VerdictAllow,
 			Rule:      decision.Rule,
+			Outcome:   outcome,
 		}); recErr != nil {
 			return nil, nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 		}

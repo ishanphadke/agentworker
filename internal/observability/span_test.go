@@ -9,6 +9,7 @@ import (
 
 func TestSpanValidate(t *testing.T) {
 	rule := &permissions.Rule{Tool: "shell", Pattern: "rm *"}
+	allowRule := &permissions.Rule{Tool: "shell", Pattern: "ls"}
 
 	tests := []struct {
 		name    string
@@ -103,6 +104,48 @@ func TestSpanValidate(t *testing.T) {
 		{
 			name:    "abandoned ask with a surface but no tool name",
 			span:    Span{SessionID: "s1", Surface: "rm -rf /", Verdict: permissions.VerdictAsk, Abandoned: true, Waited: time.Hour},
+			wantErr: true,
+		},
+		{
+			name: "well formed allowed call that ran",
+			span: Span{SessionID: "s1", Tool: "shell", Surface: "ls", Verdict: permissions.VerdictAllow, Rule: allowRule, Outcome: OutcomeRan},
+		},
+		{
+			name: "well formed allowed call whose handler failed",
+			span: Span{SessionID: "s1", Tool: "shell", Surface: "ls", Verdict: permissions.VerdictAllow, Rule: allowRule, Outcome: OutcomeFailed},
+		},
+		{
+			name: "well formed allowed call abandoned on its timeout",
+			span: Span{SessionID: "s1", Tool: "shell", Surface: "ls", Verdict: permissions.VerdictAllow, Rule: allowRule, Outcome: OutcomeTimedOut},
+		},
+		{
+			name:    "allowed, dispatched call saying nothing about what followed",
+			span:    Span{SessionID: "s1", Tool: "shell", Surface: "ls", Verdict: permissions.VerdictAllow, Rule: allowRule},
+			wantErr: true,
+		},
+		{
+			name:    "allowed call with an outcome nobody defined",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAllow, Rule: allowRule, Outcome: Outcome("crashed")},
+			wantErr: true,
+		},
+		{
+			name:    "deny verdict carrying an outcome",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictDeny, Rule: rule, Outcome: OutcomeRan},
+			wantErr: true,
+		},
+		{
+			name:    "answered ask carrying an outcome",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Outcome: OutcomeRan},
+			wantErr: true,
+		},
+		{
+			name:    "abandoned ask carrying an outcome",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Abandoned: true, Waited: time.Hour, Outcome: OutcomeTimedOut},
+			wantErr: true,
+		},
+		{
+			name:    "runner read, allow with no rule, carrying an outcome nothing dispatched",
+			span:    Span{SessionID: "s1", Tool: "system_prompt", Verdict: permissions.VerdictAllow, Outcome: OutcomeRan},
 			wantErr: true,
 		},
 	}

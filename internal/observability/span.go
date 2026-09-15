@@ -68,6 +68,24 @@ type Span struct {
 	Verdict permissions.Verdict
 	Rule    *permissions.Rule
 
+	// Outcome is what followed an allowed call: it ran to completion,
+	// its Handler returned an error, or it was abandoned on its timeout.
+	// Verdict cannot carry that, since Verdict mirrors
+	// permissions.Decision and the decision was Allow in all three
+	// cases. Recording a Deny for a call that timed out would name the
+	// allowing rule in Rule as the one that refused it, which is exactly
+	// the fabricated evidence README.md says the retrospective advisor
+	// cannot recover from. Outcome is what lets the advisor tell a rule
+	// that allows calls that hang from one that allows calls that work.
+	//
+	// It is set exactly on a dispatched allow, which is an Allow that
+	// names its Rule: permissions.Evaluate names the rule on every allow,
+	// so an Allow with a nil Rule is the runner's own system prompt read
+	// (see the type comment), which nothing dispatched. Validate requires
+	// it there and rejects it everywhere else, so a span can no longer
+	// say allow and mean nothing about what followed.
+	Outcome Outcome
+
 	// Ask carries the human's resolution of an answered VerdictAsk call:
 	// whether they approved it and how long they took to answer. It is
 	// nil for every other verdict, and it is also nil when Abandoned is
@@ -101,6 +119,27 @@ type Span struct {
 	Waited time.Duration
 }
 
+// Outcome is what followed an allowed tool call. The empty value is no
+// outcome: the verdict was not Allow, or nothing was dispatched.
+type Outcome string
+
+const (
+	// OutcomeRan is a call whose Handler returned without error.
+	OutcomeRan Outcome = "ran"
+
+	// OutcomeFailed is a call whose Handler returned an error, or that
+	// the run cancelled before it finished. Either way the tool was
+	// reached and did not complete, and neither is the tool's own
+	// timeout.
+	OutcomeFailed Outcome = "failed"
+
+	// OutcomeTimedOut is a call abandoned on its Tool.Timeout. It is
+	// named apart from OutcomeFailed because it is the one the advisor
+	// reads differently: a rule allowing a tool that hangs is different
+	// advice from a rule allowing a tool that errors.
+	OutcomeTimedOut Outcome = "timed_out"
+)
+
 // AskOutcome is the human side of a VerdictAsk decision.
 type AskOutcome struct {
 	// Approved is what the human decided.
@@ -126,6 +165,23 @@ func (s Span) Validate() error {
 	}
 	if s.Abandoned && s.Verdict != permissions.VerdictAsk {
 		return fmt.Errorf("observability: %v span is marked abandoned, but only an unanswered ask can be", s.Verdict)
+	}
+
+	switch s.Outcome {
+	case "", OutcomeRan, OutcomeFailed, OutcomeTimedOut:
+	default:
+		return fmt.Errorf("observability: span has unknown outcome %q", s.Outcome)
+	}
+	// A dispatched allow names its rule, and the runner's own read is the
+	// only allow that names none (see Span). The first has to say what
+	// followed, and nothing else checked what followed anything.
+	switch {
+	case s.Outcome != "" && s.Verdict != permissions.VerdictAllow:
+		return fmt.Errorf("observability: %v span carries an outcome, but only an allowed call has one", s.Verdict)
+	case s.Outcome != "" && s.Rule == nil:
+		return errors.New("observability: allow span with no rule carries an outcome, but nothing was dispatched")
+	case s.Outcome == "" && s.Verdict == permissions.VerdictAllow && s.Rule != nil:
+		return errors.New("observability: allowed call records no outcome")
 	}
 
 	// An abandoned ask skips the usual tool-name requirement, since the

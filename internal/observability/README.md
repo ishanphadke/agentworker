@@ -26,6 +26,9 @@ Each tool-call span carries:
 - the **structured** identity of the causing rule (`Decision.Rule.String()`), not just the prose `Decision.Reason`
 - session id and ordering, so "what did the agent try next after being denied" is reconstructable
 - for `ask` verdicts, the human's answer and how long it took
+- for `allow` verdicts, what followed: `ran`, `failed`, or `timed_out` (`Outcome`)
+
+An allowed call is not a finished one. Its handler can return an error, and it can be abandoned on its timeout, and both used to leave the same row a call that worked did. `Outcome` carries that beside the verdict rather than in place of it, because `Verdict` mirrors `permissions.Decision` and the decision was `allow` in all three cases. The tempting alternative, a `deny` for a call that timed out, would name the allowing rule in `Rule` as the one that refused it, teaching the advisor that the rule denies calls: fabricated evidence of exactly the kind the section above says is unrecoverable. `Validate` requires an outcome on every allow that names its rule, which is every allow dispatch produces, and rejects one anywhere else, so a span can no longer say `allow` and mean nothing about what followed. `internal/tools` sets it at the one place it records the allow span, and nothing else sets it.
 
 This is a hard requirement, not a nice-to-have. The permission advisor (#7) is entirely retrospective, so a call that goes untraced here is invisible to it forever and no later migration recovers it. The window to get this right closes when `internal/tools` dispatch is written.
 
