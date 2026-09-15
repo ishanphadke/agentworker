@@ -47,6 +47,11 @@ const rulesName = "permissions.yaml"
 // directory when --models names none.
 const modelsName = "models.yaml"
 
+// transcriptsDir is the directory under the home that holds one
+// transcript per thread, <thread>.jsonl, appended by the agent loop as it
+// goes (see agents.Runner.Transcripts).
+const transcriptsDir = "transcripts"
+
 // runOptions is everything "agent run" takes from the command line.
 type runOptions struct {
 	path     string
@@ -224,7 +229,7 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed, docRoot)
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed, docRoot, filepath.Join(home, transcriptsDir))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -405,7 +410,7 @@ func expireStaleApprovals(ctx context.Context, cp engine.Checkpointer, g *engine
 // configures all three itself and hands them to registryOver, which this
 // is a shorthand for.
 func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store) (*engine.Registry, error) {
-	return registryOver(rules, rec, models.NewRunner(modelURL), mem, nil, "")
+	return registryOver(rules, rec, models.NewRunner(modelURL), mem, nil, "", "")
 }
 
 // registryOver builds the dispatch table over the real backends, around
@@ -415,9 +420,11 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 // when memory is unconfigured, and nil registers no memory tools. embed is
 // nil when nothing embeds at write time, which is what recordEmbedder
 // returns for a store with no vector tier. docRoot is the one directory
-// document_extract may read, and empty means it reads nothing.
-func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot string) (*engine.Registry, error) {
-	return dispatchTable(rules, rec, model, mem, embed, docRoot, mem != nil)
+// document_extract may read, and empty means it reads nothing. transcripts
+// is the directory the agent loop appends each thread's transcript into,
+// and empty keeps none.
+func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot, transcripts string) (*engine.Registry, error) {
+	return dispatchTable(rules, rec, model, mem, embed, docRoot, transcripts, mem != nil)
 }
 
 // dispatchTable is registryOver with the one thing a run's configuration
@@ -430,7 +437,7 @@ func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *
 // table a run with memory configured would dispatch it against, or a
 // memory tool called wrongly passes validate with a warning that the tool
 // is unimplemented and is refused by that run (agentworker-c6y).
-func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot string, memoryTools bool) (*engine.Registry, error) {
+func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot, transcripts string, memoryTools bool) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships, plus the document
 	// extractor builtin:ingest calls, which has to be here or that
@@ -485,6 +492,7 @@ func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model 
 	if err != nil {
 		return nil, err
 	}
+	agentRunner.Transcripts = transcripts
 
 	return engine.NewRegistry().
 		Register(engine.KindFunction, functions.NewRunner(functions.Builtins())).

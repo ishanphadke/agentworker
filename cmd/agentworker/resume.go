@@ -273,7 +273,7 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	// the resumed half of a run must dispatch what the parked half would
 	// have: the endpoint the run used, the memory tools it registered, and
 	// the alias table it resolved through.
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: ro.modelURL, Aliases: aliases}, mem, embed, docRoot)
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: ro.modelURL, Aliases: aliases}, mem, embed, docRoot, filepath.Join(home, transcriptsDir))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
