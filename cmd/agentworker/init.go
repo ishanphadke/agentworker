@@ -149,10 +149,10 @@ func initHome(o initOptions, stdout, stderr io.Writer) int {
 	}
 
 	agentPath := filepath.Join(home, agentsDirName, starterAgentName)
-	if code := writeStarterReporting(filepath.Join(home, rulesName), []byte(starterRules), stdout, stderr); code != 0 {
+	if _, code := writeStarterReporting(filepath.Join(home, rulesName), []byte(starterRules), stdout, stderr); code != 0 {
 		return code
 	}
-	if code := writeStarterReporting(agentPath, starterAgent, stdout, stderr); code != 0 {
+	if _, code := writeStarterReporting(agentPath, starterAgent, stdout, stderr); code != 0 {
 		return code
 	}
 
@@ -163,8 +163,15 @@ func initHome(o initOptions, stdout, stderr io.Writer) int {
 	defer stop()
 	picks := probeModels(ctx, o, home, stdout, stderr)
 
-	if code := writeStarterReporting(filepath.Join(home, modelsName), []byte(starterModels(picks)), stdout, stderr); code != 0 {
+	modelsPath := filepath.Join(home, modelsName)
+	wrote, code := writeStarterReporting(modelsPath, []byte(starterModels(picks)), stdout, stderr)
+	if code != 0 {
 		return code
+	}
+	// Only about a file this init wrote: a kept models.yaml is the user's
+	// and may well name fast by hand.
+	if wrote {
+		sayWhenFastIsUnnamed(picks, modelsPath, stderr)
 	}
 
 	fmt.Fprintln(stdout, "try the starter agent:")
@@ -173,19 +180,33 @@ func initHome(o initOptions, stdout, stderr io.Writer) int {
 }
 
 // writeStarterReporting writes one starter and says what happened, in
-// the exit-code convention the command returns.
-func writeStarterReporting(path string, body []byte, stdout, stderr io.Writer) int {
+// the exit-code convention the command returns, and reports whether the
+// file is the one it wrote or one it kept.
+func writeStarterReporting(path string, body []byte, stdout, stderr io.Writer) (wrote bool, code int) {
 	wrote, err := writeStarter(path, body)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return false, 1
 	}
 	if wrote {
 		fmt.Fprintf(stdout, "wrote %s\n", path)
 	} else {
 		fmt.Fprintf(stdout, "kept %s (already there)\n", path)
 	}
-	return 0
+	return wrote, 0
+}
+
+// sayWhenFastIsUnnamed puts on stderr what the written file says in a
+// comment: that nothing qualified for fast. The comment is for whoever
+// opens the file later; this is for whoever just ran init and read the
+// warning above the model they expected fast to land on, so the report
+// and the choice visibly agree (agentworker-0mg).
+func sayWhenFastIsUnnamed(picks []aliasPick, path string, stderr io.Writer) {
+	for _, p := range picks {
+		if p.alias == "fast" && p.model == "" {
+			fmt.Fprintf(stderr, "%s names no model for fast: none returned valid structured output, called tools, and held back when none was needed, and a model that reaches for a tool unasked is left out rather than named, since an agent node naming fast would call it. Pull a model that does all three and run init again, or name one there by hand.\n", path)
+		}
+	}
 }
 
 // writeStarter creates path with body unless it already exists, reporting
@@ -371,13 +392,18 @@ type aliasPick struct {
 }
 
 // chooseAliases turns the reports into the three aliases the shipped
-// definitions use. fast is the smallest model that returned valid
-// structured output, which is all a model node needs. smart is the
-// largest that also called tools and held back, since an agent node will
-// need all three, and when no model did all three it is the largest that
-// returned structured output, said so. embed is a model that embeds and
-// does not chat. A pick nobody qualifies for is returned with a why and
-// no model, and is written commented out.
+// definitions use. fast and smart are both chosen from the models that
+// returned valid structured output, called tools, and held back when none
+// was needed: fast is the smallest of those and smart the largest. When
+// no model did all three, fast is left unnamed rather than given the
+// least bad, and smart falls back to the largest that returned structured
+// output, said so. A model that reached for a tool when none was needed
+// is out of every alias, fast and that fallback included
+// (agentworker-0mg): the report has just warned that agent nodes are
+// unsafe on it, and an agent node reads the same alias table a model node
+// does, so an alias it can land on is a warning the chooser ignored.
+// embed is a model that embeds and does not chat. A pick nobody qualifies
+// for is returned with a why and no model, and is written commented out.
 func chooseAliases(listed []models.OllamaModel, reports map[string]models.Report) []aliasPick {
 	bySize := append([]models.OllamaModel(nil), listed...)
 	sort.SliceStable(bySize, func(i, j int) bool { return bySize[i].Size < bySize[j].Size })
@@ -388,28 +414,33 @@ func chooseAliases(listed []models.OllamaModel, reports map[string]models.Report
 		if !ok {
 			continue
 		}
+		if r.Embeddings.OK {
+			embeds = append(embeds, m.Name)
+		}
+		if r.Restraint.Measured && !r.Restraint.OK {
+			continue
+		}
 		if r.StructuredOutput.OK {
 			structured = append(structured, m.Name)
 		}
 		if r.StructuredOutput.OK && r.ToolCalling.OK && r.Restraint.OK {
 			agentSafe = append(agentSafe, m.Name)
 		}
-		if r.Embeddings.OK {
-			embeds = append(embeds, m.Name)
-		}
 	}
 
-	fast := aliasPick{alias: "fast", why: "no model returned valid structured output, so nothing is named here"}
-	if len(structured) > 0 {
-		fast = aliasPick{alias: "fast", model: structured[0], why: "the smallest model that returned valid structured output"}
+	const allThree = "returned valid structured output, called tools, and held back when none was needed"
+
+	fast := aliasPick{alias: "fast", why: "no model " + allThree + ", so nothing is named here"}
+	if len(agentSafe) > 0 {
+		fast = aliasPick{alias: "fast", model: agentSafe[0], why: "the smallest model that " + allThree}
 	}
 
-	smart := aliasPick{alias: "smart", why: "no model returned valid structured output, so nothing is named here"}
+	smart := aliasPick{alias: "smart", why: "no model returned valid structured output without reaching for a tool unasked, so nothing is named here"}
 	switch {
 	case len(agentSafe) > 0:
-		smart = aliasPick{alias: "smart", model: agentSafe[len(agentSafe)-1], why: "the largest model that returned valid structured output, called tools, and held back when none was needed"}
+		smart = aliasPick{alias: "smart", model: agentSafe[len(agentSafe)-1], why: "the largest model that " + allThree}
 	case len(structured) > 0:
-		smart = aliasPick{alias: "smart", model: structured[len(structured)-1], why: "the largest model that returned valid structured output (none also called tools and held back, so no model here is safe for agent nodes yet)"}
+		smart = aliasPick{alias: "smart", model: structured[len(structured)-1], why: "the largest model that returned valid structured output and was not seen reaching for a tool unasked (none also called tools and held back, so no model here is safe for agent nodes yet)"}
 	}
 
 	embed := aliasPick{alias: "embed", why: "no model that embeds was found: pull one (for example: ollama pull nomic-embed-text) and name it here"}
