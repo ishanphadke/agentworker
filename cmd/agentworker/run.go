@@ -1166,7 +1166,7 @@ func reportUnanswerable(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
 	}
 	fmt.Fprintf(w, "  checkpoint %d\n", cp.Seq)
 	fmt.Fprintf(w, "allow or deny that surface in your permission rules so the next run does not stop on it\n")
-	fmt.Fprintf(w, "the run's memory branch is discarded, and the next run's approval sweep abandons the thread\n")
+	fmt.Fprintf(w, "the run's memory branch is discarded, and a later run's approval sweep abandons the thread once it is past its expiry\n")
 }
 
 // writeWaiting renders one waiting thread the way both a parked run's
