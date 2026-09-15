@@ -189,7 +189,8 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 // starts, and a scheduled run starts at seven tomorrow, so what it would
 // refuse then is refused now. Each path is looked up the way the run
 // will read it, so a relative one is relative to the daemon's working
-// directory.
+// directory, not to the schedule file the way a relative definition is,
+// and a refusal of one says so.
 func checkRuntimePaths(s scheduler.Schedule) error {
 	for _, p := range []struct {
 		key, path string
@@ -203,18 +204,34 @@ func checkRuntimePaths(s scheduler.Schedule) error {
 			continue
 		}
 		info, err := os.Stat(p.path)
+		where := lookedUpFrom(p.path)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			return fmt.Errorf("%s %s: no such file or directory", p.key, p.path)
+			return fmt.Errorf("%s %s: no such file or directory%s", p.key, p.path, where)
 		case err != nil:
-			return fmt.Errorf("%s %s: %w", p.key, p.path, err)
+			return fmt.Errorf("%s %s: %w%s", p.key, p.path, err, where)
 		case p.dir && !info.IsDir():
-			return fmt.Errorf("%s %s: not a directory", p.key, p.path)
+			return fmt.Errorf("%s %s: not a directory%s", p.key, p.path, where)
 		case !p.dir && info.IsDir():
-			return fmt.Errorf("%s %s: is a directory", p.key, p.path)
+			return fmt.Errorf("%s %s: is a directory%s", p.key, p.path, where)
 		}
 	}
 	return nil
+}
+
+// lookedUpFrom says where a relative runtime path was resolved, for a
+// refusal: the daemon's working directory, which is not where a relative
+// definition is resolved. Empty for an absolute path, which says where
+// it was looked for itself.
+func lookedUpFrom(path string) string {
+	if filepath.IsAbs(path) {
+		return ""
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return " (a relative path is relative to the daemon's working directory, not to the schedule file)"
+	}
+	return fmt.Sprintf(" (relative to the daemon's working directory %s, not to the schedule file)", wd)
 }
 
 // scheduledRun is one schedule as a job: the run "agent run" makes of the

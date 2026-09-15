@@ -43,3 +43,5 @@ schedules:
 ```
 
 `name` is how a job's firings are remembered and reported, and `housekeeping` is reserved for the built-in job. Exactly one of `cron` and `every`. Durations are a positive number followed by `s`, `m`, `h` or `d`, the grammar a human node's `expires` takes in a definition. The five runtime keys are `agent run`'s flags, and one left out is that flag unset, as a command line that did not pass it would leave it. `memory_dir` and `memory_group` go together. Everything the file gets wrong is refused when the scheduler starts, not when the job is due, including a definition that does not load and a `permissions`, `models` or `memory_dir` path that is not there.
+
+A relative `definition` is resolved against the schedule file, so the file means the same thing wherever the daemon is started from. A relative `permissions`, `models` or `memory_dir` is not: each is read the way `agent run` reads the flag, relative to the working directory `schedule run` was started in, and a refusal of one that is not there names that directory. Name those three absolutely unless the daemon's working directory is what is meant.

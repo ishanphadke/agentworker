@@ -16,6 +16,7 @@ import (
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/scheduler"
 )
 
 // nightlyDef is a graph a schedule can run bare: one function node that
@@ -530,6 +531,36 @@ schedules:
 	}
 	if _, started := fired["nightly"]; started {
 		t.Errorf("the state file remembers nightly firing, so a restart would not run it:\n%v", fired)
+	}
+}
+
+// A relative runtime path is read the way "agent run" reads the flag,
+// relative to the working directory the daemon runs in and not to the
+// schedule file the way a definition is, and the refusal of one that is
+// not there says which directory that was, since the file beside the
+// schedule is the natural thing to have meant.
+func TestCheckRuntimePathsSaysWhereARelativePathWasLookedFor(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = checkRuntimePaths(scheduler.Schedule{Options: scheduler.RunOptions{Rules: "missing-permissions.yaml"}})
+	if err == nil {
+		t.Fatal("checkRuntimePaths accepted a relative permissions path that is not there")
+	}
+	for _, want := range []string{"permissions missing-permissions.yaml", "no such file or directory", "working directory " + wd, "not to the schedule file"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to say %q", err, want)
+		}
+	}
+
+	absolute := filepath.Join(t.TempDir(), "missing-models.yaml")
+	err = checkRuntimePaths(scheduler.Schedule{Options: scheduler.RunOptions{Models: absolute}})
+	if err == nil || !strings.Contains(err.Error(), absolute) {
+		t.Fatalf("error = %v, want a refusal naming %s", err, absolute)
+	}
+	if strings.Contains(err.Error(), "working directory") {
+		t.Errorf("error = %q: an absolute path says where it was looked for itself", err)
 	}
 }
 
