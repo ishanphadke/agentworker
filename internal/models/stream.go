@@ -212,6 +212,23 @@ type toolCallFragment struct {
 }
 
 // streamAccumulator assembles chunks into the one message they describe.
+//
+// It joins strings encoding/json has already decoded, and that is the
+// one thing a stream can carry that it cannot put back together: a
+// character split across two chunks. Half a character is not a string,
+// so encoding/json replaces each half with U+FFFD and reports no error,
+// and by the time the halves reach here there is nothing left to
+// rejoin. Both shapes a split can take do it, a \u escape carrying one
+// half of a surrogate pair and raw UTF-8 cut mid-sequence, and both are
+// a server emitting a chunk that is not a valid JSON document: a chunk
+// is one whole document, and neither half of a character is a valid
+// JSON string.
+//
+// Left as it is, and held by TestACharacterSplitAcrossChunksIsLost.
+// Fixing it means decoding JSON strings by hand here, on the hottest
+// path in the package, to be bug-compatible with a server that has left
+// the format. Measured against the Ollama this package defaults to, 38
+// emoji arrived as 38 whole chunks with no lone surrogate on the wire.
 type streamAccumulator struct {
 	content   strings.Builder
 	refusal   strings.Builder

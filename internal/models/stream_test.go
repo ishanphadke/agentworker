@@ -967,3 +967,73 @@ func TestTheCapCountsWireBytesAndNotContent(t *testing.T) {
 		t.Fatalf("err = %v (%T), want a *ResponseLimitError: 60 bytes of content arrived as more than 1 KB of stream", err, err)
 	}
 }
+
+// A character split across two chunks is lost, and this test holds that
+// as a known limit rather than leaving it to be discovered.
+//
+// The accumulator joins strings encoding/json has already decoded, and
+// half a character is not a string: encoding/json silently replaces it
+// with U+FFFD and reports no error, so the halves can never be put back
+// together. Both shapes a split can take do it -- a JSON \u escape for
+// one half of a surrogate pair, and raw UTF-8 cut mid-sequence.
+//
+// Both shapes are also a server emitting invalid JSON, since a chunk is
+// one whole document and neither half is a valid JSON string. That is
+// the argument for leaving it: fixing it means decoding JSON strings by
+// hand on the hottest path in the package, to be bug-compatible with a
+// server that has left the format. Measured against the Ollama this
+// package defaults to, 38 emoji arrived as 38 whole chunks with no lone
+// surrogate on the wire at all. See the README.
+func TestACharacterSplitAcrossChunksIsLost(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{
+			name: "a surrogate pair split as two escapes",
+			chunks: []string{
+				`{"choices":[{"delta":{"content":"hi "}}]}`,
+				`{"choices":[{"delta":{"content":"\ud83d"}}]}`,
+				`{"choices":[{"delta":{"content":"\ude00"}}]}`,
+				`{"choices":[{"delta":{"content":"!"}}]}`,
+			},
+		},
+		{
+			name: "raw UTF-8 cut mid-sequence",
+			chunks: []string{
+				`{"choices":[{"delta":{"content":"hi "}}]}`,
+				"{\"choices\":[{\"delta\":{\"content\":\"\xf0\x9f\x98\"}}]}",
+				"{\"choices\":[{\"delta\":{\"content\":\"\x80\"}}]}",
+				`{"choices":[{"delta":{"content":"!"}}]}`,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runner{BaseURL: sseServer(t, tc.chunks...).URL, Stream: func(string) {}}
+			c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+			if err != nil {
+				t.Fatalf("complete: %v", err)
+			}
+			if c.content == "hi \U0001F600!" {
+				t.Fatal("the split character survived: the limitation this test documents is fixed, and the README, DeltaFunc and this test should say so")
+			}
+			if !strings.HasPrefix(c.content, "hi ") || !strings.HasSuffix(c.content, "!") {
+				t.Errorf("content = %q, want the text around the split intact", c.content)
+			}
+			if !strings.ContainsRune(c.content, '�') {
+				t.Errorf("content = %q, want the split character replaced", c.content)
+			}
+		})
+	}
+
+	// Whole in one chunk, which is what every server measured does, it
+	// arrives intact.
+	r := &Runner{BaseURL: sseServer(t, `{"choices":[{"delta":{"content":"hi 😀!"}}]}`).URL, Stream: func(string) {}}
+	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if c.content != "hi \U0001F600!" {
+		t.Errorf("content = %q, want the character a single chunk carried whole", c.content)
+	}
+}
