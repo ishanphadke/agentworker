@@ -62,7 +62,10 @@ const sseDone = "[DONE]"
 //
 // limit bounds the body the way readCapped bounds a whole one, counted
 // across the stream rather than per chunk: an endless stream is the same
-// unbounded allocation an endless body is, arriving more slowly.
+// unbounded allocation an endless body is, arriving more slowly. It
+// counts the bytes off the wire, which on this path are far more than
+// the content they decode to, for the reason and the measurement
+// DefaultMaxResponseBytes gives.
 //
 // A stream must end with sseDone to be an answer, and the one exception
 // is a stream that carried an error chunk: that reason is what a caller

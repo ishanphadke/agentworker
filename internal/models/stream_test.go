@@ -941,3 +941,29 @@ func TestAChunkWithNoChoiceIndexIsTheOnlyChoice(t *testing.T) {
 		t.Errorf("content = %q, want ok", c.content)
 	}
 }
+
+// The cap counts the bytes off the wire and not the content they
+// decode to, which is the decision DefaultMaxResponseBytes' doc comment
+// argues: it is the only thing that ends a server streaming for ever,
+// and an endless stream of near-empty chunks decodes to almost nothing.
+//
+// The consequence is that the same answer is bounded differently by
+// transport, and that is what the comment now says rather than what it
+// used to claim.
+func TestTheCapCountsWireBytesAndNotContent(t *testing.T) {
+	// Sixty chunks of one character each: 60 bytes of content, and far
+	// more than 1 KB of SSE around them.
+	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		for i := 0; i < 60; i++ {
+			writeChunks(w, `{"choices":[{"index":0,"delta":{"content":"x"}}]}`)
+		}
+		fmt.Fprintf(w, "data: %s\n\n", sseDone)
+	})
+	r := &Runner{BaseURL: srv.URL, MaxResponseBytes: 1024, Stream: func(string) {}}
+	_, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+
+	var limitErr *ResponseLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("err = %v (%T), want a *ResponseLimitError: 60 bytes of content arrived as more than 1 KB of stream", err, err)
+	}
+}

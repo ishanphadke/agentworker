@@ -53,13 +53,34 @@ var defaultHTTPClient = &http.Client{Timeout: DefaultRequestTimeout}
 // third-party and occasionally broken.
 //
 // The number is generous on purpose, because refusing a real answer is
-// worse than reading a large one. A chat completion is bounded by the
-// model's output limit, and even a million tokens of prose is about four
-// megabytes. The expensive shape is an embeddings batch: 256 inputs at
-// 3072 dimensions, each float printed as roughly twenty characters of
-// JSON, is about sixteen megabytes. Thirty-two clears both with room
-// left, and still turns an endless body into an error in a few seconds
-// rather than an allocation that ends the process.
+// worse than reading a large one. A chat completion read whole is
+// bounded by the model's output limit, and even a million tokens of
+// prose is about four megabytes. The expensive shape is an embeddings
+// batch: 256 inputs at 3072 dimensions, each float printed as roughly
+// twenty characters of JSON, is about sixteen megabytes. Thirty-two
+// clears both with room left, and still turns an endless body into an
+// error in a few seconds rather than an allocation that ends the
+// process.
+//
+// A streamed completion is the same answer costing far more wire, and
+// the four-megabyte figure above is not its figure. Every token is its
+// own SSE event carrying a whole JSON envelope around it: measured
+// against the Ollama this package is pointed at by default, 182
+// completion tokens carrying 855 bytes of prose arrived as 1,143 bytes
+// read whole and 38,593 read as a stream, which is about 210 bytes of
+// wire per token. Thirty-two megabytes is therefore roughly 150,000
+// streamed tokens rather than a million, still more than one completion
+// from any of these models, and the embeddings batch that actually
+// sized the number never streams.
+//
+// The count is of bytes off the wire and not of the content they decode
+// to, which is the whole point of it on this path: a stream of
+// near-empty chunks decodes to nothing and arrives for ever, and the
+// wire counter is the only thing that ends it. Counting decoded content
+// instead would make the two transports agree about which answers are
+// too large, which is the argument for it, and would leave an endless
+// stream with no bound at all, which is the argument that wins. See
+// readStream.
 const DefaultMaxResponseBytes = 32 << 20
 
 // ResponseLimitError reports a response body over the client's limit. It
