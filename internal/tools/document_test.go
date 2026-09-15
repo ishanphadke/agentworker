@@ -132,7 +132,7 @@ func TestDocumentExtractLeavesLineEndingsAlone(t *testing.T) {
 // gating the relative form silently misses the absolute one.
 func TestDocumentExtractSurfaceNamesTheFile(t *testing.T) {
 	root, _ := documentRoot(t)
-	surface := DocumentExtractTool(root).Surface
+	surface := DocumentExtractTool(root).SurfaceOrRefuse
 
 	for _, tc := range []struct{ path, want string }{
 		{"contract.md", "contract.md"},
@@ -142,7 +142,12 @@ func TestDocumentExtractSurfaceNamesTheFile(t *testing.T) {
 		{"notes/plain.txt", "notes/plain.txt"},
 		{"", ""},
 	} {
-		if got := surface(map[string]any{"document": tc.path}); got != tc.want {
+		got, err := surface(map[string]any{"document": tc.path})
+		if err != nil {
+			t.Errorf("Surface(%q) refused: %v, want %q", tc.path, err, tc.want)
+			continue
+		}
+		if got != tc.want {
 			t.Errorf("Surface(%q) = %q, want %q", tc.path, got, tc.want)
 		}
 	}
@@ -155,7 +160,7 @@ func TestDocumentExtractSurfaceNamesTheFile(t *testing.T) {
 // as the absolute file it really names, which no such rule matches.
 func TestDocumentExtractSurfaceNeverHidesAnEscape(t *testing.T) {
 	root, outside := documentRoot(t)
-	surface := DocumentExtractTool(root).Surface
+	surface := DocumentExtractTool(root).SurfaceOrRefuse
 
 	for _, path := range []string{
 		"../elsewhere/stolen.md",
@@ -164,7 +169,11 @@ func TestDocumentExtractSurfaceNeverHidesAnEscape(t *testing.T) {
 		filepath.Join(outside, "stolen.md"),
 		"/etc/shadow",
 	} {
-		got := surface(map[string]any{"document": path})
+		got, err := surface(map[string]any{"document": path})
+		if err != nil {
+			t.Errorf("Surface(%q) refused: %v, want the absolute path it really names", path, err)
+			continue
+		}
 		if strings.Contains(got, "..") {
 			t.Errorf("Surface(%q) = %q, and a surface carrying \"..\" is one a scoped rule can be walked past", path, got)
 		}
@@ -226,10 +235,13 @@ func TestDocumentExtractRefusesASymlinkInsideTheRoot(t *testing.T) {
 		t.Fatalf("Symlink: %v", err)
 	}
 
-	// The surface an operator would have approved names the link, so
-	// reading through it is exactly the surface lying about the file.
-	if got := DocumentExtractTool(root).Surface(map[string]any{"document": "contracts/private.md"}); got != "contracts/private.md" {
-		t.Fatalf("Surface = %q, want the path as asked", got)
+	// A surface naming the link is one an operator would approve for a
+	// read of some other file, and os.Root will not look through an
+	// absolute link to confirm the name below it, so there is no surface
+	// here at all: the call is refused before anyone is asked, and the
+	// refusal names the link rather than os.Root's view of it.
+	if got, err := DocumentExtractTool(root).SurfaceOrRefuse(map[string]any{"document": "contracts/private.md"}); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("Surface = %q, %v; want a refusal naming the link", got, err)
 	}
 	text, err := extract(t, root, "contracts/private.md")
 	if err == nil {
@@ -341,8 +353,8 @@ func TestDocumentExtractWithNoRootReadsNothing(t *testing.T) {
 			t.Errorf("extract(%q) with no root succeeded with %q, want a refusal", path, text)
 		}
 	}
-	if got := DocumentExtractTool("").Surface(map[string]any{"document": "contract.md"}); got != "contract.md" {
-		t.Errorf("Surface = %q: an unrooted tool still has to name what was asked for", got)
+	if got, err := DocumentExtractTool("").SurfaceOrRefuse(map[string]any{"document": "contract.md"}); err != nil || got != "contract.md" {
+		t.Errorf("Surface = %q, %v: an unrooted tool still has to name what was asked for", got, err)
 	}
 }
 
@@ -831,8 +843,8 @@ func TestDocumentExtractReturnsNoOutsideBytesThroughAnyHardLink(t *testing.T) {
 // No bytes cross, because os.Root cannot traverse a directory it cannot
 // open for reading either, so the read fails where the surface did. That
 // is the property worth pinning, since it holds whatever the surface says.
-// The recorded verdict is the caller's spelling and reads allow, which is
-// tracked separately rather than asserted here.
+// What the surface says, and what the trace records, is the next test
+// but one's to assert.
 func TestDocumentExtractReturnsNoBytesWhenItCannotNameTheFile(t *testing.T) {
 	const secret = "the private one"
 	ctx := threadContext(t, "docs-unlistable")
@@ -885,5 +897,238 @@ func TestDocumentExtractRefusalsNameTheStoredSpelling(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), asked) {
 		t.Errorf("error is %q, and it repeats the caller's spelling %q", err, asked)
+	}
+}
+
+// The check-to-open guard compares the file the checks passed with the
+// file the open returned, so a swap between the two is refused rather
+// than read under the approved name. The swap is made deterministic
+// here: the approved FileInfo is taken, another file is renamed over the
+// name, and readApproved is handed both. That is exactly what the guard
+// sees when a swap lands in the window, without a loop that has to lose
+// the race to prove anything (agentworker-g42).
+func TestDocumentExtractRefusesAFileSwappedBetweenTheCheckAndTheOpen(t *testing.T) {
+	root, _ := documentRoot(t)
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer dir.Close()
+
+	approved, err := dir.Lstat("contract.md")
+	if err != nil {
+		t.Fatalf("Lstat: %v", err)
+	}
+	writeDoc(t, filepath.Join(root, "other.md"), "the other one\n")
+	if err := os.Rename(filepath.Join(root, "other.md"), filepath.Join(root, "contract.md")); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+
+	text, err := readApproved(dir, "contract.md", approved)
+	if err == nil {
+		t.Fatalf("readApproved read %q from a file swapped in after the check, want a refusal", text)
+	}
+	if !strings.Contains(err.Error(), "changed between the check and the open") {
+		t.Errorf("error is %q, want one saying the file changed between the check and the open", err)
+	}
+
+	// The guard refuses the swap, not the file: checked again as it now
+	// stands, the same name reads.
+	current, err := dir.Lstat("contract.md")
+	if err != nil {
+		t.Fatalf("Lstat after the swap: %v", err)
+	}
+	text, err = readApproved(dir, "contract.md", current)
+	if err != nil {
+		t.Fatalf("readApproved with the current file's own info: %v", err)
+	}
+	if !strings.Contains(text, "the other one") {
+		t.Errorf("readApproved = %q, want the file now under the name", text)
+	}
+}
+
+// The guard has to be wired where readDocument opens the file, not only
+// correct in readApproved: a fresh stat at the call site would hand
+// readApproved the swapped file as its own approval, and the previous
+// test, which calls readApproved directly, would never know. This one
+// drives the real read through the handler and lands the swap in the
+// window itself, through beforeDocumentOpen, so the refusal has to come
+// from the wiring readDocument actually has (agentworker-g42).
+func TestDocumentExtractRefusesASwapLandedInItsOwnWindow(t *testing.T) {
+	root, _ := documentRoot(t)
+	writeDoc(t, filepath.Join(root, "other.md"), "the other one\n")
+	swapped := false
+	beforeDocumentOpen = func() {
+		if err := os.Rename(filepath.Join(root, "other.md"), filepath.Join(root, "contract.md")); err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+		swapped = true
+	}
+	t.Cleanup(func() { beforeDocumentOpen = nil })
+
+	text, err := extract(t, root, "contract.md")
+	if !swapped {
+		t.Fatal("the swap never landed, so this proved nothing about the window")
+	}
+	if err == nil {
+		t.Fatalf("extract read %q from a file swapped in between its checks and its open, want a refusal", text)
+	}
+	if !strings.Contains(err.Error(), "changed between the check and the open") {
+		t.Errorf("error is %q, want one saying the file changed between the check and the open", err)
+	}
+}
+
+// A directory the process may traverse but not list is the one shape
+// that defeats canonicalization, and the answer is to refuse rather than
+// guess (agentworker-lds): canonicalName cannot list the parent, says
+// which one, and readDocument refuses before anything is opened. The
+// refusal naming the component is what tells this property apart from
+// os.Root failing on its own further down. On this host os.Root also
+// will not traverse a 0111 directory, so without the guard the read
+// fails anyway, and a message saying only "permission denied" is that
+// accident rather than this code holding anything.
+//
+// This drives the handler directly, past the surface's own refusal of
+// the same name, because the handler is the integrity boundary and has
+// to hold on its own. The dispatch path is the next test's.
+func TestDocumentExtractRefusesANameItCannotConfirm(t *testing.T) {
+	const (
+		secret = "the private one"
+		real   = "secrets/private.md"
+	)
+	root, _ := documentRoot(t)
+	secrets := filepath.Join(root, "secrets")
+	// A recased spelling names the file only where the volume folds
+	// case, and that is asked before the mode changes, since asking
+	// needs the directory open.
+	spellings := []string{real}
+	for _, recased := range []string{"Secrets/private.md", "SECRETS/private.md"} {
+		if sameFileUnderAnotherName(t, root, real, recased) {
+			spellings = append(spellings, recased)
+		}
+	}
+	if err := os.Chmod(secrets, 0o111); err != nil {
+		t.Skipf("this volume will not drop read permission: %v", err)
+	}
+	t.Cleanup(func() { os.Chmod(secrets, 0o755) })
+	if _, err := os.ReadDir(secrets); err == nil {
+		t.Skip("this volume lists a directory with no read bit, so there is nothing to prove here")
+	}
+
+	for _, spelling := range spellings {
+		text, err := extract(t, root, spelling)
+		if err == nil {
+			t.Errorf("extract(%q) succeeded with %q, want a refusal", spelling, text)
+			continue
+		}
+		if !strings.Contains(err.Error(), "cannot list secrets") {
+			t.Errorf("extract(%q) failed with %q, want it to say the directory could not be listed: a refusal has to name what the filesystem would not confirm rather than fall back to the spelling asked for", spelling, err)
+		}
+		if strings.Contains(text, secret) {
+			t.Errorf("extract(%q) handed back the denied file's text %q", spelling, text)
+		}
+	}
+}
+
+// A directory that lists but will not traverse (0444) leaves the same
+// lookup without an answer the other way round: the exact spelling is
+// confirmed from the listing alone, and any other needs a stat the
+// directory refuses, so it can say neither which file it is nor that it
+// is absent. That is an error, not an absence, because an absence would
+// let the surface report the spelling asked for. The read refuses it
+// either way, one check earlier, when checkNoSymlink cannot resolve the
+// path, so this is pinned on documentCanonical directly.
+func TestDocumentCanonicalDoesNotGuessWhenItCannotCheckAnEntry(t *testing.T) {
+	root, _ := documentRoot(t)
+	secrets := filepath.Join(root, "secrets")
+	if err := os.Chmod(secrets, 0o444); err != nil {
+		t.Skipf("this volume will not drop search permission: %v", err)
+	}
+	t.Cleanup(func() { os.Chmod(secrets, 0o755) })
+	if _, err := os.Lstat(filepath.Join(secrets, "private.md")); err == nil {
+		t.Skip("this volume traverses a directory with no search bit, so there is nothing to prove here")
+	}
+
+	if got, err := documentCanonical(root, "secrets/private.md"); err != nil || got != "secrets/private.md" {
+		t.Errorf("documentCanonical(exact spelling) = %q, %v; want the listing alone to confirm it", got, err)
+	}
+	for _, spelling := range []string{"secrets/Private.md", "secrets/absent.md"} {
+		got, err := documentCanonical(root, spelling)
+		if err == nil {
+			t.Errorf("documentCanonical(%q) = %q with no error, want a refusal to guess: the entry could not be checked, and that is not the same as absent", spelling, got)
+			continue
+		}
+		if !strings.Contains(err.Error(), "cannot check "+spelling) {
+			t.Errorf("documentCanonical(%q) failed with %q, want it to name the entry it could not check", spelling, err)
+		}
+	}
+}
+
+// The other half of agentworker-lds: a name the filesystem will not
+// confirm is refused before internal/permissions sees it, and the trace
+// says so. With secrets/ traversable but not listable (mode 0111) no
+// spelling of the file has a surface, the exact one included, since a
+// name is confirmed by listing its directory. Dispatch then reaches no
+// verdict, and the span it records is a deny with no rule and no
+// surface: not the allow document_extract(*) would give a recased
+// spelling, not the deny document_extract(secrets/*) would give the
+// exact one, and not the caller's spelling as the string matched,
+// because nothing was matched against anything. The refusal itself
+// names the directory that could not be listed.
+func TestDocumentExtractDispatchRefusesANameItCannotConfirmBeforeAnyVerdict(t *testing.T) {
+	const (
+		secret = "the private one"
+		real   = "secrets/private.md"
+	)
+	ctx := threadContext(t, "docs-unconfirmed")
+	root, _ := documentRoot(t)
+	secrets := filepath.Join(root, "secrets")
+	spellings := []string{real}
+	for _, recased := range []string{"Secrets/private.md", "SECRETS/private.md"} {
+		if sameFileUnderAnotherName(t, root, real, recased) {
+			spellings = append(spellings, recased)
+		}
+	}
+	if err := os.Chmod(secrets, 0o111); err != nil {
+		t.Skipf("this volume will not drop read permission: %v", err)
+	}
+	t.Cleanup(func() { os.Chmod(secrets, 0o755) })
+	if _, err := os.ReadDir(secrets); err == nil {
+		t.Skip("this volume lists a directory with no read bit, so there is nothing to prove here")
+	}
+
+	tr, rec := documentRunner(t, root,
+		[]string{"document_extract(secrets/*)"},
+		[]string{"document_extract(*)"})
+
+	for _, spelling := range spellings {
+		writes, ask, err := dispatchDocument(t, ctx, tr, spelling)
+		if text, _ := writes[channelDocumentText].(string); strings.Contains(text, secret) {
+			t.Errorf("Dispatch(%q) handed back the denied file's text %q", spelling, text)
+		}
+		var denied *DeniedError
+		if !errors.As(err, &denied) {
+			t.Errorf("Dispatch(%q) = writes %v, ask %v, err %v; want a *DeniedError: the name cannot be confirmed, so the call is refused before any rule sees it", spelling, writes, ask, err)
+			continue
+		}
+		if denied.Rule != nil {
+			t.Errorf("Dispatch(%q) was denied by rule %q, want no rule: no surface was built, so no rule was matched", spelling, denied.Rule)
+		}
+		if !strings.Contains(denied.Reason, "cannot list secrets") {
+			t.Errorf("Dispatch(%q) was denied for %q, want a reason naming the directory it could not list", spelling, denied.Reason)
+		}
+	}
+
+	spans := rec.all()
+	if len(spans) != len(spellings) {
+		t.Fatalf("recorded %d spans for %d calls, want one per call: a refused call is still traced", len(spans), len(spellings))
+	}
+	for _, span := range spans {
+		if span.Tool != "document_extract" || span.Verdict != permissions.VerdictDeny || span.Rule != nil {
+			t.Errorf("recorded span tool=%q verdict=%v rule=%v, want a document_extract deny with no rule: the trace must not claim a verdict that was not reached", span.Tool, span.Verdict, span.Rule)
+		}
+		if span.Surface != "" {
+			t.Errorf("recorded span surface=%q, want none: permissions.Evaluate matched nothing, and a surface on the span says it did", span.Surface)
+		}
 	}
 }
