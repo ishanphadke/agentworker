@@ -87,12 +87,17 @@ func buildRequest(model string, messages []Message, schema map[string]any) chatR
 // The instruction comes last so a channel's contents cannot trail it with
 // instructions of their own. A node that declares no inputs sends the
 // prompt alone, exactly as before.
-func initialMessages(prompt string, inputs map[string]any) []Message {
-	if len(inputs) == 0 {
+//
+// values arrives already rendered, from renderInputs, rather than as the
+// map it came from. Rendering is where the size limit is enforced and
+// enforcing it means being able to fail, and this stays a builder that
+// cannot: a request either gets built or was never going to be.
+func initialMessages(prompt, values string) []Message {
+	if values == "" {
 		return []Message{{Role: "user", Content: prompt}}
 	}
 	return []Message{
-		{Role: "user", Content: renderInputs(inputs)},
+		{Role: "user", Content: values},
 		{Role: "user", Content: prompt},
 	}
 }

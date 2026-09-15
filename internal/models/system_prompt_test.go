@@ -238,7 +238,11 @@ func TestAFailedPromptReadFailsTheNode(t *testing.T) {
 }
 
 func TestWithSystemPromptLeavesTheUserTurnsAlone(t *testing.T) {
-	base := initialMessages("do the thing", map[string]any{"doc": "text"})
+	values, err := renderInputs(map[string]any{"doc": "text"}, DefaultMaxInputChars)
+	if err != nil {
+		t.Fatalf("renderInputs: %v", err)
+	}
+	base := initialMessages("do the thing", values)
 
 	withNone := withSystemPrompt("", base)
 	if len(withNone) != len(base) {

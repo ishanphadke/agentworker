@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -26,6 +28,10 @@ const DefaultBaseURL = "http://localhost:11434/v1"
 // loop when RepairAttempts is unset.
 const DefaultRepairAttempts = 2
 
+// chatPath is the one endpoint a chat completion is sent to, under
+// whatever base URL a client was given.
+const chatPath = "/chat/completions"
+
 // DefaultRequestTimeout bounds one round trip when HTTPClient is unset.
 // http.DefaultClient has none, and nothing else on the model path carries a
 // clock: a node's retry ceiling counts failures rather than seconds, and
@@ -40,6 +46,208 @@ const DefaultRequestTimeout = 5 * time.Minute
 // defaultHTTPClient is shared, matching http.DefaultClient's own reuse of
 // one connection pool across callers.
 var defaultHTTPClient = &http.Client{Timeout: DefaultRequestTimeout}
+
+// DefaultMaxResponseBytes bounds one response body when MaxResponseBytes
+// is unset. Without it the server decides how much memory this process
+// uses, and a model server is exactly the kind of thing that is remote,
+// third-party and occasionally broken.
+//
+// The number is generous on purpose, because refusing a real answer is
+// worse than reading a large one. A chat completion is bounded by the
+// model's output limit, and even a million tokens of prose is about four
+// megabytes. The expensive shape is an embeddings batch: 256 inputs at
+// 3072 dimensions, each float printed as roughly twenty characters of
+// JSON, is about sixteen megabytes. Thirty-two clears both with room
+// left, and still turns an endless body into an error in a few seconds
+// rather than an allocation that ends the process.
+const DefaultMaxResponseBytes = 32 << 20
+
+// ResponseLimitError reports a response body over the client's limit. It
+// names the path rather than the whole URL, which keeps a base URL out of
+// an error for the reasons scrubURL gives.
+//
+// Nothing partial comes back with it. A truncated body would parse as
+// malformed JSON, and malformed JSON is what repair.go re-prompts for, so
+// half an answer would spend the node's repair attempts on a defect no
+// re-prompt can fix. resolve returns a protocol-level error straight
+// through instead, which is what this is.
+type ResponseLimitError struct {
+	Path  string
+	Limit int64
+}
+
+func (e *ResponseLimitError) Error() string {
+	return fmt.Sprintf("the response from %s is over the %d byte limit", e.Path, e.Limit)
+}
+
+// readCapped reads a response body, refusing one larger than limit.
+//
+// It reads one byte past the limit so that a body exactly at the limit is
+// accepted and the byte after it is what proves there was more, which is
+// the only way to tell a full read from a truncated one.
+func readCapped(body io.Reader, limit int64, path string) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, &ResponseLimitError{Path: path, Limit: limit}
+	}
+	return b, nil
+}
+
+// APIKeyEnv is the environment variable CredentialFromEnv reads. Three
+// other places could have held the key and none of them should, which is
+// worth stating once.
+//
+// Not the definition: a graph is meant to be shared, and a shared graph
+// carrying a key is a leaked key. The same rule already keeps
+// --memory-dir and --model-url out of the YAML (cmd/agentworker/README.md).
+//
+// Not models.yaml: "agentworker init" writes that file 0600 and then
+// refuses to clobber it, so a rotated key is a hand edit whichever file
+// holds it, and both "agent run" and "agent validate" parse it with a
+// YAML decoder that quotes the offending source line back at the user on
+// a syntax error. A file whose parse failure prints its own contents is
+// not a place to keep a secret.
+//
+// Not a flag: an argument sits in the process table for the length of the
+// run and in the shell history afterwards.
+//
+// The environment is what is left, and it is the convention every other
+// client for these endpoints already follows.
+const APIKeyEnv = "AGENTWORKER_MODEL_API_KEY"
+
+// credentialPlaceholder stands in for a secret everywhere a Credential is
+// rendered. It is deliberately not the empty string: a redaction that
+// looks like an absent value would report an unset credential and a set
+// one identically, and telling those two apart is most of what a person
+// reads a debug line for.
+const credentialPlaceholder = "[redacted]"
+
+// urlRedacted stands in for a query value in a redacted URL. It is not
+// credentialPlaceholder because a query string is percent-encoded on the
+// way out, and brackets come back as %5B and %5D.
+const urlRedacted = "redacted"
+
+// Credential is the secret a client sends as its Authorization header.
+//
+// It is a named type rather than a string so it cannot be printed by
+// accident. String, GoString, MarshalText and MarshalJSON all report
+// credentialPlaceholder, which covers fmt's %v, %s and %#v, every text
+// encoder, and encoding/json, and covers them whether the credential is
+// printed on its own or reached as a field of a Runner somebody dumped
+// into a debug line.
+//
+// The zero value is no credential, and a client holding one sends no
+// Authorization header at all. That is the unauthenticated local server
+// DefaultBaseURL points at, and it is what every caller gets until one
+// asks for something else.
+//
+// Nothing in this package reads the environment on its own. Whoever
+// chooses the endpoint chooses the credential that travels to it, in one
+// place, because splitting those two decisions across two layers is how a
+// cloud key ends up in a local server's access log. cmd/agentworker is
+// that place and CredentialFromEnv is the one line it needs.
+type Credential struct {
+	secret string
+}
+
+// NewCredential wraps a secret. An empty secret is no credential.
+func NewCredential(secret string) Credential {
+	return Credential{secret: secret}
+}
+
+// CredentialFromEnv reads APIKeyEnv. Unset, or set to empty, is no
+// credential.
+func CredentialFromEnv() Credential {
+	return Credential{secret: os.Getenv(APIKeyEnv)}
+}
+
+// Set reports whether there is a secret to send.
+func (c Credential) Set() bool { return c.secret != "" }
+
+// String reports the placeholder, never the secret. fmt reaches this for
+// %v and %s at any depth, so a Runner printed whole is covered too.
+func (c Credential) String() string {
+	if c.secret == "" {
+		return ""
+	}
+	return credentialPlaceholder
+}
+
+// GoString covers %#v, which fmt answers from the struct's fields rather
+// than from String.
+func (c Credential) GoString() string {
+	if c.secret == "" {
+		return "models.Credential{}"
+	}
+	return "models.Credential{" + credentialPlaceholder + "}"
+}
+
+// MarshalText covers encoding.TextMarshaler, which encoding/json, the
+// YAML encoders and anything else that writes a value as text reach for.
+// There is no MarshalJSON beside it because json already falls through to
+// this one and would produce the same string twice over.
+func (c Credential) MarshalText() ([]byte, error) {
+	return []byte(c.String()), nil
+}
+
+// authorize adds the Authorization header, and adds nothing when there is
+// no credential: an unauthenticated local server still gets exactly the
+// request this package sent before credentials existed.
+//
+// Bearer is the only scheme offered, because the package speaks one
+// protocol and that protocol's scheme is Bearer (README.md). A provider
+// wanting its key in a header of another name is a provider that has left
+// the one protocol, and it belongs in the escape hatch that design rule
+// names rather than in a knob here.
+func (c Credential) authorize(req *http.Request) {
+	if c.secret == "" {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secret)
+}
+
+// scrubURL redacts the query string of the URL a transport failure names.
+//
+// http.Client builds a *url.Error around the request URL and strips the
+// userinfo password out of it, which is the only secret the standard
+// library knows to look for. A key handed to this package as a query
+// parameter on BaseURL, which some endpoints accept, would travel into
+// the error text intact and from there into "agent run"'s stderr. It is
+// not how this package wants a key supplied, and redacting it costs one
+// pass over an error nobody reads for its query string anyway.
+func scrubURL(err error) error {
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		uerr.URL = redactURL(uerr.URL)
+	}
+	return err
+}
+
+// redactURL replaces every query value in raw with the placeholder,
+// keeping the parameter names so the shape of the request is still
+// readable, and masks a userinfo password the same way url.URL.Redacted
+// does. A URL with no query is returned unchanged.
+func redactURL(raw string) string {
+	i := strings.IndexByte(raw, '?')
+	if i < 0 {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		// Unparseable and carrying a query: keep the part that cannot
+		// hold a parameter and drop the rest rather than guess.
+		return raw[:i] + "?" + urlRedacted
+	}
+	q := u.Query()
+	for name := range q {
+		q[name] = []string{urlRedacted}
+	}
+	u.RawQuery = q.Encode()
+	return u.Redacted()
+}
 
 // Runner is the engine.Runner backend for KindModel nodes. A model node
 // holds no tools, so it needs no permission check (see graph.go's
@@ -92,6 +300,21 @@ type Runner struct {
 	// Aliases maps the names definitions use to the models this machine
 	// runs, per Aliases. Nil sends every name as written.
 	Aliases Aliases
+
+	// APIKey is the credential this client sends as its Authorization
+	// header. The zero value sends no header, which is the
+	// unauthenticated local endpoint. See Credential.
+	APIKey Credential
+
+	// MaxResponseBytes bounds one response body. Unset (<= 0) defaults to
+	// DefaultMaxResponseBytes. A body over it fails with a
+	// *ResponseLimitError and no repair attempt is spent on it.
+	MaxResponseBytes int64
+
+	// MaxInputChars bounds the values message a node's inputs render to,
+	// in characters. Unset (<= 0) defaults to DefaultMaxInputChars. See
+	// inputs.go.
+	MaxInputChars int
 }
 
 var (
@@ -133,6 +356,20 @@ func (r *Runner) httpClient() *http.Client {
 		return defaultHTTPClient
 	}
 	return r.HTTPClient
+}
+
+func (r *Runner) maxResponseBytes() int64 {
+	if r.MaxResponseBytes <= 0 {
+		return DefaultMaxResponseBytes
+	}
+	return r.MaxResponseBytes
+}
+
+func (r *Runner) maxInputChars() int {
+	if r.MaxInputChars <= 0 {
+		return DefaultMaxInputChars
+	}
+	return r.MaxInputChars
 }
 
 func (r *Runner) repairAttempts() int {
@@ -187,12 +424,20 @@ func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engi
 		return engine.Result{}, fmt.Errorf("models: %w", err)
 	}
 
+	// Before the prompt read, because a node whose values will not fit
+	// has no request to make and should not leave a span saying it read
+	// installation-wide instructions on the way to not making one.
+	values, err := renderInputs(inputs, r.maxInputChars())
+	if err != nil {
+		return engine.Result{}, fmt.Errorf("models: node %q: %w", n.ID, err)
+	}
+
 	system, err := r.systemPrompt(ctx)
 	if err != nil {
 		return engine.Result{}, fmt.Errorf("models: node %q: %w", n.ID, err)
 	}
 
-	messages := withSystemPrompt(system, initialMessages(n.Model.Prompt, inputs))
+	messages := withSystemPrompt(system, initialMessages(n.Model.Prompt, values))
 	model, _ := r.Aliases.Resolve(n.Model.Model)
 	writes, route, err := resolve(ctx, r.send, model, schema, n.Model.Outputs, routeProp, n.Routes, messages, r.repairAttempts())
 	if err != nil {
@@ -303,20 +548,21 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 		return completion{}, fmt.Errorf("encoding request: %w", err)
 	}
 
-	url := strings.TrimRight(r.baseURL(), "/") + "/chat/completions"
+	url := strings.TrimRight(r.baseURL(), "/") + chatPath
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return completion{}, fmt.Errorf("building request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	r.APIKey.authorize(httpReq)
 
 	resp, err := r.httpClient().Do(httpReq)
 	if err != nil {
-		return completion{}, fmt.Errorf("sending request: %w", err)
+		return completion{}, fmt.Errorf("sending request: %w", scrubURL(err))
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readCapped(resp.Body, r.maxResponseBytes(), chatPath)
 	if err != nil {
 		return completion{}, fmt.Errorf("reading response: %w", err)
 	}

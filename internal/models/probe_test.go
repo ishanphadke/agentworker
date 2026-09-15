@@ -3,9 +3,12 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -283,5 +286,148 @@ func TestOllamaRoot(t *testing.T) {
 		if got := OllamaRoot(in); got != want {
 			t.Errorf("OllamaRoot(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// TestProberSendsTheCredentialOnEveryRequest covers the third client. The
+// probe is what "agentworker init" runs, so an endpoint it cannot
+// authenticate to is an endpoint init reports as capable of nothing.
+//
+// Every request is checked rather than the last one, because the probe
+// makes five per model across two paths (chat and embeddings) and a
+// credential attached to one of them is a probe that still fails.
+func TestProberSendsTheCredentialOnEveryRequest(t *testing.T) {
+	var mu sync.Mutex
+	var seen []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.URL.Path+" "+r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/chat/completions":
+			// A refusal on both chat paths is what sends the probe on to
+			// the embeddings request, so all three paths get exercised.
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":{"message":"chat unsupported","type":"api_error"}}`))
+		case "/embeddings":
+			w.Write([]byte(`{"model":"probe","data":[{"index":0,"embedding":[0.1,0.2]}]}`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	p := &Prober{BaseURL: srv.URL, APIKey: NewCredential(testSecret)}
+	if _, err := p.Probe(context.Background(), "probe"); err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("the probe made no requests")
+	}
+	paths := map[string]bool{}
+	for _, s := range seen {
+		path, auth, _ := strings.Cut(s, " ")
+		paths[path] = true
+		if auth != "Bearer "+testSecret {
+			t.Errorf("%s carried Authorization %q, want the bearer token", path, auth)
+		}
+	}
+	if !paths["/chat/completions"] || !paths["/embeddings"] {
+		t.Errorf("the probe reached %v, want both the chat and the embeddings path", paths)
+	}
+}
+
+// TestProberSendsNoAuthorizationHeaderWithoutACredential keeps init's
+// ordinary local run on the request it already made.
+func TestProberSendsNoAuthorizationHeaderWithoutACredential(t *testing.T) {
+	var mu sync.Mutex
+	authed := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if len(r.Header.Values("Authorization")) != 0 {
+			authed++
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"choices":[{"message":{"content":"{\"route\":\"billing\"}"}}]}`))
+	}))
+	defer srv.Close()
+
+	p := &Prober{BaseURL: srv.URL}
+	if _, err := p.Probe(context.Background(), "probe"); err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if authed != 0 {
+		t.Errorf("%d requests carried an Authorization header, want none", authed)
+	}
+}
+
+// TestListOllamaRedactsTheURLQuery covers the one error in this file that
+// interpolates the base URL rather than letting http.Client build it.
+func TestListOllamaRedactsTheURLQuery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	_, err := ListOllama(context.Background(), srv.Client(), srv.URL+"/v1?api-key="+testSecret)
+	if err == nil {
+		t.Fatal("ListOllama succeeded against a 404, want it to fail")
+	}
+	if strings.Contains(err.Error(), testSecret) {
+		t.Errorf("error carries the key from the URL query: %v", err)
+	}
+}
+
+// The probe holds a tighter bound than the general one, because every
+// answer it reads is a fixed short shape. Over it the probe errors rather
+// than truncating: a truncated body would decode as a malformed envelope
+// and be reported as a model that answered badly, which is a verdict
+// about the model that nothing measured.
+func TestProbeRefusesAnOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"choices":[{"message":{"content":"%s"}}]}`, strings.Repeat("x", probeResponseLimit))
+	}))
+	defer srv.Close()
+
+	p := &Prober{BaseURL: srv.URL}
+	if _, err := p.Probe(context.Background(), "probe"); err == nil {
+		t.Fatal("Probe succeeded on a response over the limit, want it to fail")
+	} else {
+		var limitErr *ResponseLimitError
+		if !errors.As(err, &limitErr) {
+			t.Fatalf("err = %v (%T), want a *ResponseLimitError", err, err)
+		}
+		if limitErr.Limit != probeResponseLimit {
+			t.Errorf("ResponseLimitError.Limit = %d, want %d", limitErr.Limit, probeResponseLimit)
+		}
+	}
+}
+
+// ListOllama reads the same bound. It used to decode through a limited
+// reader, which reported an over-long list as a server that is not Ollama
+// rather than as a list too big to read.
+func TestListOllamaRefusesAnOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"models":[{"name":"%s"}]}`, strings.Repeat("m", probeResponseLimit))
+	}))
+	defer srv.Close()
+
+	_, err := ListOllama(context.Background(), srv.Client(), srv.URL)
+	var limitErr *ResponseLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("err = %v (%T), want a *ResponseLimitError", err, err)
+	}
+	if limitErr.Path != tagsPath {
+		t.Errorf("ResponseLimitError.Path = %q, want %q", limitErr.Path, tagsPath)
 	}
 }
