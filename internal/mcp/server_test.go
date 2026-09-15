@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"github.com/ishanphadke/agentworker/internal/memory"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/tools"
 )
 
 const group = "notes"
@@ -320,6 +322,82 @@ func TestMemoryServerDenialNamesARuleThatMatchesExactly(t *testing.T) {
 	}
 	if !permissions.Match(rule.Pattern, "star*here") || permissions.Match(rule.Pattern, "starXhere") {
 		t.Errorf("the named rule matches star*here %v and starXhere %v, want exactly the first", permissions.Match(rule.Pattern, "star*here"), permissions.Match(rule.Pattern, "starXhere"))
+	}
+}
+
+// A call whose surface is empty has no rule that names exactly it: the
+// exact pattern for an empty surface is no pattern, so the rule renders
+// bare, and a bare allow allows every call to the tool. The denial used
+// to print exactly that, so load_memory({}) under no rules told the
+// operator to add allow: [load_memory], which opens every group, and
+// read_memory({"group":"g"}) to add allow: [read_memory], which opens
+// every query. An empty surface now gets a remedy naming the argument the
+// call left out, and no rule at all. The span is still the abandoned ask
+// it was, so the advisor sees the question.
+func TestMemoryServerDenialNamesTheMissingArgumentWhenTheSurfaceIsEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+		arg  string
+	}{
+		{"load_memory", map[string]any{}, "group"},
+		{"read_memory", map[string]any{"group": group}, "query"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			store := openStore(t)
+			s := serve(t, store, permissions.RuleSet{}, nil)
+
+			res := s.call(t, tc.tool, tc.args)
+			if !res.IsError {
+				t.Fatalf("a call with an empty surface ran under no rules: %s", resultText(res))
+			}
+			text := resultText(res)
+			if strings.Contains(text, "allow:") {
+				t.Errorf("the denial prints a rule for an empty surface, and the only rule that names it is bare:\n%s", text)
+			}
+			for _, want := range []string{"empty", fmt.Sprintf("%q", tc.arg)} {
+				if !strings.Contains(text, want) {
+					t.Errorf("the denial does not say %s:\n%s", want, text)
+				}
+			}
+			spans := s.rec.all()
+			if len(spans) != 1 || spans[0].Verdict != permissions.VerdictAsk || !spans[0].Abandoned || spans[0].Surface != "" {
+				t.Errorf("spans = %+v, want one abandoned ask on the empty surface", spans)
+			}
+		})
+	}
+}
+
+// The remedy names the argument each memory tool's Surface reads, which
+// is the memory package's choice and not this one's, so the table here is
+// pinned to those Surface functions: the named argument alone makes the
+// surface, its absence leaves the surface empty, and update_memory is
+// not in the table because its surface is never empty.
+func TestEmptySurfaceRemedyNamesTheArgumentEachSurfaceReads(t *testing.T) {
+	byName := map[string]tools.Tool{}
+	for _, tool := range []tools.Tool{memory.LoadMemoryTool(nil), memory.ReadMemoryTool(nil), memory.UpdateMemoryTool(nil, nil)} {
+		byName[tool.Name] = tool
+	}
+	for name, arg := range surfaceArg {
+		tool, ok := byName[name]
+		if !ok {
+			t.Errorf("surfaceArg names %q, which the server does not serve", name)
+			continue
+		}
+		if got := tool.Surface(map[string]any{arg: "x"}); got != "x" {
+			t.Errorf("%s's surface with only %q = %q, want the argument's value", name, arg, got)
+		}
+		if got := tool.Surface(map[string]any{}); got != "" {
+			t.Errorf("%s's surface with no arguments = %q, want empty, or the remedy never applies", name, got)
+		}
+	}
+	for name, tool := range byName {
+		if _, ok := surfaceArg[name]; ok {
+			continue
+		}
+		if got := tool.Surface(map[string]any{}); got == "" {
+			t.Errorf("%s's surface with no arguments is empty and surfaceArg has no argument to name for it", name)
+		}
 	}
 }
 

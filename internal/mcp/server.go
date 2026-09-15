@@ -200,13 +200,8 @@ func (s *MemoryServer) dispatch(ctx context.Context, ss *sdk.ServerSession, call
 	asked := time.Now()
 
 	if !elicits(ss) {
-		// The rule named is the one that matches exactly this surface,
-		// with the grammar's metacharacters escaped, so what the
-		// operator pastes into the file allows this call and not a
-		// wildcard of it.
-		rule := permissions.Rule{Tool: ask.Tool, Pattern: ExactPattern(ask.Surface)}
 		return nil, s.abandon(ctx, *ask, asked,
-			fmt.Sprintf("%s, and this client does not support elicitation, so nobody can be asked: add allow: [%s] to permissions.yaml to allow it", askReason(*ask), rule))
+			fmt.Sprintf("%s, and this client does not support elicitation, so nobody can be asked: %s", askReason(*ask), remedy(*ask)))
 	}
 
 	elicitCtx, cancel := context.WithTimeout(ctx, AskExpiry)
@@ -220,6 +215,35 @@ func (s *MemoryServer) dispatch(ctx context.Context, ss *sdk.ServerSession, call
 	}
 	outcome := observability.AskOutcome{Approved: res.Action == "accept", Latency: time.Since(asked)}
 	return s.runner.Finish(ctx, call, *ask, outcome)
+}
+
+// surfaceArg names, per memory tool, the argument its Surface is made of:
+// what a rule for the tool matches, and so what a call whose surface is
+// empty left out. update_memory is absent because its surface always
+// holds the slash between group and tier, so it is never empty. The
+// choices are the memory package's (each tool's Surface in
+// memory/tools.go), and TestEmptySurfaceRemedyNamesTheArgumentEachSurface
+// Reads pins this table to them.
+var surfaceArg = map[string]string{
+	"load_memory": "group",
+	"read_memory": "query",
+}
+
+// remedy is what the denial tells the operator to do about a call nobody
+// could be asked about. For a call with a surface it is the rule that
+// allows exactly that call, with the grammar's metacharacters escaped so
+// what is pasted into the file allows this call and not a wildcard of it.
+// For a call whose surface is empty there is no such rule: the exact
+// pattern for an empty surface is no pattern, and the rule renders bare,
+// which allows every call to the tool. So an empty surface gets no rule
+// at all, and instead the name of the argument the surface is made of,
+// which is what the call left out.
+func remedy(ask tools.Ask) string {
+	if ask.Surface == "" {
+		return fmt.Sprintf("the call's surface is empty, so no rule names exactly this call and none is suggested: a rule for %s matches its %q argument, which this call left out", ask.Tool, surfaceArg[ask.Tool])
+	}
+	rule := permissions.Rule{Tool: ask.Tool, Pattern: ExactPattern(ask.Surface)}
+	return fmt.Sprintf("add allow: [%s] to permissions.yaml to allow it", rule)
 }
 
 // elicits reports whether the client on ss said at initialize that it
