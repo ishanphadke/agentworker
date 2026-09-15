@@ -82,6 +82,12 @@ func (e *Executor) Fork(ctx context.Context, threadID string, at int, into strin
 	// rather than the one being read. It reads the store and then writes
 	// without a transaction across the two, so it catches the mistake a
 	// person makes and not one two writers make at the same microsecond.
+	// The outcome of losing that race is worse here than in Start. Forks
+	// racing into one destination can each pass the check and each write,
+	// and the thread then holds checkpoints copied from several branch
+	// points, which List, BuildReport and Retain read as one run's history.
+	// Start's race yields two first steps of one run. This one yields a
+	// history no run took.
 	switch _, err := e.Checkpointer.Latest(ctx, into); {
 	case err == nil:
 		return nil, fmt.Errorf("%w: %q", ErrThreadExists, into)
