@@ -260,11 +260,34 @@ func Surface(args map[string]any) string {
 	if len(args) == 0 {
 		return "{}"
 	}
-	encoded, err := json.Marshal(args)
-	if err != nil {
+	// An encoder rather than json.Marshal, because Marshal escapes <, >
+	// and & as \u003c and friends for the benefit of a browser, and the
+	// surface is read by a person writing a rule and by nothing else: a
+	// value of a<b&c> has to appear as itself, or the rule they copy from
+	// the surface is one nobody would write by hand.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(args); err != nil {
 		return "<arguments not encodable as JSON: " + err.Error() + ">"
 	}
-	return string(encoded)
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+// patternEscaper escapes the two characters the pattern grammar reads
+// specially, in the order the grammar unreads them: a backslash first,
+// so the one that escapes a star is not itself doubled afterwards.
+var patternEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`)
+
+// ExactPattern renders surface as the permission pattern that matches
+// exactly it and nothing else: the grammar's two metacharacters, * and
+// \, escaped as \* and \\ (internal/permissions/match.go), everything
+// else literal. It is what every rule this program prints for a person
+// to copy is built with: a surface holding a star copied verbatim would
+// be a wildcard, and one holding a backslash would be a rule that misses
+// the very surface it was copied from.
+func ExactPattern(surface string) string {
+	return patternEscaper.Replace(surface)
 }
 
 // resultWrites turns what the server answered into the one channel write

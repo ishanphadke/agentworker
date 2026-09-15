@@ -444,6 +444,7 @@ func TestSurface(t *testing.T) {
 		{"sorted", map[string]any{"b": 1, "a": "x"}, `{"a":"x","b":1}`},
 		{"nested", map[string]any{"q": map[string]any{"z": []any{1, "two"}, "y": true}}, `{"q":{"y":true,"z":[1,"two"]}}`},
 		{"quoted", map[string]any{"a": "b=1", "b": 2}, `{"a":"b=1","b":2}`},
+		{"html", map[string]any{"t": "a<b&c>"}, `{"t":"a<b&c>"}`},
 		{"numbers", map[string]any{"i": int64(1e18), "f": 1.5}, `{"f":1.5,"i":1000000000000000000}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -456,6 +457,41 @@ func TestSurface(t *testing.T) {
 	// surface a bare rule would still match silently.
 	if got := Surface(map[string]any{"c": make(chan int)}); !strings.HasPrefix(got, "<arguments not encodable as JSON: ") {
 		t.Errorf("Surface of an unencodable value = %q", got)
+	}
+}
+
+// A rule printed for a person to copy has to match the surface it was
+// printed for, and only that. Each value here breaks a verbatim copy in
+// its own way: < and & would be rendered as \u003c and \u0026 by a
+// Marshal-built surface, a backslash in the surface is consumed by the
+// grammar's \\ escape so the copy misses its own surface, a star in the
+// surface is a wildcard in the copy, and a parenthesis has to survive
+// ParseRule. The printed rule is checked three ways: it parses, it
+// matches the surface the same call produces, and it allows that call
+// through the real runner, plus that the star is not a wildcard.
+func TestPrintedRuleMatchesItsOwnSurface(t *testing.T) {
+	m, _ := mountFake(t, "fake")
+	for _, v := range []string{`a<b&c>`, `back\slash`, `star*here`, `paren)close`} {
+		t.Run(v, func(t *testing.T) {
+			args := map[string]any{"text": v}
+			surface := Surface(args)
+			printed := permissions.Rule{Tool: mcptest.Echo, Pattern: ExactPattern(surface)}.String()
+			rule, err := permissions.ParseRule(printed)
+			if err != nil {
+				t.Fatalf("printed rule %s does not parse: %v", printed, err)
+			}
+			if !permissions.Match(rule.Pattern, surface) {
+				t.Errorf("printed rule %s does not match surface %s", printed, surface)
+			}
+			tr := runnerOver(t, m.Tools(), rules(t, nil, nil, []string{printed}), &spanLog{})
+			writes, ask, err := tr.Dispatch(engine.WithThreadID(context.Background(), "t1"), tools.Call{Tool: mcptest.Echo, Args: args})
+			if err != nil || ask != nil || !reflect.DeepEqual(writes, engine.Writes{mcptest.Echo: "echo: " + v}) {
+				t.Errorf("under allow: [%s], the call it was printed for: writes %v, ask %v, err %v", printed, writes, ask, err)
+			}
+			if permissions.Match(rule.Pattern, `{"text":"starXhere"}`) {
+				t.Errorf("printed rule %s matches a different surface: the star was copied as a wildcard", printed)
+			}
+		})
 	}
 }
 

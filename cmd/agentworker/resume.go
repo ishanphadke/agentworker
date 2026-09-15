@@ -15,6 +15,7 @@ import (
 	"github.com/goccy/go-yaml"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/mcp"
 	"github.com/ishanphadke/agentworker/internal/models"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/permissions"
@@ -200,7 +201,10 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 			return 2
 		}
 		if at == latest.Seq {
-			rule := permissions.Rule{Tool: ask.Tool, Pattern: latest.ParkSurface}.String()
+			// The pattern is the surface with the grammar's metacharacters
+			// escaped, so a surface holding a star is granted as that
+			// value and not as a wildcard over every value.
+			rule := permissions.Rule{Tool: ask.Tool, Pattern: mcp.ExactPattern(latest.ParkSurface)}.String()
 			if err := appendGrant(home, o.thread, rule); err != nil {
 				fmt.Fprintln(stderr, err)
 				return 1

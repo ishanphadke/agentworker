@@ -200,8 +200,13 @@ func (s *MemoryServer) dispatch(ctx context.Context, ss *sdk.ServerSession, call
 	asked := time.Now()
 
 	if !elicits(ss) {
+		// The rule named is the one that matches exactly this surface,
+		// with the grammar's metacharacters escaped, so what the
+		// operator pastes into the file allows this call and not a
+		// wildcard of it.
+		rule := permissions.Rule{Tool: ask.Tool, Pattern: ExactPattern(ask.Surface)}
 		return nil, s.abandon(ctx, *ask, asked,
-			fmt.Sprintf("%s, and this client does not support elicitation, so nobody can be asked: add allow: [%s(%s)] to permissions.yaml to allow it", askReason(*ask), ask.Tool, ask.Surface))
+			fmt.Sprintf("%s, and this client does not support elicitation, so nobody can be asked: add allow: [%s] to permissions.yaml to allow it", askReason(*ask), rule))
 	}
 
 	elicitCtx, cancel := context.WithTimeout(ctx, AskExpiry)

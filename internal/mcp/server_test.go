@@ -302,6 +302,27 @@ func TestMemoryServerAskBecomesADenialWhenTheClientCannotBeAsked(t *testing.T) {
 	}
 }
 
+// The rule a denial names is one the operator pastes into the file, so it
+// has to match exactly the surface it names: a query holding a star is
+// allowed as that query, not as a wildcard over every query.
+func TestMemoryServerDenialNamesARuleThatMatchesExactly(t *testing.T) {
+	store := openStore(t)
+	s := serve(t, store, permissions.RuleSet{}, nil)
+
+	res := s.call(t, "read_memory", map[string]any{"group": group, "query": "star*here"})
+	want := `add allow: [read_memory(star\*here)]`
+	if !res.IsError || !strings.Contains(resultText(res), want) {
+		t.Fatalf("result = error %v, %q; want it to say %q", res.IsError, resultText(res), want)
+	}
+	rule, err := permissions.ParseRule(`read_memory(star\*here)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !permissions.Match(rule.Pattern, "star*here") || permissions.Match(rule.Pattern, "starXhere") {
+		t.Errorf("the named rule matches star*here %v and starXhere %v, want exactly the first", permissions.Match(rule.Pattern, "star*here"), permissions.Match(rule.Pattern, "starXhere"))
+	}
+}
+
 // elicitor is a fake client's elicitation handler: it keeps the message
 // it was shown and answers as told.
 type elicitor struct {

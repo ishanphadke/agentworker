@@ -178,6 +178,42 @@ func TestAgentResumeMountsTheMachinesMCPServers(t *testing.T) {
 	}
 }
 
+// The rule --grant writes is built from the surface with the pattern
+// grammar's metacharacters escaped, so a value holding a star is granted
+// as that value: the rule matches the surface it was granted for and not
+// the same call with another value in the star's place.
+func TestAgentResumeGrantEscapesTheSurface(t *testing.T) {
+	home := t.TempDir()
+	writeFakeMCP(t, home)
+	path := write(t, "mcpecho.yaml", mcpEchoDef)
+
+	code, stdout, stderr := runCLI(t, home, "--set", "text=star*here", "--thread", "mcp-star", path)
+	if code != exitParked {
+		t.Fatalf("exit code = %d, want %d\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+	code, stdout, stderr = resumeCLI(t, home, "--grant", path, "mcp-star", "approve")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if want := `granted fake_echo({"text":"star\*here"}) on thread mcp-star`; !strings.Contains(stdout, want) {
+		t.Errorf("stdout does not print the escaped grant %s:\n%s", want, stdout)
+	}
+	grants, err := readGrants(home, "mcp-star")
+	if err != nil || len(grants) != 1 {
+		t.Fatalf("grants = %v, %v; want the one rule", grants, err)
+	}
+	rule, err := permissions.ParseRule(grants[0])
+	if err != nil {
+		t.Fatalf("the written grant %q does not parse: %v", grants[0], err)
+	}
+	if !permissions.Match(rule.Pattern, `{"text":"star*here"}`) {
+		t.Errorf("grant %s does not match the surface it was granted for", grants[0])
+	}
+	if permissions.Match(rule.Pattern, `{"text":"starXhere"}`) {
+		t.Errorf("grant %s matches another value: the star was written as a wildcard", grants[0])
+	}
+}
+
 // The contract pass a run makes covers a mounted tool: its required
 // parameters are the server's own, so a node missing one is refused
 // before anything runs rather than failing at the server.
