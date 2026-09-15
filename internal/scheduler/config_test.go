@@ -116,6 +116,10 @@ func TestParseRefusesWhatItCannotRun(t *testing.T) {
 		{"cron that never comes", "schedules:\n  - {name: a, cron: '0 0 31 2 *', definition: a.yaml}\n", "never comes"},
 		{"bad lifetime", "housekeeping:\n  checkpoint_ttl: soon\n", "checkpoint_ttl"},
 		{"bad span lifetime", "housekeeping:\n  span_ttl: 7\n", "span_ttl"},
+		// A count that overflows a Duration wrapped to a negative interval,
+		// which is due on every tick.
+		{"every overflows", "schedules:\n  - {name: a, every: 1000000000d, definition: a.yaml}\n", "too long"},
+		{"lifetime overflows", "housekeeping:\n  checkpoint_ttl: 1000000000d\n", "too long"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -179,5 +183,19 @@ func TestRunOptionsAreTheFiveRuntimeFlags(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("RunOptions fields = %v, want %v", got, want)
+	}
+}
+
+// A duration is refused at the first count that does not fit: 106751 days
+// is the most a Duration holds, and one more wraps negative.
+func TestParseDurationRefusesWhatDoesNotFit(t *testing.T) {
+	if d, err := parseDuration("106751d"); err != nil || d != 106751*24*time.Hour {
+		t.Errorf("parseDuration(106751d) = %v, %v; want the largest duration that fits", d, err)
+	}
+	for _, s := range []string{"106752d", "1000000000d", "9223372036854775807s"} {
+		d, err := parseDuration(s)
+		if err == nil {
+			t.Errorf("parseDuration(%q) = %v, want a refusal", s, d)
+		}
 	}
 }

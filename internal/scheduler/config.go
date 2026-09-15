@@ -226,15 +226,25 @@ func parseDuration(s string) (time.Duration, error) {
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("%q must be a positive number followed by s, m, h, or d", s)
 	}
+	var one time.Duration
 	switch unit {
 	case 's':
-		return time.Duration(n) * time.Second, nil
+		one = time.Second
 	case 'm':
-		return time.Duration(n) * time.Minute, nil
+		one = time.Minute
 	case 'h':
-		return time.Duration(n) * time.Hour, nil
+		one = time.Hour
 	case 'd':
-		return time.Duration(n) * 24 * time.Hour, nil
+		one = 24 * time.Hour
+	default:
+		return 0, fmt.Errorf("%q has unknown unit %q, want s, m, h, or d", s, string(unit))
 	}
-	return 0, fmt.Errorf("%q has unknown unit %q, want s, m, h, or d", s, string(unit))
+	// A count that does not fit a Duration wraps, and a wrapped interval
+	// is negative and due on every tick, so the product has to divide
+	// back to the count.
+	d := time.Duration(n) * one
+	if d <= 0 || d/one != time.Duration(n) {
+		return 0, fmt.Errorf("%q is too long to be a duration", s)
+	}
+	return d, nil
 }
