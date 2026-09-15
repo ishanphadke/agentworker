@@ -45,11 +45,15 @@ func OpenSQLiteRecorder(path string) (*SQLiteRecorder, error) {
 // Close releases the underlying database.
 func (r *SQLiteRecorder) Close() error { return r.db.Close() }
 
-// addedColumns are the columns abandoned asks introduced, so a database
-// written before they were representable still works.
+// addedColumns are the columns added since the table first shipped, in
+// the order they arrived, so a database written before any of them still
+// works. A fresh table lists them in the same order, which is what keeps
+// the two shapes identical.
 var addedColumns = []sqlitestore.Column{
 	{Name: "abandoned", Decl: "INTEGER NOT NULL DEFAULT 0"},
 	{Name: "waited_ns", Decl: "INTEGER"},
+	{Name: "outcome", Decl: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "ref", Decl: "TEXT NOT NULL DEFAULT ''"},
 }
 
 const schemaSQL = `
@@ -65,6 +69,8 @@ CREATE TABLE IF NOT EXISTS tool_spans (
 	ask_latency_ns INTEGER,
 	abandoned      INTEGER NOT NULL DEFAULT 0,
 	waited_ns      INTEGER,
+	outcome        TEXT    NOT NULL DEFAULT '',
+	ref            TEXT    NOT NULL DEFAULT '',
 	PRIMARY KEY (session_id, seq)
 );
 `
@@ -120,10 +126,10 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		stored.SessionID, stored.Seq, stored.Time.UnixNano(), stored.Tool, stored.Surface,
-		int(stored.Verdict), rule, askApproved, askLatency, abandoned, waited); err != nil {
+		int(stored.Verdict), rule, askApproved, askLatency, abandoned, waited, string(stored.Outcome), stored.Ref); err != nil {
 		return Span{}, err
 	}
 

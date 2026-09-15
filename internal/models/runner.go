@@ -288,7 +288,8 @@ type Runner struct {
 	// The read happens per call rather than once at construction, so the
 	// span reports what this node actually sent. An operator editing the
 	// prompt mid-run therefore changes what a later node sees, the same
-	// way editing any other runtime configuration does.
+	// way editing any other runtime configuration does, and the trace
+	// shows it: the two nodes' spans name different versions.
 	SystemPrompt SystemPrompter
 
 	// Recorder records the prompt read. It is required whenever
@@ -327,7 +328,12 @@ var (
 // the memory store nor waits on it; *memory.Store satisfies it, and
 // anything holding trusted operator configuration could.
 type SystemPrompter interface {
-	SystemPrompt(ctx context.Context) (string, error)
+	// SystemPrompt returns the prompt and the version of the source it
+	// was read at, which for *memory.Store is the Dolt commit. The
+	// version goes on the read's span as its Ref, so the prompt a node
+	// was sent can be read back from the source afterwards, rather than
+	// only the fact that something was read.
+	SystemPrompt(ctx context.Context) (prompt, ref string, err error)
 }
 
 // spanToolSystemPrompt names the runner's prompt read in the span
@@ -462,6 +468,13 @@ func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engi
 // a surface at all: it is the string permissions.Evaluate matched
 // patterns against, and nothing was evaluated here. The tool name says
 // what was read, and there is exactly one of it.
+//
+// Ref is the version the source served the prompt from. Without it the
+// span said that the runner looked and nothing about what it found, so
+// two runs carrying different installation-wide instructions were
+// indistinguishable afterwards. With the store's commit on it, the
+// prompt as delivered is recoverable from the store as of that commit,
+// which is the one thing about this read worth being able to audit.
 func (r *Runner) systemPrompt(ctx context.Context) (string, error) {
 	if r.SystemPrompt == nil {
 		return "", nil
@@ -470,7 +483,7 @@ func (r *Runner) systemPrompt(ctx context.Context) (string, error) {
 		return "", errors.New("a system prompt source needs a Recorder: the read has to be traced")
 	}
 
-	prompt, err := r.SystemPrompt.SystemPrompt(ctx)
+	prompt, ref, err := r.SystemPrompt.SystemPrompt(ctx)
 	if err != nil {
 		return "", fmt.Errorf("reading the app-wide system prompt: %w", err)
 	}
@@ -479,6 +492,7 @@ func (r *Runner) systemPrompt(ctx context.Context) (string, error) {
 		SessionID: threadID,
 		Tool:      spanToolSystemPrompt,
 		Verdict:   permissions.VerdictAllow,
+		Ref:       ref,
 	}); err != nil {
 		return "", fmt.Errorf("recording the system prompt read: %w", err)
 	}

@@ -24,7 +24,9 @@ import (
 // read is not a tool call: nothing dispatches it, no permissions.Decision
 // sits behind it, and no agent can call it. Its span carries the
 // synthetic tool name "system_prompt", an empty Surface, VerdictAllow,
-// and a nil Rule, since nothing was evaluated against a pattern.
+// a nil Rule, since nothing was evaluated against a pattern, and in Ref
+// the store commit the prompt was read at, which is what makes the
+// prompt that node was sent recoverable afterwards.
 //
 // That pairing is what identifies it. VerdictAllow with a nil Rule is
 // unreachable from the tool chokepoint, because permissions.Evaluate
@@ -54,8 +56,10 @@ type Span struct {
 	// Tool and Surface identify the call. Surface is the exact string
 	// permissions.Evaluate matched patterns against, kept here because a
 	// rule's Pattern alone does not show what it matched against. Both
-	// are empty for an abandoned ask that was never about a tool call in
-	// the first place: see Abandoned.
+	// are empty for an ask that was never about a tool call in the first
+	// place: an authored human review node, whether a person answered it
+	// (Ask is set) or nobody did (Abandoned is set). README.md records
+	// why those live in this table at all.
 	Tool    string
 	Surface string
 
@@ -67,6 +71,24 @@ type Span struct {
 	// no configured rule matched and the engine's default Ask applied.
 	Verdict permissions.Verdict
 	Rule    *permissions.Rule
+
+	// Outcome is what followed an allowed call: it ran to completion,
+	// its Handler returned an error, or it was abandoned on its timeout.
+	// Verdict cannot carry that, since Verdict mirrors
+	// permissions.Decision and the decision was Allow in all three
+	// cases. Recording a Deny for a call that timed out would name the
+	// allowing rule in Rule as the one that refused it, which is exactly
+	// the fabricated evidence README.md says the retrospective advisor
+	// cannot recover from. Outcome is what lets the advisor tell a rule
+	// that allows calls that hang from one that allows calls that work.
+	//
+	// It is set exactly on a dispatched allow, which is an Allow that
+	// names its Rule: permissions.Evaluate names the rule on every allow,
+	// so an Allow with a nil Rule is the runner's own system prompt read
+	// (see the type comment), which nothing dispatched. Validate requires
+	// it there and rejects it everywhere else, so a span can no longer
+	// say allow and mean nothing about what followed.
+	Outcome Outcome
 
 	// Ask carries the human's resolution of an answered VerdictAsk call:
 	// whether they approved it and how long they took to answer. It is
@@ -99,7 +121,41 @@ type Span struct {
 	// answer instead of a timeout. It is set exactly when Abandoned is
 	// true.
 	Waited time.Duration
+
+	// Ref is the version of its source a runner-performed read was
+	// served from: for the system prompt, the memory store's Dolt commit,
+	// so the prompt as delivered is what SELECT ... AS OF Ref returns.
+	// Without it two runs carrying different installation-wide
+	// instructions leave identical spans, and the read is recorded but
+	// what was read is not, which is the one thing about that read worth
+	// auditing. Only a runner read carries one, the allow-with-nil-Rule
+	// pairing above, and Validate rejects it anywhere else: a dispatched
+	// call reads no versioned source, and a Ref there would be a claim
+	// nothing checked. It is not Surface, which is the string Evaluate
+	// matched against, and is meaningless where nothing was evaluated.
+	Ref string
 }
+
+// Outcome is what followed an allowed tool call. The empty value is no
+// outcome: the verdict was not Allow, or nothing was dispatched.
+type Outcome string
+
+const (
+	// OutcomeRan is a call whose Handler returned without error.
+	OutcomeRan Outcome = "ran"
+
+	// OutcomeFailed is a call whose Handler returned an error, or that
+	// the run cancelled before it finished. Either way the tool was
+	// reached and did not complete, and neither is the tool's own
+	// timeout.
+	OutcomeFailed Outcome = "failed"
+
+	// OutcomeTimedOut is a call abandoned on its Tool.Timeout. It is
+	// named apart from OutcomeFailed because it is the one the advisor
+	// reads differently: a rule allowing a tool that hangs is different
+	// advice from a rule allowing a tool that errors.
+	OutcomeTimedOut Outcome = "timed_out"
+)
 
 // AskOutcome is the human side of a VerdictAsk decision.
 type AskOutcome struct {
@@ -128,11 +184,32 @@ func (s Span) Validate() error {
 		return fmt.Errorf("observability: %v span is marked abandoned, but only an unanswered ask can be", s.Verdict)
 	}
 
-	// An abandoned ask skips the usual tool-name requirement, since the
-	// authored-human-review-node half of ExpireApprovals's two cases was
-	// never about a tool call at all: there is no Tool to require.
-	abandonedAsk := s.Verdict == permissions.VerdictAsk && s.Abandoned
-	if s.Tool == "" && !abandonedAsk {
+	switch s.Outcome {
+	case "", OutcomeRan, OutcomeFailed, OutcomeTimedOut:
+	default:
+		return fmt.Errorf("observability: span has unknown outcome %q", s.Outcome)
+	}
+	// A dispatched allow names its rule, and the runner's own read is the
+	// only allow that names none (see Span). The first has to say what
+	// followed, and nothing else checked what followed anything.
+	switch {
+	case s.Outcome != "" && s.Verdict != permissions.VerdictAllow:
+		return fmt.Errorf("observability: %v span carries an outcome, but only an allowed call has one", s.Verdict)
+	case s.Outcome != "" && s.Rule == nil:
+		return errors.New("observability: allow span with no rule carries an outcome, but nothing was dispatched")
+	case s.Outcome == "" && s.Verdict == permissions.VerdictAllow && s.Rule != nil:
+		return errors.New("observability: allowed call records no outcome")
+	}
+	if s.Ref != "" && (s.Verdict != permissions.VerdictAllow || s.Rule != nil) {
+		return fmt.Errorf("observability: %v span carries a ref, but only a runner-performed read is served from a versioned source", s.Verdict)
+	}
+
+	// An ask skips the usual tool-name requirement, answered or abandoned.
+	// An ask is always about either a tool call or an authored human
+	// review node, and a human node has no tool and never will, so there
+	// is no Tool to require. Every other verdict comes from
+	// permissions.Evaluate, which is only ever asked about a tool call.
+	if s.Tool == "" && s.Verdict != permissions.VerdictAsk {
 		return errors.New("observability: span has no tool name")
 	}
 	// The waiver covers the case where there was no tool call, so it covers

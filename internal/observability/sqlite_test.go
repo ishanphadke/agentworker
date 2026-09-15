@@ -260,6 +260,43 @@ func TestSQLiteRecorderPersistsAbandonedApprovalNodeWithNoTool(t *testing.T) {
 	}
 }
 
+// The answered half of the same human review node: a person decided,
+// so Ask is set, and there was still never a tool call, a Surface, or a
+// permissions.Decision behind it.
+func TestSQLiteRecorderPersistsAnsweredApprovalNodeWithNoTool(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+
+	if _, err := r.Record(ctx, Span{
+		SessionID: "s1",
+		Verdict:   permissions.VerdictAsk,
+		Ask:       &AskOutcome{Approved: true, Latency: 36 * time.Hour},
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	var tool, surface string
+	var abandoned int
+	var approved, latencyNS, waitedNS sql.NullInt64
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT tool, surface, abandoned, ask_approved, ask_latency_ns, waited_ns FROM tool_spans WHERE session_id = 's1' AND seq = 0`,
+	).Scan(&tool, &surface, &abandoned, &approved, &latencyNS, &waitedNS); err != nil {
+		t.Fatalf("reading back answered approval node: %v", err)
+	}
+	if tool != "" || surface != "" {
+		t.Errorf("tool = %q, surface = %q, want both empty: no tool call happened", tool, surface)
+	}
+	if abandoned != 0 || waitedNS.Valid {
+		t.Errorf("abandoned = %d, waited_ns = %v, want an answered ask to carry neither", abandoned, waitedNS)
+	}
+	if !approved.Valid || approved.Int64 != 1 {
+		t.Errorf("ask_approved = %v, want 1", approved)
+	}
+	if !latencyNS.Valid || time.Duration(latencyNS.Int64) != 36*time.Hour {
+		t.Errorf("ask_latency_ns = %v, want 36h", latencyNS)
+	}
+}
+
 // preAbandonedSchema is the table as it shipped before Abandoned and
 // Waited existed, kept verbatim so the migration is tested against the
 // thing that is actually on disk rather than against a re-creation of the
@@ -384,6 +421,187 @@ func describeToolSpans(t *testing.T, r *SQLiteRecorder) []string {
 		t.Fatalf("table_info: %v", err)
 	}
 	return out
+}
+
+// An allowed call that hung and one that worked used to leave the same
+// row. The outcome is what tells them apart, and it is what the advisor
+// reads to tell a rule that allows a tool that hangs from one that
+// allows a tool that works.
+func TestSQLiteRecorderPersistsOutcome(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+
+	rs, err := permissions.ParseRuleSet(nil, nil, []string{"shell(ls*)"})
+	if err != nil {
+		t.Fatalf("ParseRuleSet: %v", err)
+	}
+	decision := permissions.Evaluate(rs, permissions.ToolCall{Tool: "shell", Surface: "ls /"})
+	if decision.Verdict != permissions.VerdictAllow || decision.Rule == nil {
+		t.Fatalf("decision = %+v, want an allow naming its rule", decision)
+	}
+
+	for _, outcome := range []Outcome{OutcomeRan, OutcomeFailed, OutcomeTimedOut} {
+		if _, err := r.Record(ctx, Span{
+			SessionID: "s1",
+			Tool:      "shell",
+			Surface:   "ls /",
+			Verdict:   decision.Verdict,
+			Rule:      decision.Rule,
+			Outcome:   outcome,
+		}); err != nil {
+			t.Fatalf("Record(%s): %v", outcome, err)
+		}
+	}
+
+	rows, err := r.db.QueryContext(ctx, `SELECT outcome, verdict, rule FROM tool_spans WHERE session_id = 's1' ORDER BY seq`)
+	if err != nil {
+		t.Fatalf("reading back outcomes: %v", err)
+	}
+	defer rows.Close()
+	want := []string{"ran", "failed", "timed_out"}
+	var got []string
+	for rows.Next() {
+		var outcome, rule string
+		var verdict int
+		if err := rows.Scan(&outcome, &verdict, &rule); err != nil {
+			t.Fatalf("scanning: %v", err)
+		}
+		// The verdict and the rule are untouched by what followed: the
+		// allowing rule is still recorded as having allowed the call.
+		if permissions.Verdict(verdict) != permissions.VerdictAllow || rule != "shell(ls*)" {
+			t.Errorf("outcome %s stored with verdict=%v rule=%q, want allow by shell(ls*)", outcome, permissions.Verdict(verdict), rule)
+		}
+		got = append(got, outcome)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("reading back outcomes: %v", err)
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("stored outcomes = %v, want %v", got, want)
+	}
+}
+
+// The runner's read is the one span whose subject is versioned, and the
+// version is what makes the delivered prompt recoverable: the trace has
+// to hold it, not only the fact that a read happened.
+func TestSQLiteRecorderPersistsRef(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+
+	const commit = "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m"
+	if _, err := r.Record(ctx, Span{
+		SessionID: "s1",
+		Tool:      "system_prompt",
+		Verdict:   permissions.VerdictAllow,
+		Ref:       commit,
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	var ref, surface string
+	var rule sql.NullString
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT ref, surface, rule FROM tool_spans WHERE session_id = 's1' AND seq = 0`).Scan(&ref, &surface, &rule); err != nil {
+		t.Fatalf("reading back ref: %v", err)
+	}
+	if ref != commit {
+		t.Errorf("ref = %q, want %q", ref, commit)
+	}
+	// The commit went in its own column. Surface stays what it is
+	// documented to be, and nothing was matched here.
+	if surface != "" || rule.Valid {
+		t.Errorf("surface = %q, rule = %v, want both empty on a runner read", surface, rule)
+	}
+}
+
+// preOutcomeSchema is the table as it shipped with Abandoned and Waited
+// but before Outcome and Ref, kept verbatim for the same reason
+// preAbandonedSchema is.
+const preOutcomeSchema = `
+CREATE TABLE IF NOT EXISTS tool_spans (
+	session_id     TEXT    NOT NULL,
+	seq            INTEGER NOT NULL,
+	time           INTEGER NOT NULL,
+	tool           TEXT    NOT NULL,
+	surface        TEXT    NOT NULL DEFAULT '',
+	verdict        INTEGER NOT NULL,
+	rule           TEXT,
+	ask_approved   INTEGER,
+	ask_latency_ns INTEGER,
+	abandoned      INTEGER NOT NULL DEFAULT 0,
+	waited_ns      INTEGER,
+	PRIMARY KEY (session_id, seq)
+);
+`
+
+// openDBWith creates a span database holding schema and nothing else, so
+// a migration can be tested against the shape an older build left.
+func openDBWith(t *testing.T, schema string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "spans.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("opening an older database: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(schema); err != nil {
+		t.Fatalf("creating the older schema: %v", err)
+	}
+	return path
+}
+
+func TestSQLiteRecorderMigratesADatabaseWrittenBeforeOutcomeExisted(t *testing.T) {
+	path := openDBWith(t, preOutcomeSchema)
+	ctx := context.Background()
+
+	old, err := OpenSQLiteRecorder(path)
+	if err != nil {
+		t.Fatalf("OpenSQLiteRecorder on an older database: %v", err)
+	}
+	defer old.Close()
+
+	if _, err := old.Record(ctx, Span{
+		SessionID: "s1",
+		Tool:      "shell",
+		Surface:   "ls",
+		Verdict:   permissions.VerdictAllow,
+		Rule:      &permissions.Rule{Tool: "shell", Pattern: "ls"},
+		Outcome:   OutcomeTimedOut,
+	}); err != nil {
+		t.Fatalf("Record into a migrated database: %v", err)
+	}
+
+	if _, err := old.Record(ctx, Span{
+		SessionID: "s1",
+		Tool:      "system_prompt",
+		Verdict:   permissions.VerdictAllow,
+		Ref:       "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m",
+	}); err != nil {
+		t.Fatalf("Record a runner read into a migrated database: %v", err)
+	}
+
+	var outcome, ref string
+	if err := old.db.QueryRowContext(ctx,
+		`SELECT outcome, ref FROM tool_spans WHERE session_id = 's1' AND seq = 0`).Scan(&outcome, &ref); err != nil {
+		t.Fatalf("reading back the migrated columns: %v", err)
+	}
+	if outcome != "timed_out" || ref != "" {
+		t.Errorf("dispatched call: outcome = %q, ref = %q, want timed_out and no ref", outcome, ref)
+	}
+	if err := old.db.QueryRowContext(ctx,
+		`SELECT outcome, ref FROM tool_spans WHERE session_id = 's1' AND seq = 1`).Scan(&outcome, &ref); err != nil {
+		t.Fatalf("reading back the migrated columns: %v", err)
+	}
+	if outcome != "" || ref != "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m" {
+		t.Errorf("runner read: outcome = %q, ref = %q, want no outcome and the commit", outcome, ref)
+	}
+
+	fresh := openTestRecorder(t)
+	want := describeToolSpans(t, fresh)
+	got := describeToolSpans(t, old)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("migrated table differs from a fresh one:\n%v\n%v", got, want)
+	}
 }
 
 func TestSQLiteRecorderRejectsAbandonedAskCarryingAnAnsweredOutcome(t *testing.T) {

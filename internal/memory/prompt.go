@@ -57,17 +57,26 @@ const promptTable = "system_prompt"
 // rejects it as unknown even where a rule set was rewritten to allow it.
 const tierPrompt = "prompt"
 
-// SystemPrompt returns the app-wide system prompt, empty when the store
-// holds none. An installation that never set one is the ordinary case
-// and not an error: the runner then sends no system message at all, and
-// the request is the one it built before memory existed.
+// SystemPrompt returns the app-wide system prompt and the commit it was
+// read at, the prompt empty when the store holds none. An installation
+// that never set one is the ordinary case and not an error: the runner
+// then sends no system message at all, and the request is the one it
+// built before memory existed.
 //
 // The read is of the default branch's committed head, so a group's
 // inherited copy of the table is never what answers and an uncommitted
-// write is never visible.
-func (s *Store) SystemPrompt(ctx context.Context) (string, error) {
-	var content string
-	err := s.withDB(ctx, func(conn *sql.Conn) error {
+// write is never visible. The commit is that head, resolved on the same
+// connection under the store lock, so it is the version the content came
+// from and a later read AS OF it returns the same content: the runner
+// puts it on the read's span, which is what makes the prompt a node was
+// sent recoverable afterwards. It is named even when no prompt is set,
+// since "looked at this version and found nothing" is a different fact
+// from "never looked".
+func (s *Store) SystemPrompt(ctx context.Context) (content, commit string, err error) {
+	err = s.withDB(ctx, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&commit); err != nil {
+			return fmt.Errorf("resolving the committed head: %w", err)
+		}
 		committed, err := promptTableCommitted(ctx, conn)
 		if err != nil || !committed {
 			return err
@@ -80,9 +89,9 @@ func (s *Store) SystemPrompt(ctx context.Context) (string, error) {
 		return err
 	})
 	if err != nil {
-		return "", fmt.Errorf("reading the system prompt: %w", err)
+		return "", "", fmt.Errorf("reading the system prompt: %w", err)
 	}
-	return content, nil
+	return content, commit, nil
 }
 
 // SetSystemPrompt stores content as the app-wide system prompt on the

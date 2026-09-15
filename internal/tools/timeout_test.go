@@ -128,6 +128,59 @@ func TestATimedOutCallIsStillTraced(t *testing.T) {
 	if got.Ask != nil || got.Abandoned {
 		t.Errorf("span carries ask state (%v, abandoned=%v), and this was never an ask", got.Ask, got.Abandoned)
 	}
+	// What followed the allow goes beside it, not in place of it. This is
+	// the field that lets the advisor tell a rule that allows a tool that
+	// hangs from one that allows a tool that works.
+	if got.Outcome != observability.OutcomeTimedOut {
+		t.Errorf("Outcome = %q, want %q", got.Outcome, observability.OutcomeTimedOut)
+	}
+}
+
+// One tool, three fates, and the verdict and rule the same on all three:
+// the outcome is the only thing that tells a call that worked from one
+// whose Handler failed or that was abandoned, and none of the three is
+// recorded as a denial by the rule that allowed it.
+func TestWhatFollowedAnAllowedCallIsOnItsSpan(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	fates := Tool{
+		Name:     "fates",
+		Channels: []string{"result"},
+		Timeout:  testTimeout,
+		Surface:  func(map[string]any) string { return "fates" },
+		Handler: func(_ context.Context, args map[string]any) (engine.Writes, error) {
+			switch args["fate"] {
+			case "fail":
+				return nil, errors.New("the handler failed")
+			case "hang":
+				<-release
+			}
+			return engine.Writes{"result": "ok"}, nil
+		},
+	}
+	rec := &spyRecorder{}
+	tr := timeoutRunner(t, rec, fates)
+
+	want := []observability.Outcome{observability.OutcomeRan, observability.OutcomeFailed, observability.OutcomeTimedOut}
+	for _, fate := range []string{"ran", "fail", "hang"} {
+		_, _, err := tr.Dispatch(threadContext(t, "t1"), Call{Tool: "fates", Args: map[string]any{"fate": fate}})
+		if (err != nil) != (fate != "ran") {
+			t.Fatalf("fate %s: Dispatch error = %v", fate, err)
+		}
+	}
+
+	spans := rec.all()
+	if len(spans) != len(want) {
+		t.Fatalf("recorded %d spans, want %d", len(spans), len(want))
+	}
+	for i, got := range spans {
+		if got.Verdict != permissions.VerdictAllow || got.Rule == nil || got.Rule.Tool != "fates" {
+			t.Errorf("span %d: verdict=%v rule=%v, want the allow and the rule that gave it on every fate", i, got.Verdict, got.Rule)
+		}
+		if got.Outcome != want[i] {
+			t.Errorf("span %d: Outcome = %q, want %q", i, got.Outcome, want[i])
+		}
+	}
 }
 
 const hangGraph = `
