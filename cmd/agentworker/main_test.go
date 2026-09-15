@@ -45,10 +45,10 @@ func TestRunDispatch(t *testing.T) {
 			wantStderr: "agentworker chat: not implemented yet",
 		},
 		{
-			name:       "up not implemented",
-			args:       []string{"up"},
-			wantCode:   1,
-			wantStderr: "agentworker up: not implemented yet",
+			name:       "up takes no positional arguments",
+			args:       []string{"up", "--home", t.TempDir(), "extra"},
+			wantCode:   2,
+			wantStderr: "usage: agentworker up",
 		},
 		{
 			name:       "agent with no subcommand",

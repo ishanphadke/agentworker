@@ -1,0 +1,398 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ishanphadke/agentworker/internal/server"
+)
+
+// api is a client for one daemon: a base URL and the token to send.
+type api struct {
+	t     *testing.T
+	base  string
+	token string
+}
+
+// call makes one request, with the token unless it is empty, and returns
+// the status and the body.
+func (a api) call(method, path, body string) (int, string) {
+	a.t.Helper()
+	var rd io.Reader
+	if body != "" {
+		rd = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, a.base+path, rd)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	if a.token != "" {
+		req.Header.Set("Authorization", "Bearer "+a.token)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return res.StatusCode, string(data)
+}
+
+// json makes the request and decodes the body into v, failing on any
+// status but 200.
+func (a api) json(method, path, body string, v any) {
+	a.t.Helper()
+	status, got := a.call(method, path, body)
+	if status != http.StatusOK {
+		a.t.Fatalf("%s %s: status %d\n%s", method, path, status, got)
+	}
+	if err := json.Unmarshal([]byte(got), v); err != nil {
+		a.t.Fatalf("%s %s: response is not the JSON expected: %v\n%s", method, path, err, got)
+	}
+}
+
+// backendServer is the real handler over the real backend, as "up" wires
+// it, served by httptest so the test needs no port and no token file.
+func backendServer(t *testing.T, home string) api {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	b, closeStores, err := daemonBackend(ctx, home, "", filepath.Join(home, tokenName))
+	if err != nil {
+		t.Fatalf("daemonBackend: %v", err)
+	}
+	t.Cleanup(closeStores)
+	const token = "test-token"
+	h, err := server.New(b, token)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+	return api{t: t, base: ts.URL, token: token}
+}
+
+// upDaemon is "up" running over a home in the background.
+type upDaemon struct {
+	t         *testing.T
+	cancel    context.CancelFunc
+	done      chan int
+	out, errs syncBuffer
+}
+
+var listening = regexp.MustCompile(`listening on (http://[^,]+), token in (.+)\n`)
+
+// startUp runs "up" over home on a loopback port of the system's choosing
+// and waits for it to say where it listens.
+func startUp(t *testing.T, home string) (*upDaemon, api, string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	d := &upDaemon{t: t, cancel: cancel, done: make(chan int, 1)}
+	go func() {
+		d.done <- serveDaemon(ctx, upOptions{home: home, addr: "127.0.0.1:0"}, &d.out, &d.errs)
+	}()
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		select {
+		case code := <-d.done:
+			t.Fatalf("up exited %d before listening\nstdout:\n%s\nstderr:\n%s", code, d.out.String(), d.errs.String())
+		default:
+		}
+		if m := listening.FindStringSubmatch(d.out.String()); m != nil {
+			data, err := os.ReadFile(m[2])
+			if err != nil {
+				t.Fatalf("reading the token the daemon named: %v", err)
+			}
+			return d, api{t: t, base: m[1], token: strings.TrimSpace(string(data))}, m[2]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after 30s up has not said where it listens:\n%s\n%s", d.out.String(), d.errs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// waitFor polls the daemon's output until it says want, or fails with
+// what it did say.
+func (d *upDaemon) waitFor(want string) {
+	d.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !strings.Contains(d.out.String(), want) {
+		select {
+		case code := <-d.done:
+			d.t.Fatalf("up exited %d before saying %q\nstdout:\n%s\nstderr:\n%s", code, want, d.out.String(), d.errs.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			d.t.Fatalf("after 30s up has not said %q:\n%s", want, d.out.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// stop ends the daemon and hands back its exit code and output.
+func (d *upDaemon) stop() (code int, stdout, stderr string) {
+	d.t.Helper()
+	d.cancel()
+	select {
+	case code := <-d.done:
+		return code, d.out.String(), d.errs.String()
+	case <-time.After(45 * time.Second):
+		d.t.Fatal("up did not stop after its context was cancelled")
+		return 0, "", ""
+	}
+}
+
+// An address other than loopback is refused before anything is written
+// or opened: no token file appears, and the refusal names the flag.
+func TestUpRefusesANonLoopbackAddressWithoutTheFlag(t *testing.T) {
+	home := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := serveDaemon(context.Background(), upOptions{home: home, addr: "0.0.0.0:0"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"refusing to bind 0.0.0.0:0", "--allow-remote"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, tokenName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused bind wrote the token file (stat err = %v)", err)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("a refused bind wrote to stdout:\n%s", stdout.String())
+	}
+}
+
+// The token is written beside models.yaml, 0600, on the first start and
+// read back on the next; the scheduler runs in the process; the API
+// answers with the token and refuses without it; and a stop ends it
+// cleanly.
+func TestUpWritesTheTokenAndRunsTheSchedulerInProcess(t *testing.T) {
+	home := t.TempDir()
+	writeSchedule(t, home, "schedules: []\n")
+
+	d, client, tokenPath := startUp(t, home)
+	if tokenPath != filepath.Join(home, tokenName) {
+		t.Errorf("token in %s, want it beside models.yaml at %s", tokenPath, filepath.Join(home, tokenName))
+	}
+	info, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatalf("stat token: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("token file mode = %04o, want 0600", mode)
+	}
+	if len(client.token) != 64 {
+		t.Errorf("token %q is %d characters, want 64", client.token, len(client.token))
+	}
+
+	var sched server.Schedule
+	client.json("GET", "/schedule", "", &sched)
+	if sched.Path != filepath.Join(home, schedulesName) || len(sched.Schedules) != 0 {
+		t.Errorf("schedule = %+v, want the empty file in the home", sched)
+	}
+
+	anon := client
+	anon.token = ""
+	if status, body := anon.call("GET", "/schedule", ""); status != http.StatusUnauthorized || !strings.Contains(body, tokenPath) {
+		t.Errorf("without the token: status %d, want 401 naming %s\n%s", status, tokenPath, body)
+	}
+
+	// Housekeeping is due at once on a first start, so its first pass is
+	// what shows the scheduler ticking in this process. Waited for rather
+	// than assumed, since the stop reaches a job in flight.
+	d.waitFor("job housekeeping: done")
+
+	code, stdout, stderr := d.stop()
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	for _, want := range []string{"scheduling 1 jobs from " + filepath.Join(home, schedulesName), "job housekeeping: running", "stopped"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not say %q, so the scheduler did not run in the process:\n%s", want, stdout)
+		}
+	}
+
+	d2, client2, _ := startUp(t, home)
+	defer d2.stop()
+	if client2.token != client.token {
+		t.Errorf("second start serves token %q, want the first start's %q", client2.token, client.token)
+	}
+}
+
+// What "schedule run" refuses, "up" refuses with the same words, and does
+// not stay up serving the API with no heartbeat.
+func TestUpRefusesWhatScheduleRunRefuses(t *testing.T) {
+	home := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var stdout, stderr syncBuffer
+	code := serveDaemon(ctx, upOptions{home: home, addr: "127.0.0.1:0"}, &stdout, &stderr)
+	if ctx.Err() != nil {
+		t.Fatalf("up stayed up for 30s with no schedule.yaml, want it to stop\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstderr:\n%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "no "+schedulesName+" in "+home) {
+		t.Errorf("stderr does not carry the scheduler's refusal:\n%s", stderr.String())
+	}
+}
+
+// The whole loop over the real handler and the real stores: a run over
+// the API parks on the default ask, the inbox lists it, a resume with
+// approve finishes it through the same dispatch, and the trace shows the
+// answered ask. Every one of those is the function the command calls.
+func TestUpServesTheInboxApprovesAParkedThreadAndReadsSpans(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "shout.yaml", shoutDef)
+	client := backendServer(t, home)
+
+	var run server.Report
+	client.json("POST", "/runs", `{"definition":`+quoted(path)+`,"set":["parts=[\"hello, world\"]"]}`, &run)
+	if run.Exit != exitParked {
+		t.Fatalf("run exit = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", run.Exit, exitParked, run.Stdout, run.Stderr)
+	}
+	if !strings.HasPrefix(run.Thread, "shout-") {
+		t.Errorf("run thread = %q, want one derived from the graph's name", run.Thread)
+	}
+	if !strings.Contains(run.Stdout, "thread "+run.Thread+" is waiting for a person") {
+		t.Errorf("run stdout does not carry the parked report:\n%s", run.Stdout)
+	}
+
+	var asks []server.Ask
+	client.json("GET", "/inbox?definition="+path, "", &asks)
+	if len(asks) != 1 {
+		t.Fatalf("inbox lists %d threads, want the parked one\n%+v", len(asks), asks)
+	}
+	ask := asks[0]
+	if ask.Thread != run.Thread || ask.Node != "shout" || ask.Kind != "tool" || ask.Surface != "hello, world" || strings.Join(ask.Routes, "|") != "approve|deny" {
+		t.Errorf("inbox entry = %+v", ask)
+	}
+
+	anon := client
+	anon.token = ""
+	if status, body := anon.call("GET", "/inbox?definition="+path, ""); status != http.StatusUnauthorized {
+		t.Errorf("inbox without the token: status %d, want 401\n%s", status, body)
+	}
+
+	var resumed server.Report
+	client.json("POST", "/threads/"+run.Thread+"/resume", `{"definition":`+quoted(path)+`,"route":"approve","at":`+fmt.Sprint(ask.Seq)+`}`, &resumed)
+	if resumed.Exit != 0 {
+		t.Fatalf("resume exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", resumed.Exit, resumed.Stdout, resumed.Stderr)
+	}
+	for _, want := range []string{"runtime options for thread " + run.Thread, "thread " + run.Thread + " succeeded", `"HELLO, WORLD"`} {
+		if !strings.Contains(resumed.Stdout, want) {
+			t.Errorf("resume stdout does not say %q:\n%s", want, resumed.Stdout)
+		}
+	}
+
+	client.json("GET", "/inbox?definition="+path, "", &asks)
+	if len(asks) != 0 {
+		t.Errorf("inbox still lists %+v after the approval", asks)
+	}
+
+	var spans []server.Span
+	client.json("GET", "/threads/"+run.Thread+"/spans", "", &spans)
+	answered := false
+	for _, s := range spans {
+		if s.Thread != run.Thread {
+			t.Errorf("span for another thread in the trace: %+v", s)
+		}
+		if s.Tool == "uppercase" && s.Verdict == "ask" && s.Ask != nil && s.Ask.Approved {
+			answered = true
+			if s.Rule != nil {
+				t.Errorf("the default ask carries a rule %q, want null", *s.Rule)
+			}
+			if s.Surface != "hello, world" {
+				t.Errorf("ask span surface = %q", s.Surface)
+			}
+		}
+	}
+	if !answered {
+		t.Errorf("the trace has no approved ask for uppercase:\n%+v", spans)
+	}
+
+	// A stale answer is refused by Approve, through the same guard the
+	// command reaches, and the report carries its words.
+	client.json("POST", "/runs", `{"definition":`+quoted(path)+`,"thread":"named","set":["parts=[\"again\"]"]}`, &run)
+	if run.Thread != "named" || run.Exit != exitParked {
+		t.Fatalf("named run = %+v", run)
+	}
+	client.json("POST", "/threads/named/resume", `{"definition":`+quoted(path)+`,"route":"approve","at":0}`, &resumed)
+	if resumed.Exit != 1 || !strings.Contains(resumed.Stderr, "answering thread named") {
+		t.Errorf("a stale answer: exit %d\nstderr:\n%s", resumed.Exit, resumed.Stderr)
+	}
+
+	// A runtime key in the body is a flag passed, reported as such in the
+	// options block and refused where "agent resume" would refuse it,
+	// before the answer is recorded.
+	var overridden server.Report
+	client.json("POST", "/threads/named/resume", `{"definition":`+quoted(path)+`,"route":"approve","models":"/no/models.yaml"}`, &overridden)
+	if overridden.Exit != 1 || !strings.Contains(overridden.Stderr, "model configuration /no/models.yaml") {
+		t.Errorf("an override the command refuses: exit %d\nstderr:\n%s", overridden.Exit, overridden.Stderr)
+	}
+	if !strings.Contains(overridden.Stdout, "from the command line") || !strings.Contains(overridden.Stdout, "/no/models.yaml") {
+		t.Errorf("the options block does not report the override:\n%s", overridden.Stdout)
+	}
+	client.json("GET", "/inbox?definition="+path, "", &asks)
+	if len(asks) != 1 || asks[0].Thread != "named" {
+		t.Errorf("a refused resume changed the inbox: %+v", asks)
+	}
+
+	var validated server.Report
+	client.json("GET", "/validate?definition="+path, "", &validated)
+	if validated.Exit != 0 || !strings.Contains(validated.Stdout, path+" is valid") {
+		t.Errorf("validate = %+v", validated)
+	}
+}
+
+// A run over the API is "agent run" with the same flags: an allow rule in
+// the request lets the same call through unattended, and a definition
+// that does not load is refused in the loader's words with exit 1.
+func TestUpRunsWithTheRequestsFlags(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "shout.yaml", shoutDef)
+	client := backendServer(t, home)
+
+	var run server.Report
+	client.json("POST", "/runs", `{"definition":`+quoted(path)+`,"set":["parts=[\"ship it\"]"],"allow":["uppercase(ship*)"]}`, &run)
+	if run.Exit != 0 || !strings.Contains(run.Stdout, `"SHIP IT"`) {
+		t.Errorf("allowed run = %+v", run)
+	}
+
+	var missing server.Report
+	client.json("POST", "/runs", `{"definition":"/no/such.yaml"}`, &missing)
+	if missing.Exit != 1 || missing.Thread != "" || !strings.Contains(missing.Stderr, "/no/such.yaml: no such file") {
+		t.Errorf("missing definition run = %+v", missing)
+	}
+
+	status, body := client.call("GET", "/inbox?definition=/no/such.yaml", "")
+	if status != http.StatusInternalServerError || !strings.Contains(body, "/no/such.yaml: no such file") {
+		t.Errorf("inbox under a missing definition: status %d\n%s", status, body)
+	}
+}
+
+func quoted(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
