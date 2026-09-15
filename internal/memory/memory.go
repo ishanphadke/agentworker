@@ -161,8 +161,8 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 	// only to fail with Dolt's generic message. When no holder file
 	// exists, or it names a dead process or this same one, nothing here
 	// changes and the open proceeds exactly as before.
-	if h, ok := readHolder(holderPath); ok && h.PID != os.Getpid() && processAlive(h.PID) {
-		return nil, fmt.Errorf("memory store %s is held by %s (pid %d), which keeps the directory's lock for its lifetime, so this process cannot open it: stop that process or point at another store; if it has already crashed, remove %s", abs, h.Command, h.PID, holderPath)
+	if h, ok := foreignLiveHolder(holderPath); ok {
+		return nil, heldBy(abs, h, holderPath)
 	}
 
 	dsn := fmt.Sprintf("file://%s?commitname=%s&commitemail=%s",
@@ -173,7 +173,8 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 	}
 	bo := backoff.NewExponentialBackOff()
 	bo.MaxElapsedTime = 30 * time.Second
-	cfg.BackOff = bo
+	watch := &holderWatch{BackOff: bo, path: holderPath}
+	cfg.BackOff = watch
 	connector, err := embedded.NewConnector(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", abs, err)
@@ -182,6 +183,15 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
+		// The retries stopped on a holder, or ctx ended them before a
+		// retry could look and the holder is there now: either way the
+		// loser names the winner rather than the driver's lock message.
+		if watch.held {
+			return nil, heldBy(abs, watch.seen, holderPath)
+		}
+		if h, ok := foreignLiveHolder(holderPath); ok {
+			return nil, heldBy(abs, h, holderPath)
+		}
 		return nil, fmt.Errorf("opening %s: %w", abs, err)
 	}
 
@@ -200,6 +210,55 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 		s.holderPath = holderPath
 	}
 	return s, nil
+}
+
+// holderWatch is the backoff Open hands the driver, wrapped so that every
+// retry re-reads the holder file first. The file is read once before the
+// backoff too, but a holder that took the lock moments ago has not
+// written it yet: Open writes it after init, so two processes starting
+// together each see no file, and without this the loser would back off
+// for the whole MaxElapsedTime and fail with the driver's generic
+// message, never naming the winner. A retry that finds a live foreign
+// holder keeps it and stops the retries, since a lock held for a
+// process's lifetime is not going to free. It is read on the goroutine
+// the driver retries on and looked at only once PingContext has
+// returned.
+type holderWatch struct {
+	backoff.BackOff
+	path string
+	seen holder
+	held bool
+}
+
+func (w *holderWatch) NextBackOff() time.Duration {
+	if h, ok := foreignLiveHolder(w.path); ok {
+		w.seen, w.held = h, true
+		return backoff.Stop
+	}
+	return w.BackOff.NextBackOff()
+}
+
+func (w *holderWatch) Reset() {
+	w.held = false
+	w.BackOff.Reset()
+}
+
+// heldBy is the error an opener gets for a store a live process holds.
+func heldBy(dir string, h holder, holderPath string) error {
+	return fmt.Errorf("memory store %s is held by %s (pid %d), which keeps the directory's lock for its lifetime, so this process cannot open it: stop that process or point at another store; if it has already crashed, remove %s", dir, h.Command, h.PID, holderPath)
+}
+
+// foreignLiveHolder reads the holder file and reports the holder when it
+// names a live process other than this one. This process's own holder is
+// the previous-handle-mid-close case the backoff exists for, and a dead
+// holder is a crash that also freed the lock; neither is a holder to
+// name.
+func foreignLiveHolder(path string) (holder, bool) {
+	h, ok := readHolder(path)
+	if !ok || h.PID == os.Getpid() || !processAlive(h.PID) {
+		return holder{}, false
+	}
+	return h, true
 }
 
 // writeHolder records this process as the directory's lock holder.

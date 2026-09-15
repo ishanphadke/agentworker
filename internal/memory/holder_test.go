@@ -1,8 +1,12 @@
 package memory
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +14,86 @@ import (
 	"testing"
 	"time"
 )
+
+// holdArg turns this test binary into a foreign holder of the store in
+// os.Args[2]: a real process that opens the store with the real Open and
+// keeps the lock. It is what the race test needs and an in-process open
+// cannot be, since a holder with this pid is not foreign. The process
+// then holds open the window Open itself has between taking the lock
+// and writing the holder file, by removing the file it wrote and writing
+// it again only when told to on stdin, so a test can put an opener into
+// the backoff while the file is absent and have it appear mid-backoff.
+// It prints "held" once the lock is taken and "written" once the file is
+// back, and closes the store when stdin ends.
+const holdArg = "hold-store"
+
+func TestMain(m *testing.M) {
+	if len(os.Args) > 2 && os.Args[1] == holdArg {
+		os.Exit(holdStore(os.Args[2]))
+	}
+	os.Exit(m.Run())
+}
+
+func holdStore(dir string) int {
+	s, err := Open(context.Background(), dir, Options{})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer s.Close()
+	path := filepath.Join(dir, holderName)
+	if err := os.Remove(path); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Println("held")
+	in := bufio.NewScanner(os.Stdin)
+	for in.Scan() {
+		if in.Text() == "write" {
+			if err := writeHolder(path); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			fmt.Println("written")
+		}
+	}
+	return 0
+}
+
+// foreignHolder starts the holder process on dir and waits until it has
+// the lock. It returns the process and the pipe that tells it to write
+// its holder file. The process is killed when the test ends.
+func foreignHolder(t *testing.T, dir string) (*exec.Cmd, io.Writer) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], holdArg, dir)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+	lines := bufio.NewScanner(stdout)
+	if !lines.Scan() || lines.Text() != "held" {
+		t.Fatalf("the holder did not take the lock: %q\n%s", lines.Text(), stderr.String())
+	}
+	go func() {
+		for lines.Scan() {
+		}
+	}()
+	return cmd, stdin
+}
 
 // liveForeignHolder writes a .holder into dir naming a real, live process
 // that is not this one (a spawned sleep), with command as its command
@@ -129,5 +213,64 @@ func TestOpenDoesNotFastFailOnItsOwnHolder(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "is held by") {
 		t.Errorf("err = %v, want the ordinary lock path, not the foreign-holder refusal", err)
+	}
+}
+
+// Two openers racing for one store. A, a real Open in another process,
+// holds the lock but has not written its holder file yet, which is the
+// state every Open is in between taking the lock and finishing init, and
+// the state two "agent run"s starting together leave each other in. B,
+// this process, starts 100ms later, reads no holder file, and enters the
+// driver's backoff on the lock. A's file then appears. Before, the file
+// was read once, before the backoff, so B backed off for the whole
+// MaxElapsedTime and failed with the driver's generic message, never
+// naming A. The file is now re-read on every retry, so B names A as
+// soon as A has written it, and stops retrying, since a lock held for a
+// process's lifetime is not going to free.
+func TestOpenNamesAHolderThatAppearsDuringTheBackoff(t *testing.T) {
+	dir := t.TempDir()
+	a, tell := foreignHolder(t, dir)
+	if _, ok := readHolder(filepath.Join(dir, holderName)); ok {
+		t.Fatal("the holder file exists before B starts, so B could name A without the backoff ever running")
+	}
+
+	time.Sleep(100 * time.Millisecond)
+	type outcome struct {
+		err     error
+		elapsed time.Duration
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		start := time.Now()
+		s, err := Open(context.Background(), dir, Options{})
+		if err == nil {
+			s.Close()
+		}
+		done <- outcome{err, time.Since(start)}
+	}()
+
+	// B is in the backoff by now: its first attempt fails on the lock at
+	// once and the file is still absent. A writes it while B waits.
+	time.Sleep(300 * time.Millisecond)
+	if _, err := io.WriteString(tell, "write\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(45 * time.Second):
+		t.Fatal("B never returned")
+	}
+	if got.err == nil {
+		t.Fatal("B opened a store A holds")
+	}
+	for _, want := range []string{"is held by", fmt.Sprintf("(pid %d", a.Process.Pid), holdArg} {
+		if !strings.Contains(got.err.Error(), want) {
+			t.Errorf("B failed after %s with %v, want it to say %q: the holder that appeared during the backoff", got.elapsed, got.err, want)
+		}
+	}
+	if got.elapsed > 15*time.Second {
+		t.Errorf("B took %s to name A, want well under the 30s MaxElapsedTime: the retry that saw the file should have been the last", got.elapsed)
 	}
 }
