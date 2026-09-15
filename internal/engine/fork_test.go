@@ -289,11 +289,12 @@ edges:
 	}
 }
 
-// A fork and a rewind are dated when they were taken, not when the step
-// they copy ran. A store only stamps the field when it is unset, so a copy
-// carrying the source's time would reach the inbox already older than its
-// own expiry. Pending is what shows the difference: the source is past the
-// default limit and left out, and the fork is not.
+// A fork and a rewind of a running step are dated when they were taken,
+// not when the step they copy ran. A store only stamps the field when it
+// is unset, so a copy carrying the source's time would date a new thread's
+// first step, or a rewound thread's new head, to whenever the copied step
+// ran. A park is the exception and keeps its stamp, since the copy is the
+// same question and the same age (see TestForkOfAnOpenAskInheritsItsAge).
 func TestForkAndRewindAreDatedWhenTheyWereTaken(t *testing.T) {
 	ctx := context.Background()
 	cp := NewMemoryCheckpointer()
@@ -303,8 +304,9 @@ func TestForkAndRewindAreDatedWhenTheyWereTaken(t *testing.T) {
 
 	stale := save(t, cp, &Checkpoint{
 		ThreadID:    "t1",
-		Status:      StatusAwaitingApproval,
-		Node:        "quick",
+		Status:      StatusRunning,
+		Node:        "draft",
+		Next:        []string{"quick"},
 		GraphName:   g.Name,
 		Fingerprint: g.Fingerprint(),
 	}, now.Add(-100*24*time.Hour))
@@ -323,18 +325,6 @@ func TestForkAndRewindAreDatedWhenTheyWereTaken(t *testing.T) {
 	}
 	if !rewound.CreatedAt.After(stale.CreatedAt) {
 		t.Errorf("the rewound head is dated %v, want a time past the source's %v", rewound.CreatedAt, stale.CreatedAt)
-	}
-
-	asks, err := Pending(ctx, cp, g, newRunner(), now)
-	if err != nil {
-		t.Fatalf("Pending: %v", err)
-	}
-	waiting := map[string]bool{}
-	for _, a := range asks {
-		waiting[a.ThreadID] = true
-	}
-	if !waiting["t2"] {
-		t.Errorf("the inbox lists %v, want the fork in it: it was taken now, not a hundred days ago", asks)
 	}
 }
 
@@ -789,5 +779,299 @@ func TestForkCarriesThePositionalBookkeepingItDoesNotReset(t *testing.T) {
 	}
 	if !reflect.DeepEqual(forked.Abandoned, from.Abandoned) {
 		t.Errorf("the fork carries Abandoned %v, want the source's %v: a join that can no longer fire still cannot", forked.Abandoned, from.Abandoned)
+	}
+}
+
+// askGraph takes one step and then parks, which is the shape the tests
+// below branch from: a question a person has to answer before the run goes
+// on, with a step before it that a branch may still start from.
+const askGraph = `
+version: v1
+name: ask
+entry: first
+state:
+  outcome: string
+nodes:
+  first:   { kind: function, fn: noop, routes: [on] }
+  guarded: { kind: tool, tool: risky, routes: [done] }
+  after:   { kind: function, fn: noop }
+edges:
+  first:
+    on: guarded
+  guarded:
+    done: after
+`
+
+// askRunner parks guarded with a payload and, on the answer, records the
+// route the person chose in decided and finishes the call. Each entry in
+// decided is one authorized run of the call, which is the side effect the
+// tests below count.
+func askRunner(decided *[]string) parkRunner {
+	return parkRunner{
+		run: func(ctx context.Context, n *Node, s *State) (Result, error) {
+			switch n.ID {
+			case "first":
+				return Result{Route: "on"}, nil
+			case "guarded":
+				return ParkFor(parkQuestion{Call: "rm -rf /"}, "run rm -rf /")
+			}
+			return Result{}, nil
+		},
+		resume: func(ctx context.Context, n *Node, s *State, a Answer) (Result, error) {
+			*decided = append(*decided, a.Route)
+			return Result{Route: "done", Writes: Writes{"outcome": a.Route}}, nil
+		},
+	}
+}
+
+// A parked thread's expiry cannot be deferred by rewinding onto its own
+// parked head. A rewind writes the target again as a new head, dated now,
+// so allowing it moved the expiry a day per rewind, cost a checkpoint each
+// that nothing reclaims since Retain skips a parked thread, and refused
+// the answer the person had been given a link for, because checkStale
+// keys an answer by Seq. The refusal leaves the ask, its expiry and its
+// link exactly where they were.
+func TestRewindCannotDeferAParkedThreadsExpiry(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	g := mustGraph(t, reviewGraph)
+	e := &Executor{Graph: g, Checkpointer: cp}
+	asked := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+
+	parked := save(t, cp, &Checkpoint{
+		ThreadID:    "t1",
+		Status:      StatusAwaitingApproval,
+		Node:        "quick",
+		GraphName:   g.Name,
+		Fingerprint: g.Fingerprint(),
+	}, asked)
+	expires := asked.Add(DefaultApprovalExpiry)
+
+	for day := 1; day <= 10; day++ {
+		head, err := cp.Latest(ctx, "t1")
+		if err != nil {
+			t.Fatalf("day %d: Latest: %v", day, err)
+		}
+		if _, err := e.Rewind(ctx, "t1", head.Seq); err == nil {
+			t.Errorf("day %d: a rewind onto the thread's own parked head was allowed, want it refused", day)
+		}
+	}
+
+	all, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(all) != 1 {
+		t.Errorf("the thread holds %d checkpoints after ten refused self-rewinds, want the 1 it had", len(all))
+	}
+
+	asks, err := Pending(ctx, cp, g, newRunner(), asked.Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	if len(asks) != 1 {
+		t.Fatalf("Pending lists %d ask(s), want the one the thread parked on: %v", len(asks), asks)
+	}
+	if asks[0].Seq != parked.Seq || !asks[0].Expires.Equal(expires) {
+		t.Errorf("the ask is now seq %d expiring %v, want seq %d expiring %v: the expiry was deferred",
+			asks[0].Seq, asks[0].Expires.UTC(), parked.Seq, expires)
+	}
+
+	// The link the person was given still answers the question.
+	if _, err := e.Approve(ctx, "t1", parked.Seq, "", nil); err != nil {
+		t.Errorf("the answer the person holds a link for was refused: %v", err)
+	}
+}
+
+// An ask the sweep abandoned stays abandoned. ExpireApprovals runs in
+// production, and before this a rewind onto the parked checkpoint, or a
+// fork of it or of the abandoned one, put the question back in the inbox
+// under a fresh clock, where it was approved and ran. The step before the
+// ask is still open to a rewind, and a run from there asks again on its
+// own terms: a new question, a new clock, a new link.
+func TestBranchingCannotReviveAnAbandonedAsk(t *testing.T) {
+	ctx := context.Background()
+	var decided []string
+	e, cp := newExec(t, askGraph, askRunner(&decided))
+
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != StatusAwaitingApproval {
+		t.Fatalf("the run is %v, want it parked, so this test proves nothing", parked.Status)
+	}
+	expired, err := ExpireApprovals(ctx, cp, e.Graph, parked.CreatedAt.Add(DefaultApprovalExpiry))
+	if err != nil {
+		t.Fatalf("ExpireApprovals: %v", err)
+	}
+	if len(expired) != 1 || expired[0] != "t1" {
+		t.Fatalf("the sweep abandoned %v, want t1, so this test proves nothing", expired)
+	}
+	abandoned, err := cp.Latest(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if abandoned.Status != StatusApprovalAbandoned {
+		t.Fatalf("the head is %v after the sweep, want approval_abandoned", abandoned.Status)
+	}
+	before, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+
+	refused := []struct {
+		name string
+		do   func() error
+	}{
+		{"a rewind onto the abandoned checkpoint", func() error { _, err := e.Rewind(ctx, "t1", abandoned.Seq); return err }},
+		{"a rewind onto the parked checkpoint", func() error { _, err := e.Rewind(ctx, "t1", parked.Seq); return err }},
+		{"a fork of the abandoned checkpoint", func() error { _, err := e.Fork(ctx, "t1", abandoned.Seq, "t2"); return err }},
+		{"a fork of the parked checkpoint", func() error { _, err := e.Fork(ctx, "t1", parked.Seq, "t3"); return err }},
+	}
+	for _, r := range refused {
+		if err := r.do(); err == nil {
+			t.Errorf("%s was allowed, want it refused: the sweep gave that question up", r.name)
+		}
+	}
+
+	after, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List after the refusals: %v", err)
+	}
+	if len(after) != len(before) {
+		t.Errorf("the refused rewinds appended to t1: %d checkpoints, want the %d it had", len(after), len(before))
+	}
+	for _, id := range []string{"t2", "t3"} {
+		if _, err := cp.Latest(ctx, id); !errors.Is(err, ErrNoCheckpoint) {
+			t.Errorf("the refused fork wrote a checkpoint to %s (%v), want nothing written", id, err)
+		}
+	}
+	asks, err := Pending(ctx, cp, e.Graph, e.Runner, time.Now())
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	if len(asks) != 0 {
+		t.Errorf("Pending lists %d ask(s) after the sweep abandoned the only one, want none: %v", len(asks), asks)
+	}
+	if len(decided) != 0 {
+		t.Errorf("the call was decided %v before anyone was asked again", decided)
+	}
+
+	// The refusal is about the question, not about the thread: the step
+	// before the ask is still a rewind target, and the run asks afresh.
+	earlier := before[0]
+	if earlier.Status != StatusRunning || len(earlier.Next) != 1 || earlier.Next[0] != "guarded" {
+		t.Fatalf("the first checkpoint is %v resuming at %v, want running at guarded, so this test proves nothing", earlier.Status, earlier.Next)
+	}
+	if _, err := e.Rewind(ctx, "t1", earlier.Seq); err != nil {
+		t.Fatalf("rewind to the step before the ask: %v", err)
+	}
+	again, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run after the rewind: %v", err)
+	}
+	if again.Status != StatusAwaitingApproval || again.Seq <= abandoned.Seq {
+		t.Errorf("the rerun is %v at seq %d, want a new ask past the abandoned one at %d", again.Status, again.Seq, abandoned.Seq)
+	}
+}
+
+// A fork of a park the thread has moved past reissues a question the
+// approval machinery already ruled on. checkStale is the one thing that
+// keeps a question from being answered twice and it is scoped to the
+// thread, so before this the fork was a fresh pending ask with the same
+// surface and payload in a thread carrying no record of the decision, and
+// approving it ran the call a second time. Denied is the sharper case: the
+// fork would offer the same call again to be approved.
+func TestForkRefusesAnAskThatWasAlreadyDecided(t *testing.T) {
+	for _, route := range []string{"approve", "deny"} {
+		t.Run(route, func(t *testing.T) {
+			ctx := context.Background()
+			var decided []string
+			e, cp := newExec(t, askGraph, askRunner(&decided))
+
+			parked, err := e.Run(ctx, "t1")
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if parked.Status != StatusAwaitingApproval {
+				t.Fatalf("the run is %v, want it parked, so this test proves nothing", parked.Status)
+			}
+			if _, err := e.Approve(ctx, "t1", parked.Seq, route, nil); err != nil {
+				t.Fatalf("Approve: %v", err)
+			}
+			if _, err := e.Run(ctx, "t1"); err != nil {
+				t.Fatalf("run of the answered thread: %v", err)
+			}
+			if len(decided) != 1 || decided[0] != route {
+				t.Fatalf("the call was decided %v, want [%s] once, so this test proves nothing", decided, route)
+			}
+
+			if _, err := e.Fork(ctx, "t1", parked.Seq, "t2"); err == nil {
+				t.Error("a fork of an ask the person had already decided was allowed, want it refused: it asks the same question again with no record of the decision")
+			}
+			if _, err := cp.Latest(ctx, "t2"); !errors.Is(err, ErrNoCheckpoint) {
+				t.Errorf("the refused fork wrote a checkpoint to t2 (%v), want nothing written", err)
+			}
+			asks, err := Pending(ctx, cp, e.Graph, e.Runner, time.Now())
+			if err != nil {
+				t.Fatalf("Pending: %v", err)
+			}
+			if len(asks) != 0 {
+				t.Errorf("Pending lists %d ask(s) after the refused fork, want none: %v", len(asks), asks)
+			}
+		})
+	}
+}
+
+// A fork of a question still open is the same question asked of a second
+// thread, so it is as old as the source and expires when the source does.
+// The stamp is the one field a fork of a running step replaces, and a fork
+// of a park that took a fresh one would be a way to defer any ask for as
+// long as someone kept forking it.
+func TestForkOfAnOpenAskInheritsItsAge(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	g := mustGraph(t, reviewGraph)
+	e := &Executor{Graph: g, Checkpointer: cp}
+	now := time.Now()
+	asked := now.Add(-2 * 24 * time.Hour)
+
+	source := save(t, cp, &Checkpoint{
+		ThreadID:    "t1",
+		Status:      StatusAwaitingApproval,
+		Node:        "quick",
+		GraphName:   g.Name,
+		Fingerprint: g.Fingerprint(),
+	}, asked)
+
+	forked, err := e.Fork(ctx, "t1", source.Seq, "t2")
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if !forked.CreatedAt.Equal(source.CreatedAt) {
+		t.Errorf("the fork is dated %v, want the source's %v: it is the same question and the same age", forked.CreatedAt, source.CreatedAt)
+	}
+
+	asks, err := Pending(ctx, cp, g, newRunner(), now)
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	if len(asks) != 2 {
+		t.Fatalf("Pending lists %d ask(s), want the source and the fork: %v", len(asks), asks)
+	}
+	expires := asked.Add(DefaultApprovalExpiry)
+	for _, a := range asks {
+		if !a.Expires.Equal(expires) {
+			t.Errorf("%s expires %v, want %v, the limit counted from when the question was first asked", a.ThreadID, a.Expires, expires)
+		}
+	}
+
+	expired, err := ExpireApprovals(ctx, cp, g, expires)
+	if err != nil {
+		t.Fatalf("ExpireApprovals: %v", err)
+	}
+	if len(expired) != 2 {
+		t.Errorf("the sweep abandoned %v, want both the source and the fork: same question, same age", expired)
 	}
 }
