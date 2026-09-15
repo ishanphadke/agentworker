@@ -1146,6 +1146,43 @@ func TestInlineRewritesAParentJoinOnASubgraph(t *testing.T) {
 	}
 }
 
+// An exit that also carries on inside the subgraph is still an exit. The
+// exit set is kept label by label, the way the onward edge is handed out,
+// so a gate that routes minor back into the subgraph and done out of it
+// arrives at the parent's join alongside the node it routes to, and a
+// parent joining on the subgraph waits for both. A rule that recorded an
+// exit only when the node had no edge block of its own would leave the
+// gate off the list and fail the join against its real predecessors.
+func TestInlineAParentJoinWaitsOnAnExitThatAlsoLoopsInside(t *testing.T) {
+	const gateSub = `
+version: v1
+name: gate
+entry: gate
+state:
+  notes: { type: array, reducer: append }
+nodes:
+  gate: { kind: function, fn: gate, routes: [minor, done] }
+  fixup: { kind: function, fn: fixup, routes: [done] }
+edges:
+  gate:
+    minor: fixup
+`
+	// The parent asks for forked.yaml and the resolver hands it the gate:
+	// what the parent joins on is the subgraph node, whatever is inside.
+	g, err := Load([]byte(parentJoiningOnSub), mapResolver{"forked.yaml": gateSub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	n, ok := g.Node("meet")
+	if !ok || n.Join == nil {
+		t.Fatal("meet lost its join")
+	}
+	want := []string{"work.gate", "work.fixup", "other"}
+	if !sameStringSet(want, n.Join.Wait) {
+		t.Errorf("meet joins on %v, want the gate as well as the node it routes to: %v", n.Join.Wait, want)
+	}
+}
+
 // Under wait mode the subgraph has arrived when all of its exits have.
 // The fork inside it and the plain branch beside it settle at different
 // super-steps, and meet must run once, after every one of them wrote.
