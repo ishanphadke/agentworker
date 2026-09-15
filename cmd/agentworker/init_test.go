@@ -185,7 +185,9 @@ func TestInitSaysSoWhenThereIsNoOllama(t *testing.T) {
 // prose to everything, so it never calls the tool a question needs),
 // no-tools (valid enum, and the server refuses any request that offers
 // tools, which is how Ollama answers for a model built without tool
-// support), or embedding (refuses chat, answers embeddings).
+// support), bad-structured (the right tool, prose when none fits, and a
+// route outside the enum, so it fails only the structured-output probe),
+// or embedding (refuses chat, answers embeddings).
 type fakeModel struct {
 	name, digest, behaviour string
 	size                    int64
@@ -289,6 +291,10 @@ func (f *fakeOllama) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if req.ResponseFormat != nil {
+			if m.behaviour == "bad-structured" {
+				w.Write([]byte(`{"choices":[{"message":{"content":"{\"route\":\"nonsense\"}"}}]}`))
+				return
+			}
 			w.Write([]byte(`{"choices":[{"message":{"content":"{\"route\":\"billing\"}"}}]}`))
 			return
 		}
@@ -545,6 +551,34 @@ func TestInitKeepsATriggerHappyModelOutOfEveryAlias(t *testing.T) {
 		}
 		if strings.Contains(stderr, "names no model for fast") {
 			t.Errorf("second init claims it wrote no fast alias into a file it kept:\n%s", stderr)
+		}
+	})
+
+	// The third probe. A model that called tools and held back but
+	// answered the structured-output probe with a route outside the enum
+	// did not pass all three, so it is not fast, and since smart's
+	// fallback wants structured output too, it is not smart either.
+	t.Run("a model that fails the structured-output probe is not fast either", func(t *testing.T) {
+		fake := newFakeOllama(t, fakeModel{name: "odd:7b", digest: "sha256:a", behaviour: "bad-structured", size: 5e9})
+		home := t.TempDir()
+		code, stdout, stderr := initCLI(t, home, "--model-url", fake.url())
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "structured output  no") {
+			t.Fatalf("stdout does not report the failed probe, so this test proves nothing:\n%s", stdout)
+		}
+		aliases, _, err := readModels(home, "")
+		if err != nil {
+			t.Fatalf("the written models.yaml does not read back: %v", err)
+		}
+		for _, alias := range []string{"fast", "smart"} {
+			if got, named := aliases[alias]; named {
+				t.Errorf("alias %s = %q, want it left unnamed: the model failed the structured-output probe", alias, got)
+			}
+		}
+		if !strings.Contains(stderr, "names no model for fast") {
+			t.Errorf("stderr does not say that no fast alias was written:\n%s", stderr)
 		}
 	})
 
