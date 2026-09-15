@@ -180,29 +180,12 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 		return 1
 	}
 
-	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
-	if err != nil {
-		fmt.Fprintf(stderr, "opening the checkpoint store: %v\n", err)
+	stores, ok := openRunStores(home, stderr)
+	if !ok {
 		return 1
 	}
-	defer checkpoints.Close()
-
-	// Opened before the run rather than at the moment of the write, so a
-	// store this machine cannot open refuses the run here instead of
-	// leaving a started thread nothing can inherit from.
-	options, err := openOptions(home)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	defer options.Close()
-
-	spans, err := observability.OpenSQLiteRecorder(filepath.Join(home, "spans.db"))
-	if err != nil {
-		fmt.Fprintf(stderr, "opening the span store: %v\n", err)
-		return 1
-	}
-	defer spans.Close()
+	defer stores.Close()
+	checkpoints, spans := stores.checkpoints, stores.spans
 
 	// An interrupt cancels the run rather than killing it: the executor
 	// turns a dead context into a cancelled checkpoint, so the work up to
@@ -273,34 +256,89 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 
 	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints}
 
-	if _, err := e.Start(ctx, threadID, initial); err != nil {
-		if errors.Is(err, engine.ErrThreadExists) {
-			fmt.Fprintf(stderr, "thread %q already ran in %s, and starting it again would bury it: pass a different --thread\n", threadID, home)
-			return 1
-		}
-		fmt.Fprintf(stderr, "%s: could not start the run: %v\n", o.path, err)
+	if !startThread(ctx, e, stores, threadID, initial, o, home, ": pass a different --thread", o.path, stderr) {
 		return 1
-	}
-
-	// What this run was invoked with is recorded beside the thread, so a
-	// later "agent resume" builds this runtime rather than a default one.
-	// After Start, so a run refused for a thread id already in use cannot
-	// overwrite that thread's record on the way to failing.
-	//
-	// A failure here is reported and the run goes on, the same trade
-	// expireStaleApprovals makes: the run is sound and the graph is
-	// already moving, so bookkeeping that could not be written is worth
-	// saying out loud and not worth refusing the work over. What it costs
-	// is inheritance, which is why the report says so rather than only
-	// naming the error.
-	if err := options.Save(ctx, threadID, optionsOf(o)); err != nil {
-		fmt.Fprintf(stderr, "%v\nresuming thread %s will fall back to this build's defaults rather than inheriting these flags\n", err, threadID)
 	}
 
 	fmt.Fprintf(stdout, "running %q as thread %s\n", g.Name, threadID)
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
 	return driveToCompletion(ctx, e, mem, threadID, stdout, stderr)
+}
+
+// runStores are the three stores under the home that every run opens:
+// the checkpoints it is written into, the record of what it was invoked
+// with, and the spans its calls leave. They are opened together because
+// a run that cannot open one of them cannot start, and closed together
+// for the same reason. The options store is opened before the run rather
+// than at the moment of its one write, so a store this machine cannot
+// open refuses the run here instead of leaving a started thread nothing
+// can inherit from.
+type runStores struct {
+	checkpoints *engine.SQLiteCheckpointer
+	options     *optionStore
+	spans       *observability.SQLiteRecorder
+}
+
+// openRunStores opens all three, reporting what failed and closing what
+// it had already opened. false means the caller should exit.
+func openRunStores(home string, stderr io.Writer) (*runStores, bool) {
+	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
+	if err != nil {
+		fmt.Fprintf(stderr, "opening the checkpoint store: %v\n", err)
+		return nil, false
+	}
+	options, err := openOptions(home)
+	if err != nil {
+		checkpoints.Close()
+		fmt.Fprintln(stderr, err)
+		return nil, false
+	}
+	spans, err := observability.OpenSQLiteRecorder(filepath.Join(home, spansName))
+	if err != nil {
+		options.Close()
+		checkpoints.Close()
+		fmt.Fprintf(stderr, "opening the span store: %v\n", err)
+		return nil, false
+	}
+	return &runStores{checkpoints: checkpoints, options: options, spans: spans}, true
+}
+
+func (s *runStores) Close() {
+	s.spans.Close()
+	s.options.Close()
+	s.checkpoints.Close()
+}
+
+// startThread starts the run and records what it was invoked with beside
+// the thread, which every command that begins a run does in that order.
+//
+// The record is what lets a later "agent resume" build this runtime
+// rather than a default one. It is written after Start, so a run refused
+// for a thread id already in use cannot overwrite that thread's record
+// on the way to failing. A failure writing it is reported and the run
+// goes on, the same trade expireStaleApprovals makes: the run is sound
+// and the graph is already moving, so bookkeeping that could not be
+// written is worth saying out loud and not worth refusing the work over.
+// What it costs is inheritance, which is why the report says so rather
+// than only naming the error.
+//
+// hint is what to add when the thread id is already in use, which only a
+// caller whose id came from a flag has advice about, and what names the
+// run in the report of any other failure to start.
+func startThread(ctx context.Context, e *engine.Executor, stores *runStores, threadID string, initial engine.Writes, o runOptions, home, hint, what string, stderr io.Writer) bool {
+	if _, err := e.Start(ctx, threadID, initial); err != nil {
+		if errors.Is(err, engine.ErrThreadExists) {
+			fmt.Fprintf(stderr, "thread %q already ran in %s, and starting it again would bury it%s\n", threadID, home, hint)
+			return false
+		}
+		fmt.Fprintf(stderr, "%s: could not start the run: %v\n", what, err)
+		return false
+	}
+	if err := stores.options.Save(ctx, threadID, optionsOf(o)); err != nil {
+		fmt.Fprintf(stderr, "%v\nresuming thread %s will fall back to this build's defaults rather than inheriting these flags\n", err, threadID)
+	}
+	return true
 }
 
 // driveToCompletion runs a thread the executor has already been seeded

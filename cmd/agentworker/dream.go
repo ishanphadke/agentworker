@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/memory"
 	"github.com/ishanphadke/agentworker/internal/models"
-	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/permissions"
 	"github.com/ishanphadke/agentworker/internal/scheduler"
 )
@@ -52,12 +50,29 @@ func dreamingRun(home string, stdout, stderr io.Writer) func(context.Context, sc
 // not predict, a call to a surface no rule anticipated, is the pass
 // failing rather than the pass waiting: see driveUnattended.
 //
-// Two things a definition's run gets are left out on purpose. Nothing
+// Three things a definition's run gets are left out on purpose. Nothing
 // mounts this machine's MCP servers, since the pass names only the
 // memory tools and the agent loop refuses a tool its node does not
 // declare, so a mounted server would be a process started for nothing.
-// And document_extract is rooted nowhere, since the pass has no
-// definition directory to read from and calls no extractor.
+// document_extract is rooted nowhere, since the pass has no definition
+// directory to read from and calls no extractor. And nothing seeds the
+// run, since an agent node declares no inputs and the prompt is the
+// whole of what the loop starts from.
+//
+// What is left of that "runDefinition over a graph instead of a file" is
+// the order every run's start has: open the home, build the rules, read
+// the aliases, open the stores, sweep expired approvals, open memory,
+// build the embedder, build the registry, check the contracts, start the
+// thread, drive it. Two stretches of it are shared outright rather than
+// copied, openRunStores and startThread, which is where a silent drift
+// had already done damage: the approval sweep beside them was a copied
+// line no test held, and dropping it passed. The rest is one line per
+// step with its own report, and a helper carrying each difference as a
+// parameter would be longer than the two lists and harder to read than
+// either. So what has to be kept in step by hand is the order and the
+// set: a step added to runDefinition that any run needs belongs here
+// too, and the three absences above are the only ones that are on
+// purpose.
 func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) int {
 	if o.memoryDir == "" || o.memoryGroup == "" {
 		fmt.Fprintln(stderr, "dreaming: a memory store and group are what the pass consolidates, and neither was given")
@@ -118,31 +133,16 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 		return 1
 	}
 
-	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
-	if err != nil {
-		fmt.Fprintf(stderr, "opening the checkpoint store: %v\n", err)
+	stores, ok := openRunStores(home, stderr)
+	if !ok {
 		return 1
 	}
-	defer checkpoints.Close()
-
-	options, err := openOptions(home)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	defer options.Close()
-
-	spans, err := observability.OpenSQLiteRecorder(filepath.Join(home, spansName))
-	if err != nil {
-		fmt.Fprintf(stderr, "opening the span store: %v\n", err)
-		return 1
-	}
-	defer spans.Close()
+	defer stores.Close()
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
 
-	expireStaleApprovals(ctx, checkpoints, g, stderr)
+	expireStaleApprovals(ctx, stores.checkpoints, g, stderr)
 
 	// Opened without creating the group, unlike every other run: see
 	// openMemoryStore and requireGroup.
@@ -165,7 +165,7 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 		return 1
 	}
 
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed, "", filepath.Join(home, transcriptsDir), nil)
+	registry, err := registryOver(rules, stores.spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed, "", filepath.Join(home, transcriptsDir), nil)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -180,17 +180,11 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 		return 1
 	}
 
-	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints}
-	if _, err := e.Start(ctx, threadID, nil); err != nil {
-		if errors.Is(err, engine.ErrThreadExists) {
-			fmt.Fprintf(stderr, "thread %q already ran in %s, and starting it again would bury it\n", threadID, home)
-			return 1
-		}
-		fmt.Fprintf(stderr, "dreaming: could not start the run: %v\n", err)
+	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: stores.checkpoints}
+	// No hint about choosing another thread id: a dream's is generated,
+	// so there is no flag for an operator to change.
+	if !startThread(ctx, e, stores, threadID, nil, o, home, "", "dreaming", stderr) {
 		return 1
-	}
-	if err := options.Save(ctx, threadID, optionsOf(o)); err != nil {
-		fmt.Fprintf(stderr, "%v\nresuming thread %s will fall back to this build's defaults rather than inheriting these flags\n", err, threadID)
 	}
 
 	fmt.Fprintf(stdout, "running %q over memory group %q as thread %s\n", g.Name, o.memoryGroup, threadID)
