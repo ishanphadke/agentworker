@@ -379,6 +379,15 @@ func under(parent, name string) string {
 	return parent + "/" + name
 }
 
+// beforeDocumentOpen runs in readDocument's window between its checks
+// and its open, and is nil outside tests. readApproved is what closes
+// that window, but a guard can be wired so that it never fires (a fresh
+// stat at the call site would hand it the swapped file as its own
+// approval) and no test that only calls readApproved can see that. A
+// test that lands a swap here, on purpose, pins the wiring as well as
+// the comparison (agentworker-g42).
+var beforeDocumentOpen func()
+
 // readDocument performs the read the handler was asked for, refusing
 // everything DocumentExtractTool's doc says it refuses. It re-derives
 // the path from the raw argument rather than trusting anything the
@@ -447,6 +456,9 @@ func readDocument(root, path string) (string, error) {
 
 	if err := checkDocumentType(rel); err != nil {
 		return "", err
+	}
+	if beforeDocumentOpen != nil {
+		beforeDocumentOpen()
 	}
 	return readApproved(dir, rel, info)
 }
@@ -555,6 +567,10 @@ func checkDocumentMode(rel string, mode fs.FileMode) error {
 // Planting the link needs pre-existing state on disk, because no shipped
 // tool lets a model create one, so this is a hardening of a bounded
 // reach rather than a live hole being plugged.
+//
+// canonicalName leans on this refusal as well: it matches names on
+// identity, which a hard link shares between all of its names, so
+// relaxing this reopens the aliasing described there (agentworker-g42).
 func checkNoHardLink(rel string, info fs.FileInfo) error {
 	n, ok := documentLinkCount(info)
 	if !ok || n <= 1 {

@@ -947,6 +947,37 @@ func TestDocumentExtractRefusesAFileSwappedBetweenTheCheckAndTheOpen(t *testing.
 	}
 }
 
+// The guard has to be wired where readDocument opens the file, not only
+// correct in readApproved: a fresh stat at the call site would hand
+// readApproved the swapped file as its own approval, and the previous
+// test, which calls readApproved directly, would never know. This one
+// drives the real read through the handler and lands the swap in the
+// window itself, through beforeDocumentOpen, so the refusal has to come
+// from the wiring readDocument actually has (agentworker-g42).
+func TestDocumentExtractRefusesASwapLandedInItsOwnWindow(t *testing.T) {
+	root, _ := documentRoot(t)
+	writeDoc(t, filepath.Join(root, "other.md"), "the other one\n")
+	swapped := false
+	beforeDocumentOpen = func() {
+		if err := os.Rename(filepath.Join(root, "other.md"), filepath.Join(root, "contract.md")); err != nil {
+			t.Fatalf("Rename: %v", err)
+		}
+		swapped = true
+	}
+	t.Cleanup(func() { beforeDocumentOpen = nil })
+
+	text, err := extract(t, root, "contract.md")
+	if !swapped {
+		t.Fatal("the swap never landed, so this proved nothing about the window")
+	}
+	if err == nil {
+		t.Fatalf("extract read %q from a file swapped in between its checks and its open, want a refusal", text)
+	}
+	if !strings.Contains(err.Error(), "changed between the check and the open") {
+		t.Errorf("error is %q, want one saying the file changed between the check and the open", err)
+	}
+}
+
 // A directory the process may traverse but not list is the one shape
 // that defeats canonicalization, and the answer is to refuse rather than
 // guess (agentworker-lds): canonicalName cannot list the parent, says
