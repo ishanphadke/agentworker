@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/memory"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/scheduler"
 )
@@ -137,6 +138,20 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 		}
 		definitions = append(definitions, s.Definition)
 	}
+	if cfg.Dreaming != nil {
+		if err := checkRuntimePaths(scheduler.Schedule{Options: cfg.Dreaming.Options}); err != nil {
+			fmt.Fprintf(stderr, "dreaming: %v\n", err)
+			return 1
+		}
+		// The block's definition is the pass over the group it names, so
+		// building it here is what loading a schedule's definition is: a
+		// group the store would refuse is refused at startup rather than
+		// at three tomorrow, and every morning after.
+		if _, err := memory.Dreaming(cfg.Dreaming.Options.MemoryGroup); err != nil {
+			fmt.Fprintf(stderr, "dreaming: %v\n", err)
+			return 1
+		}
+	}
 
 	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
 	if err != nil {
@@ -159,11 +174,18 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 		Load:          load,
 		CheckpointTTL: cfg.CheckpointTTL,
 		SpanTTL:       cfg.SpanTTL,
+		Memory:        memorySweep(cfg),
 		Log:           stdout,
 	}
 	jobs := []scheduler.Job{housekeeping.Job()}
 	for _, s := range cfg.Schedules {
 		jobs = append(jobs, scheduler.Job{Name: s.Name, Trigger: s.Trigger, Run: scheduledRun(home, s, stdout, stderr)})
+	}
+	// Dreaming goes last in line, so a dream due at the same moment as a
+	// schedule consolidates what that run left rather than running ahead
+	// of it.
+	if cfg.Dreaming != nil {
+		jobs = append(jobs, cfg.Dreaming.Job(dreamingRun(home, stdout, stderr)))
 	}
 
 	fmt.Fprintf(stdout, "scheduling %d jobs from %s\n", len(jobs), path)
@@ -181,6 +203,83 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 	}
 	fmt.Fprintln(stdout, "stopped")
 	return 0
+}
+
+// memorySweep is housekeeping's orphan run-branch sweep over the memory
+// stores this machine's schedule names, or nil when it names none.
+//
+// A run branch is deleted by the completion that merges or discards it,
+// and nothing deletes one whose completion never ran. A process killed
+// mid-run, a dream that stopped where nothing could finish it, a thread
+// whose checkpoints were later swept: each leaves one branch, forever,
+// and Store.Runs had no caller outside its own tests. This is that
+// caller. What may be deleted is decided by the store
+// (Store.OrphanRunBranches) against the threads the checkpoint store
+// still holds, so a branch belonging to anything that might still be
+// resumed, rewound or retried is kept.
+//
+// The store is opened for the sweep and closed again, because one
+// process holds its directory lock and this daemon deliberately never
+// does: every job that uses memory opens it for its own duration, jobs
+// run one at a time, and this sweep is one more job. Each store is swept
+// on its own, so one that will not open costs only its own branches.
+func memorySweep(cfg *scheduler.Config) func(context.Context, []string) ([]string, error) {
+	seen := map[string]bool{}
+	var dirs []string
+	add := func(dir string) {
+		if dir == "" || seen[dir] {
+			return
+		}
+		seen[dir] = true
+		dirs = append(dirs, dir)
+	}
+	for _, s := range cfg.Schedules {
+		add(s.Options.MemoryDir)
+	}
+	if cfg.Dreaming != nil {
+		add(cfg.Dreaming.Options.MemoryDir)
+	}
+	if len(dirs) == 0 {
+		return nil
+	}
+	return func(ctx context.Context, threads []string) ([]string, error) {
+		var swept []string
+		var errs []error
+		for _, dir := range dirs {
+			branches, err := sweepStore(ctx, dir, threads)
+			swept = append(swept, branches...)
+			if err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return swept, errors.Join(errs...)
+	}
+}
+
+// sweepStore discards one store's orphan run branches. A branch that
+// will not discard is reported and the rest still go, the way every
+// other sweep here treats one failure.
+func sweepStore(ctx context.Context, dir string, threads []string) ([]string, error) {
+	store, err := memory.Open(ctx, dir, memory.Options{})
+	if err != nil {
+		return nil, fmt.Errorf("opening the memory store %s: %w", dir, err)
+	}
+	defer store.Close()
+
+	branches, err := store.OrphanRunBranches(ctx, threads)
+	if err != nil {
+		return nil, fmt.Errorf("listing orphan run branches in %s: %w", dir, err)
+	}
+	var swept []string
+	var errs []error
+	for _, branch := range branches {
+		if err := store.Discard(ctx, memory.Run{Branch: branch}); err != nil {
+			errs = append(errs, fmt.Errorf("discarding %s in %s: %w", branch, dir, err))
+			continue
+		}
+		swept = append(swept, branch)
+	}
+	return swept, errors.Join(errs...)
 }
 
 // checkRuntimePaths refuses a schedule whose runtime flags name a path

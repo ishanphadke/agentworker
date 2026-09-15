@@ -324,10 +324,18 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 // model no chance to comply. A bare deny never reaches here, since it
 // hides the tool from the request that would have named it.
 //
-// Every other failure does fail the node: a tool whose handler errored
-// fails a tool node too, and a span that could not be recorded is the one
-// thing that must never be carried on from (see
-// internal/observability/README.md).
+// Nor does a call the tool refused the arguments of. That is the same
+// failure from the other side, and the same thing can act on it, so a
+// *tools.ArgumentError comes back as that call's result too. A tool node
+// still fails on one, because a node's arguments come from channels and
+// nothing in the run can pick different ones; the difference is the
+// caller, not the error.
+//
+// Every other failure does fail the node: a tool whose handler failed at
+// anything but its arguments fails a tool node too, an abandoned call is
+// not an invitation to make it again (see tools.TimeoutError), and a span
+// that could not be recorded is the one thing that must never be carried
+// on from (see internal/observability/README.md).
 func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bool, err error) {
 	for len(p.Pending) > 0 {
 		call := p.Pending[0]
@@ -367,14 +375,40 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 }
 
 // reportRefusal turns a dispatch failure into the model's next input when
-// it is a denial, and hands it back otherwise. See settle for the split.
+// the model is what can act on it, and hands it back otherwise. See
+// settle for the split and what each side of it costs.
+//
+// Two failures qualify, and they are one failure seen from two sides. A
+// *tools.DeniedError is the rules saying this tool may be used and these
+// arguments may not. A *tools.ArgumentError is the tool saying it, about
+// a missing argument or one it will not accept. Either way the model
+// picking different arguments is the only thing that resolves it, and
+// until this reported the second one a single malformed call killed the
+// whole node: an unattended dreaming pass lost four runs in eight to
+// "update_memory: a block write needs a label" and "read_memory needs a
+// query", throwing away every consolidation the loop had already made.
+//
+// Which of a tool's own failures is which is the tool's to declare
+// through tools.Invalidf and never this loop's to guess from the text,
+// so a handler that has not thought about the question still fails the
+// node, which is the safe default.
+//
+// Nothing here bounds how often a model may be told to try again. The
+// node's token budget does: every correction costs a turn, loop checks
+// the budget before each one, and a model that never gets the arguments
+// right ends in a *BudgetError rather than going round forever.
 func (p *Park) reportRefusal(call models.ToolCall, err error) error {
 	var denied *tools.DeniedError
-	if !errors.As(err, &denied) {
-		return err
+	if errors.As(err, &denied) {
+		p.Conversation = append(p.Conversation, models.ToolResult(call, denied.Error()))
+		return nil
 	}
-	p.Conversation = append(p.Conversation, models.ToolResult(call, denied.Error()))
-	return nil
+	var invalid *tools.ArgumentError
+	if errors.As(err, &invalid) {
+		p.Conversation = append(p.Conversation, models.ToolResult(call, invalid.Error()))
+		return nil
+	}
+	return err
 }
 
 // record files what one allowed call produced: into the writes the node

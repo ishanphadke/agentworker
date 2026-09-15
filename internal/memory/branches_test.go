@@ -2,6 +2,8 @@ package memory
 
 import (
 	"context"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -304,5 +306,65 @@ func TestRunsListsAll(t *testing.T) {
 	}
 	if hasBranch(t, s, r1.Branch) {
 		t.Fatal("run listed by Runs must be discardable")
+	}
+}
+
+// Nothing in the store ever deletes a branch except the completion that
+// merges or discards it, so a run whose completion never ran leaves one
+// forever. OrphanRunBranches is what a housekeeping pass asks to find
+// them: every run branch no thread the caller still holds could have
+// forked. The conservative half matters as much as the other: a thread
+// that is still known keeps its branch, whatever state it is in,
+// because that branch is the only copy of what the run wrote.
+func TestOrphanRunBranches(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+
+	live := testRun(t, s, "g1", "still-running")
+	parked := testRun(t, s, "g2", "waiting for a person")
+	dead := testRun(t, s, "g1", "killed mid-pass")
+	alsoDead := testRun(t, s, "g2", "checkpoints swept away")
+
+	orphans, err := s.OrphanRunBranches(ctx, []string{"still-running", "waiting for a person", "a thread that forked nothing"})
+	if err != nil {
+		t.Fatalf("OrphanRunBranches: %v", err)
+	}
+	want := []string{dead.Branch, alsoDead.Branch}
+	sort.Strings(want)
+	sort.Strings(orphans)
+	if !reflect.DeepEqual(orphans, want) {
+		t.Errorf("orphans = %v, want %v", orphans, want)
+	}
+	for _, kept := range []string{live.Branch, parked.Branch} {
+		for _, got := range orphans {
+			if got == kept {
+				t.Errorf("%s was reported an orphan, and its thread is still in the store", kept)
+			}
+		}
+	}
+
+	// Discarding one is what the sweep does with it, and the handle
+	// needs nothing but the name.
+	if err := s.Discard(ctx, Run{Branch: dead.Branch}); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+	left, err := s.OrphanRunBranches(ctx, []string{"still-running", "waiting for a person"})
+	if err != nil {
+		t.Fatalf("OrphanRunBranches after discard: %v", err)
+	}
+	if len(left) != 1 || left[0] != alsoDead.Branch {
+		t.Errorf("orphans after discarding one = %v, want only %s", left, alsoDead.Branch)
+	}
+
+	// No threads at all is an empty checkpoint store, where every run
+	// branch really is an orphan. A caller that could not read its
+	// threads must not reach this, which is why housekeeping skips the
+	// sweep when the list failed to load.
+	all, err := s.OrphanRunBranches(ctx, nil)
+	if err != nil {
+		t.Fatalf("OrphanRunBranches(nil): %v", err)
+	}
+	if len(all) != 3 {
+		t.Errorf("orphans with no threads = %v, want all three surviving branches", all)
 	}
 }

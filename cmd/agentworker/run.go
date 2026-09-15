@@ -185,29 +185,12 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 		return 1
 	}
 
-	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
-	if err != nil {
-		fmt.Fprintf(stderr, "opening the checkpoint store: %v\n", err)
+	stores, ok := openRunStores(home, stderr)
+	if !ok {
 		return 1
 	}
-	defer checkpoints.Close()
-
-	// Opened before the run rather than at the moment of the write, so a
-	// store this machine cannot open refuses the run here instead of
-	// leaving a started thread nothing can inherit from.
-	options, err := openOptions(home)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	defer options.Close()
-
-	spans, err := observability.OpenSQLiteRecorder(filepath.Join(home, "spans.db"))
-	if err != nil {
-		fmt.Fprintf(stderr, "opening the span store: %v\n", err)
-		return 1
-	}
-	defer spans.Close()
+	defer stores.Close()
+	checkpoints, spans := stores.checkpoints, stores.spans
 
 	// An interrupt cancels the run rather than killing it: the executor
 	// turns a dead context into a cancelled checkpoint, so the work up to
@@ -278,34 +261,89 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 
 	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints, Enter: o.live.enter}
 
-	if _, err := e.Start(ctx, threadID, initial); err != nil {
-		if errors.Is(err, engine.ErrThreadExists) {
-			fmt.Fprintf(stderr, "thread %q already ran in %s, and starting it again would bury it: pass a different --thread\n", threadID, home)
-			return 1
-		}
-		fmt.Fprintf(stderr, "%s: could not start the run: %v\n", o.path, err)
+	if !startThread(ctx, e, stores, threadID, initial, o, home, ": pass a different --thread", o.path, stderr) {
 		return 1
-	}
-
-	// What this run was invoked with is recorded beside the thread, so a
-	// later "agent resume" builds this runtime rather than a default one.
-	// After Start, so a run refused for a thread id already in use cannot
-	// overwrite that thread's record on the way to failing.
-	//
-	// A failure here is reported and the run goes on, the same trade
-	// expireStaleApprovals makes: the run is sound and the graph is
-	// already moving, so bookkeeping that could not be written is worth
-	// saying out loud and not worth refusing the work over. What it costs
-	// is inheritance, which is why the report says so rather than only
-	// naming the error.
-	if err := options.Save(ctx, threadID, optionsOf(o)); err != nil {
-		fmt.Fprintf(stderr, "%v\nresuming thread %s will fall back to this build's defaults rather than inheriting these flags\n", err, threadID)
 	}
 
 	fmt.Fprintf(stdout, "running %q as thread %s\n", g.Name, threadID)
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
 	return driveToCompletion(ctx, e, mem, threadID, stdout, stderr)
+}
+
+// runStores are the three stores under the home that every run opens:
+// the checkpoints it is written into, the record of what it was invoked
+// with, and the spans its calls leave. They are opened together because
+// a run that cannot open one of them cannot start, and closed together
+// for the same reason. The options store is opened before the run rather
+// than at the moment of its one write, so a store this machine cannot
+// open refuses the run here instead of leaving a started thread nothing
+// can inherit from.
+type runStores struct {
+	checkpoints *engine.SQLiteCheckpointer
+	options     *optionStore
+	spans       *observability.SQLiteRecorder
+}
+
+// openRunStores opens all three, reporting what failed and closing what
+// it had already opened. false means the caller should exit.
+func openRunStores(home string, stderr io.Writer) (*runStores, bool) {
+	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
+	if err != nil {
+		fmt.Fprintf(stderr, "opening the checkpoint store: %v\n", err)
+		return nil, false
+	}
+	options, err := openOptions(home)
+	if err != nil {
+		checkpoints.Close()
+		fmt.Fprintln(stderr, err)
+		return nil, false
+	}
+	spans, err := observability.OpenSQLiteRecorder(filepath.Join(home, spansName))
+	if err != nil {
+		options.Close()
+		checkpoints.Close()
+		fmt.Fprintf(stderr, "opening the span store: %v\n", err)
+		return nil, false
+	}
+	return &runStores{checkpoints: checkpoints, options: options, spans: spans}, true
+}
+
+func (s *runStores) Close() {
+	s.spans.Close()
+	s.options.Close()
+	s.checkpoints.Close()
+}
+
+// startThread starts the run and records what it was invoked with beside
+// the thread, which every command that begins a run does in that order.
+//
+// The record is what lets a later "agent resume" build this runtime
+// rather than a default one. It is written after Start, so a run refused
+// for a thread id already in use cannot overwrite that thread's record
+// on the way to failing. A failure writing it is reported and the run
+// goes on, the same trade expireStaleApprovals makes: the run is sound
+// and the graph is already moving, so bookkeeping that could not be
+// written is worth saying out loud and not worth refusing the work over.
+// What it costs is inheritance, which is why the report says so rather
+// than only naming the error.
+//
+// hint is what to add when the thread id is already in use, which only a
+// caller whose id came from a flag has advice about, and what names the
+// run in the report of any other failure to start.
+func startThread(ctx context.Context, e *engine.Executor, stores *runStores, threadID string, initial engine.Writes, o runOptions, home, hint, what string, stderr io.Writer) bool {
+	if _, err := e.Start(ctx, threadID, initial); err != nil {
+		if errors.Is(err, engine.ErrThreadExists) {
+			fmt.Fprintf(stderr, "thread %q already ran in %s, and starting it again would bury it%s\n", threadID, home, hint)
+			return false
+		}
+		fmt.Fprintf(stderr, "%s: could not start the run: %v\n", what, err)
+		return false
+	}
+	if err := stores.options.Save(ctx, threadID, optionsOf(o)); err != nil {
+		fmt.Fprintf(stderr, "%v\nresuming thread %s will fall back to this build's defaults rather than inheriting these flags\n", err, threadID)
+	}
+	return true
 }
 
 // driveToCompletion runs a thread the executor has already been seeded
@@ -329,6 +367,40 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 // report for the same reason and before memory settles, so the two
 // commands retain alike as well.
 func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
+	return drive(ctx, e, mem, threadID, parkAnswerable, stdout, stderr)
+}
+
+// driveUnattended is driveToCompletion for a run nobody can answer: a
+// park is the run failing rather than the run waiting.
+//
+// Only the dreaming pass takes it, and the reason is the pass's, not a
+// preference. It runs at three in the morning over a graph that exists
+// only in Go, so an ask it raises has no person awake to answer it and
+// no definition for "agent resume" to name. Left parked it would wait
+// for a resume that cannot be typed, be reported to the scheduler as
+// the job done, and hold the run branch it forked until something swept
+// it. Everything the rules can be asked about before the model is paid
+// for is refused there instead (see runDreaming); what is left is a
+// surface no check could predict, and the honest answer to it is that
+// the pass failed.
+func driveUnattended(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
+	return drive(ctx, e, mem, threadID, parkUnanswerable, stdout, stderr)
+}
+
+// parkPolicy is what a run's caller does when the run stops to ask.
+type parkPolicy int
+
+const (
+	// parkAnswerable is every command a person runs: the thread waits,
+	// the report says how to answer it, and exitParked says so.
+	parkAnswerable parkPolicy = iota
+
+	// parkUnanswerable is a run started by nothing a person is watching:
+	// there is nobody to wait for, so the park is the failure it is.
+	parkUnanswerable
+)
+
+func drive(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, park parkPolicy, stdout, stderr io.Writer) int {
 	g := e.Graph
 
 	final, err := e.Run(ctx, threadID)
@@ -354,6 +426,16 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 		return mergeRunMemory(ctx, mem, threadID, stderr)
 
 	case engine.StatusAwaitingApproval:
+		if park == parkUnanswerable {
+			// The thread stays parked, which is what it is, and the
+			// next start's approval sweep abandons it. What must not
+			// wait is the branch: nothing will ever resume this run, so
+			// its writes are discarded now rather than left for a sweep
+			// to find years later.
+			reportUnanswerable(stderr, g, final)
+			discardRunMemory(ctx, mem, threadID, stderr)
+			return 1
+		}
 		reportParked(stdout, g, final)
 		return exitParked
 
@@ -560,12 +642,27 @@ func toolRunnerOver(rules permissions.RuleSet, rec observability.Recorder, mem *
 // memory must not pay either. CreateGroup is idempotent, which makes the
 // group flag self-serve: naming a group is what creates it.
 func openMemory(ctx context.Context, o runOptions) (*memory.Store, error) {
+	return openMemoryStore(ctx, o, true)
+}
+
+// openMemoryStore is openMemory with the group creation made a choice.
+//
+// Creating is what a run wants. The user named the group they mean to
+// write into, CreateGroup is idempotent, and a first run into a new
+// group is the ordinary way one begins. It is not what a pass over what
+// a group already holds wants: there, self-serve creation turns a
+// misspelled group into an empty one that is consolidated successfully
+// every night and never says so. See runDreaming, which passes false.
+func openMemoryStore(ctx context.Context, o runOptions, create bool) (*memory.Store, error) {
 	if o.memoryDir == "" {
 		return nil, nil
 	}
 	s, err := memory.Open(ctx, o.memoryDir, memory.Options{})
 	if err != nil {
 		return nil, fmt.Errorf("opening the memory store: %w", err)
+	}
+	if !create {
+		return s, nil
 	}
 	if err := s.CreateGroup(ctx, o.memoryGroup); err != nil {
 		s.Close()
@@ -1090,6 +1187,24 @@ func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
 		route = choices[0]
 	}
 	fmt.Fprintf(w, "answer it with: agentworker agent resume <definition> %s %s --at %d\n", cp.ThreadID, route, cp.Seq)
+}
+
+// reportUnanswerable says why a park nobody can answer is the run
+// failing: what it stopped to ask about, so an operator can write the
+// rule that settles it, and what became of the run's memory, so nobody
+// goes looking for a branch that is gone.
+func reportUnanswerable(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
+	kind := "unknown"
+	if n, found := g.Node(cp.Node); found {
+		kind = n.Kind.String()
+	}
+	fmt.Fprintf(w, "thread %s stopped at node %q (%s) to ask a person, and nothing started it can answer\n", cp.ThreadID, cp.Node, kind)
+	if cp.ParkSurface != "" {
+		fmt.Fprintf(w, "  surface    %s\n", cp.ParkSurface)
+	}
+	fmt.Fprintf(w, "  checkpoint %d\n", cp.Seq)
+	fmt.Fprintf(w, "allow or deny that surface in your permission rules so the next run does not stop on it\n")
+	fmt.Fprintf(w, "the run's memory branch is discarded, and a later run's approval sweep abandons the thread once it is past its expiry\n")
 }
 
 // writeWaiting renders one waiting thread the way both a parked run's

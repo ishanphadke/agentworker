@@ -411,3 +411,62 @@ func TestARefusedSurfaceIsADenyWithNoRuleAndCannotFinishAnAsk(t *testing.T) {
 		t.Errorf("Finish recorded a span for a call it could not check against its ask: %d spans, want the one from Dispatch", len(rec.all()))
 	}
 }
+
+// A Handler that refuses the call's arguments comes back as an
+// *ArgumentError carrying the tool's name, with the Allow span recorded
+// and its outcome failed: permissions allowed the call and the tool is
+// what turned it down, so recording a deny here would name the allowing
+// rule as the one that refused it. The error stays an ordinary node
+// failure, which is what keeps a tool node routing around it as before.
+// Only internal/agents, whose caller can pick different arguments,
+// treats it as an invitation.
+func TestDispatchReportsAHandlersArgumentRefusalAsAnArgumentError(t *testing.T) {
+	reg := NewRegistry()
+	inner := errors.New("a block write needs a label")
+	if err := reg.Register(Tool{
+		Name:    "fussy",
+		Surface: func(map[string]any) string { return "s" },
+		Handler: func(context.Context, map[string]any) (engine.Writes, error) {
+			return nil, Invalid(inner)
+		},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	rec := &spyRecorder{}
+	tr, err := NewToolRunner(reg, mustRuleSet(t, nil, nil, []string{"fussy"}), rec)
+	if err != nil {
+		t.Fatalf("NewToolRunner: %v", err)
+	}
+
+	_, ask, err := tr.Dispatch(threadContext(t, "t1"), Call{Tool: "fussy"})
+	if ask != nil {
+		t.Fatalf("Dispatch asked, want it to report the refusal")
+	}
+	var invalid *ArgumentError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("Dispatch err = %v, want an *ArgumentError", err)
+	}
+	if invalid.Tool != "fussy" {
+		t.Errorf("ArgumentError.Tool = %q, want the dispatcher to have stamped it", invalid.Tool)
+	}
+	if !errors.Is(err, inner) {
+		t.Errorf("err = %v, want the handler's own error still in the chain", err)
+	}
+	if !strings.Contains(err.Error(), "fussy") || !strings.Contains(err.Error(), inner.Error()) {
+		t.Errorf("err = %q, want it to name the tool and say what was wrong", err)
+	}
+	// A denial is a different thing and must not be mistaken for one:
+	// the rules allowed this call.
+	var denied *DeniedError
+	if errors.As(err, &denied) {
+		t.Errorf("err = %v, want it not to read as a denial", err)
+	}
+
+	spans := rec.all()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want one: %+v", len(spans), spans)
+	}
+	if spans[0].Verdict != permissions.VerdictAllow || spans[0].Outcome != observability.OutcomeFailed {
+		t.Errorf("span = %v/%v, want allow with a failed outcome", spans[0].Verdict, spans[0].Outcome)
+	}
+}

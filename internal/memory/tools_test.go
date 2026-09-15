@@ -833,3 +833,122 @@ func TestUpdateMemorySurfaceForms(t *testing.T) {
 		t.Errorf("record surface = %q, want research/record", got)
 	}
 }
+
+// Which of these tools' failures a caller can fix by calling again, and
+// which it cannot, is this package's to declare: internal/agents reports
+// the first kind back to the model as that call's result and fails the
+// node on the second, and nothing there reads an error's text to guess.
+// So the classification is the contract, and it is pinned here.
+//
+// Getting it wrong either way is a real failure. Marked fatal, one
+// missing argument kills an unattended pass that had already done good
+// work, which is what agentworker-vlk's review found live. Marked
+// fixable, a store that will not answer invites the model to try again
+// until its budget is gone.
+func TestMemoryToolsSayWhichFailuresTheCallerCanFix(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	if err := s.CreateGroup(ctx, "research"); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	thread := engine.WithThreadID(ctx, "t1")
+	run, err := s.Fork(ctx, "research", "t1")
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	dead, _, err := s.PutRecord(ctx, run, Origin{Thread: "t1", Seq: 1}, "the first thing")
+	if err != nil {
+		t.Fatalf("PutRecord: %v", err)
+	}
+	if _, _, err := s.PutRecord(ctx, run, Origin{Thread: "t1", Seq: 2}, "the replacement", dead); err != nil {
+		t.Fatalf("superseding: %v", err)
+	}
+
+	limited, _ := testStore(t)
+	if err := limited.CreateGroup(ctx, "research"); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	limited.opts.BlockLimit = 4
+
+	update := UpdateMemoryTool(s, nil).Handler
+	read := ReadMemoryTool(&stubSearcher{}).Handler
+	load := LoadMemoryTool(s).Handler
+
+	for _, tc := range []struct {
+		name  string
+		call  func() error
+		fixed bool
+	}{
+		{"a block write with no label", func() error {
+			_, err := update(thread, map[string]any{"group": "research", "tier": "block", "content": "x"})
+			return err
+		}, true},
+		{"a search with no query", func() error {
+			_, err := read(thread, map[string]any{"group": "research"})
+			return err
+		}, true},
+		{"a group name the store will not take", func() error {
+			_, err := load(thread, map[string]any{"group": "runs"})
+			return err
+		}, true},
+		{"a group nothing created", func() error {
+			_, err := update(thread, map[string]any{"group": "elsewhere", "tier": "record", "content": "x"})
+			return err
+		}, true},
+		{"an id already superseded", func() error {
+			_, err := update(thread, map[string]any{"group": "research", "tier": "record", "content": "another go", "supersedes": []any{dead}})
+			return err
+		}, true},
+		{"an id that is not there", func() error {
+			_, err := update(thread, map[string]any{"group": "research", "tier": "record", "content": "over nothing", "supersedes": []any{"nosuchrecord"}})
+			return err
+		}, true},
+		{"a block over its limit", func() error {
+			_, err := UpdateMemoryTool(limited, nil).Handler(thread, map[string]any{"group": "research", "tier": "block", "label": "persona", "content": "far too long"})
+			return err
+		}, true},
+		{"empty content", func() error {
+			_, err := update(thread, map[string]any{"group": "research", "tier": "record", "content": ""})
+			return err
+		}, true},
+		{"a call made outside a run", func() error {
+			_, err := update(ctx, map[string]any{"group": "research", "tier": "record", "content": "x"})
+			return err
+		}, false},
+		{"a searcher nobody wired", func() error {
+			_, err := ReadMemoryTool(nil).Handler(thread, map[string]any{"group": "research", "query": "anything"})
+			return err
+		}, false},
+		{"a store that will not answer", func() error {
+			_, err := ReadMemoryTool(brokenSearcher{}).Handler(thread, map[string]any{"group": "research", "query": "anything"})
+			return err
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			if err == nil {
+				t.Fatal("the call succeeded, want it to fail")
+			}
+			var invalid *tools.ArgumentError
+			if got := errors.As(err, &invalid); got != tc.fixed {
+				t.Errorf("err = %v; reads as a bad argument: %v, want %v", err, got, tc.fixed)
+			}
+		})
+	}
+
+	// The chain survives the marking, so a caller that wants the sizes
+	// off a block-limit failure still gets them.
+	_, err = UpdateMemoryTool(limited, nil).Handler(thread, map[string]any{"group": "research", "tier": "block", "label": "persona", "content": "far too long"})
+	var limit *BlockLimitError
+	if !errors.As(err, &limit) || limit.Limit != 4 {
+		t.Errorf("err = %v, want a *BlockLimitError still matchable underneath", err)
+	}
+}
+
+// brokenSearcher is a search backend that fails, which is the store
+// failing rather than the call being wrong.
+type brokenSearcher struct{}
+
+func (brokenSearcher) Search(context.Context, string, string, int) ([]Record, error) {
+	return nil, errors.New("the index is unreadable")
+}
