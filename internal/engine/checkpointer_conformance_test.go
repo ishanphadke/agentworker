@@ -450,7 +450,7 @@ func TestRetentionAgainstEitherCheckpointer(t *testing.T) {
 		}
 		save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusSucceeded}, base.Add(4*time.Second))
 
-		deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), StatusSucceeded)
+		deleted, err := Retain(ctx, cp, &Graph{Retention: DefaultRetention()}, "t1", StatusSucceeded)
 		if err != nil {
 			t.Fatalf("Retain: %v", err)
 		}
