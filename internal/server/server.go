@@ -207,7 +207,8 @@ type handler struct {
 	// locks exclusively. A request that finds the slot held is refused
 	// naming what is in it rather than queued behind a run that may take
 	// minutes with nothing said. The scheduler's own jobs are not under
-	// it, which README.md says and what a collision costs.
+	// it, which cmd/agentworker/README.md says, along with what a
+	// collision between the two costs.
 	//
 	// mu guards the field rather than a TryLock on a second mutex
 	// standing for the slot. A failed TryLock synchronises nothing, so
