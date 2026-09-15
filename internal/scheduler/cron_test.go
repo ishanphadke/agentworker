@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	_ "time/tzdata"
 )
 
 // at builds a UTC time on 2026-09-15, a Tuesday, the fixed day every
@@ -135,5 +136,124 @@ func TestCronString(t *testing.T) {
 	}
 	if got := (Interval{Every: 90 * time.Minute}).String(); got != "every 1h30m0s" {
 		t.Errorf("Interval String = %q", got)
+	}
+}
+
+// Daylight saving. The tests import time/tzdata so the named zones exist
+// on any machine. New York sets its clock forward on 2026-03-08, 02:00
+// EST becoming 03:00 EDT, and back on 2026-11-01, 02:00 EDT becoming
+// 01:00 EST. Berlin is the same shape east of UTC, where time.Date lands
+// a skipped reading on the other side of the skip. Havana skips midnight.
+
+func zone(t *testing.T, name string) *time.Location {
+	t.Helper()
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loc
+}
+
+// nextWithin is Next with a deadline: stepping that loops forever inside
+// a skipped hour must fail a test rather than hang it.
+func nextWithin(t *testing.T, c Cron, after time.Time) time.Time {
+	t.Helper()
+	got := make(chan time.Time, 1)
+	go func() { got <- c.Next(after) }()
+	select {
+	case next := <-got:
+		return next
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: Next(%v) did not return within 5s", c, after)
+		return time.Time{}
+	}
+}
+
+func checkNext(t *testing.T, expr string, after, want time.Time) {
+	t.Helper()
+	c, err := ParseCron(expr)
+	if err != nil {
+		t.Fatalf("ParseCron(%q): %v", expr, err)
+	}
+	got := nextWithin(t, c, after)
+	if !got.Equal(want) || got.Location() != after.Location() {
+		t.Errorf("%s: Next(%v) = %v, want %v", c, after, got, want)
+	}
+	if !got.After(after) {
+		t.Errorf("%s: Next(%v) = %v is not strictly after its input", c, after, got)
+	}
+}
+
+func TestCronNextThroughAClockSetForward(t *testing.T) {
+	ny := zone(t, "America/New_York")
+	berlin := zone(t, "Europe/Berlin")
+	havana := zone(t, "America/Havana")
+	march := func(loc *time.Location, day, hour, minute int) time.Time {
+		return time.Date(2026, time.March, day, hour, minute, 0, 0, loc)
+	}
+	tests := []struct {
+		name        string
+		expr        string
+		after, want time.Time
+	}{
+		// A time of day the clock skipped fires once, at the first instant
+		// after the skip, and then at its own time the next day.
+		{"skipped hour", "0 2 * * *", march(ny, 7, 2, 0), march(ny, 8, 3, 0)},
+		{"skipped hour fires once", "0 2 * * *", march(ny, 8, 3, 0), march(ny, 9, 2, 0)},
+		{"skipped half hour", "30 2 * * *", march(ny, 7, 2, 30), march(ny, 8, 3, 0)},
+		{"skipped half hour fires once", "30 2 * * *", march(ny, 8, 3, 0), march(ny, 9, 2, 30)},
+		{"the hour after the skip is its own", "0 3 * * *", march(ny, 7, 3, 0), march(ny, 8, 3, 0)},
+		{"from inside the hour before the skip", "0 2 * * *", march(ny, 8, 1, 30), march(ny, 8, 3, 0)},
+		// The daemon's case: a daily job fired the morning before walks
+		// through the skip to the next morning.
+		{"daily job fired the day before", "0 7 * * *", march(ny, 7, 7, 0), march(ny, 8, 7, 0)},
+		// A wildcard hour is read off the running clock: one real hour
+		// after 01:00 EST the clock reads 03:00 EDT, and the minutes it
+		// skipped are not owed.
+		{"hourly across the skip", "0 * * * *", march(ny, 8, 1, 0), march(ny, 8, 3, 0)},
+		{"half past hourly across the skip", "30 * * * *", march(ny, 8, 1, 30), march(ny, 8, 3, 30)},
+		// East of UTC.
+		{"berlin skipped half hour", "30 2 * * *", march(berlin, 28, 2, 30), march(berlin, 29, 3, 0)},
+		// A skipped midnight is where the day and month steps land.
+		{"skipped midnight", "0 0 * * *", march(havana, 7, 0, 0), march(havana, 8, 1, 0)},
+		{"hourly across a skipped midnight", "0 * * * *", march(havana, 7, 23, 0), march(havana, 8, 1, 0)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) { checkNext(t, tt.expr, tt.after, tt.want) })
+	}
+}
+
+func TestCronNextThroughAClockSetBack(t *testing.T) {
+	ny := zone(t, "America/New_York")
+	berlin := zone(t, "Europe/Berlin")
+	// New York's 01:00 to 01:59 on 2026-11-01 happens twice, so readings
+	// are built from UTC to say which showing is meant: 01:30 EDT is
+	// 05:30Z and 01:30 EST is 06:30Z.
+	nov1 := func(hourUTC, minute int) time.Time {
+		return time.Date(2026, time.November, 1, hourUTC, minute, 0, 0, time.UTC).In(ny)
+	}
+	nov2 := time.Date(2026, time.November, 2, 1, 30, 0, 0, ny)
+	oct25 := func(hourUTC, minute int) time.Time {
+		return time.Date(2026, time.October, 25, hourUTC, minute, 0, 0, time.UTC).In(berlin)
+	}
+	tests := []struct {
+		name        string
+		expr        string
+		after, want time.Time
+	}{
+		// A time of day fires at its first showing and not its second.
+		{"first showing", "30 1 * * *", nov1(4, 0), nov1(5, 30)},
+		{"not the second showing", "30 1 * * *", nov1(5, 30), nov2},
+		{"nor from inside the repeated hour", "30 1 * * *", nov1(6, 20), nov2},
+		// A wildcard hour is read off the running clock: once an hour,
+		// which in the repeated hour is twice.
+		{"hourly, first showing", "0 * * * *", nov1(5, 0), nov1(6, 0)},
+		{"hourly, second showing", "0 * * * *", nov1(6, 0), nov1(7, 0)},
+		// East of UTC time.Date picks the second showing; the first is
+		// still the answer.
+		{"berlin first showing", "30 2 * * *", oct25(0, 0), oct25(0, 30)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) { checkNext(t, tt.expr, tt.after, tt.want) })
 	}
 }

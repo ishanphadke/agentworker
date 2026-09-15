@@ -17,10 +17,25 @@ import (
 // is exactly * is unrestricted, and when both are restricted a day
 // matching either fires. Times are read in the location of the time Next
 // is asked about, which for the daemon is the machine's.
+//
+// A clock set forward or back is handled the way Vixie cron handles it.
+// An expression whose minute or hour field begins with * names moments on
+// the running clock and is read off it: it fires at every minute the
+// clock shows that matches, so an hourly job fires once a real hour
+// through either change, twice in an hour the clock repeats and not at
+// all for the minutes it skips. An expression with both fields fixed
+// names a time of day and fires once a day: at the first showing of that
+// time when the clock repeats it, and at the first instant after the skip
+// when the clock skips it, so a nightly job is not silently dropped for a
+// night.
 type Cron struct {
 	expr                          string
 	minute, hour, dom, month, dow fieldSet
 	anyDom, anyDow                bool
+
+	// wild says the expression is read off the running clock rather
+	// than naming a time of day: its minute or hour field begins with *.
+	wild bool
 }
 
 // fieldSet holds which values of one field match, one bit per value. The
@@ -63,6 +78,7 @@ func ParseCron(expr string) (Cron, error) {
 	}
 	c.minute, c.hour, c.dom, c.month, c.dow = sets[0], sets[1], sets[2], sets[3], sets[4]
 	c.anyDom, c.anyDow = stars[2], stars[4]
+	c.wild = strings.HasPrefix(fields[0], "*") || strings.HasPrefix(fields[1], "*")
 	// Both 0 and 7 mean Sunday, so a match on either is a match on
 	// Sunday.
 	if c.dow.has(7) {
@@ -134,31 +150,113 @@ func rangeSet(lo, hi, step int) fieldSet {
 }
 
 // Next returns the first minute strictly after t that the expression
-// matches, in t's location. It steps by the largest unit that does not
-// match, so a job for the first of the month is found in a handful of
-// steps rather than by walking every minute. An expression that matches
-// no date in the five years after t, such as the thirty-first of
-// February, returns the zero time, which ParseSchedule refuses before
-// such a job is ever scheduled.
+// matches, in t's location. It walks the calendar rather than the clock:
+// the reading, the date and time of day a clock in t's location shows,
+// is stepped by the largest unit that does not match, so a job for the
+// first of the month is found in a handful of steps rather than by
+// walking every minute, and each reading that matches is then placed on
+// the clock by instants, which is where a clock set forward or back is
+// dealt with. The reading is kept as a UTC time so that stepping it is
+// plain calendar arithmetic: UTC has no transitions, so time.Date in it
+// lands where it was asked to, where in a location with transitions it
+// lands on one side or the other of a skipped hour, and stepping from
+// there looped forever. An expression that matches no date in the five
+// years after t, such as the thirty-first of February, returns the zero
+// time, which ParseSchedule refuses before such a job is ever scheduled.
 func (c Cron) Next(t time.Time) time.Time {
 	loc := t.Location()
-	limit := t.AddDate(5, 0, 0)
-	next := t.Truncate(time.Minute).Add(time.Minute)
-	for next.Before(limit) {
+	wall := reading(t)
+	limit := wall.AddDate(5, 0, 0)
+	for wall.Before(limit) {
 		switch {
-		case !c.month.has(int(next.Month())):
-			next = time.Date(next.Year(), next.Month()+1, 1, 0, 0, 0, 0, loc)
-		case !c.dayMatches(next):
-			next = time.Date(next.Year(), next.Month(), next.Day()+1, 0, 0, 0, 0, loc)
-		case !c.hour.has(next.Hour()):
-			next = time.Date(next.Year(), next.Month(), next.Day(), next.Hour()+1, 0, 0, 0, loc)
-		case !c.minute.has(next.Minute()):
-			next = time.Date(next.Year(), next.Month(), next.Day(), next.Hour(), next.Minute()+1, 0, 0, loc)
+		case !c.month.has(int(wall.Month())):
+			wall = time.Date(wall.Year(), wall.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+		case !c.dayMatches(wall):
+			wall = time.Date(wall.Year(), wall.Month(), wall.Day()+1, 0, 0, 0, 0, time.UTC)
+		case !c.hour.has(wall.Hour()):
+			wall = time.Date(wall.Year(), wall.Month(), wall.Day(), wall.Hour()+1, 0, 0, 0, time.UTC)
+		case !c.minute.has(wall.Minute()):
+			wall = wall.Add(time.Minute)
 		default:
-			return next
+			for _, at := range c.instants(wall, loc) {
+				if at.After(t) {
+					return at
+				}
+			}
+			wall = wall.Add(time.Minute)
 		}
 	}
 	return time.Time{}
+}
+
+// reading is the date and time of day t's clock shows, to the minute, as
+// a UTC time: the wall clock detached from the instant.
+func reading(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, time.UTC)
+}
+
+// instants places a matching reading on loc's clock: the instants at
+// which the expression fires for it, earliest first. Ordinarily one. A
+// reading in an hour the clock repeats has two showings, and an
+// expression read off the running clock fires at both while a time of
+// day fires at the first. A reading in an hour the clock skipped has
+// none: an expression read off the running clock was never shown those
+// minutes, and a time of day fires once at the first instant after the
+// skip, the way Vixie cron runs the jobs a clock set forward jumped over.
+func (c Cron) instants(wall time.Time, loc *time.Location) []time.Time {
+	at := showings(wall, loc)
+	switch {
+	case c.wild:
+		return at
+	case len(at) == 0:
+		return []time.Time{afterSkip(wall, loc)}
+	default:
+		return at[:1]
+	}
+}
+
+// showings returns every instant at which loc's clock reads wall,
+// earliest first: one ordinarily, two in an hour the clock was set back
+// over, none in an hour it was set forward over. time.Date gives one
+// instant with that reading when there is one, without saying which; the
+// same reading under a neighbouring zone's offset is the other showing
+// when that instant falls inside the neighbouring zone.
+func showings(wall time.Time, loc *time.Location) []time.Time {
+	inst := time.Date(wall.Year(), wall.Month(), wall.Day(), wall.Hour(), wall.Minute(), 0, 0, loc)
+	if !reading(inst).Equal(wall) {
+		return nil
+	}
+	_, offset := inst.Zone()
+	start, end := inst.ZoneBounds()
+	var at []time.Time
+	if !start.IsZero() {
+		_, before := start.Add(-time.Nanosecond).Zone()
+		if earlier := inst.Add(time.Duration(offset-before) * time.Second); earlier.Before(start) && reading(earlier).Equal(wall) {
+			at = append(at, earlier)
+		}
+	}
+	at = append(at, inst)
+	if !end.IsZero() {
+		_, after := end.Zone()
+		if later := inst.Add(time.Duration(offset-after) * time.Second); !later.Before(end) && reading(later).Equal(wall) {
+			at = append(at, later)
+		}
+	}
+	return at
+}
+
+// afterSkip is the first instant after the skip that swallowed wall, a
+// reading loc's clock never shows. time.Date lands such a reading on one
+// side of the skip or the other, and the skip is the bound of the zone
+// it landed in: the end of that zone when it landed before, the start
+// when it landed after.
+func afterSkip(wall time.Time, loc *time.Location) time.Time {
+	inst := time.Date(wall.Year(), wall.Month(), wall.Day(), wall.Hour(), wall.Minute(), 0, 0, loc)
+	start, end := inst.ZoneBounds()
+	if reading(inst).Before(wall) {
+		return end
+	}
+	return start
 }
 
 // dayMatches applies the Vixie rule: an unrestricted field defers to the
