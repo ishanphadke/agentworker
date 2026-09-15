@@ -41,12 +41,19 @@ type SpanStore interface {
 // threads unswept without a word.
 //
 // Then engine.ExpireFailures deletes the checkpoints of failed runs
-// CheckpointTTL old or older. A thread abandoned this pass is stamped
-// with this pass's time, so it cannot be past its lifetime yet whichever
-// order the two ran in; expiry comes second because it is the sweep that
-// cannot be taken back. Then the span store expires spans older than
-// SpanTTL. Each of those is skipped when its lifetime is zero, which is
-// how a lifetime says never.
+// CheckpointTTL old or older. That sweep is not graph-aware: it empties
+// every failed thread in the store that old, whichever graph ran it and
+// whether or not this machine schedules that graph, and it does not read
+// the graph's retention policy, so on_failure: keep_all keeps a failure
+// until CheckpointTTL rather than for good, and only a CheckpointTTL of
+// never keeps one for good. Age is a fact about the store and whoever
+// runs the store sets the lifetime, which is the argument ExpireFailures
+// makes for itself. A thread abandoned this pass is stamped with this
+// pass's time, so it cannot be past its lifetime yet whichever order the
+// two ran in; expiry comes second because it is the sweep that cannot be
+// taken back. Then the span store expires spans older than SpanTTL. Each
+// of those is skipped when its lifetime is zero, which is how a lifetime
+// says never.
 //
 // A sweep that fails is reported and the rest still run, since each is
 // worth doing on its own, and the run reports all of them together at

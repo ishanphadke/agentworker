@@ -33,6 +33,9 @@ type Config struct {
 	// CheckpointTTL is how long a failed run's checkpoints are kept
 	// before housekeeping deletes them (see engine.ExpireFailures), and
 	// zero keeps them forever. It defaults to engine.DefaultFailureExpiry.
+	// It reaches every failed thread in the store, whichever graph ran it
+	// and whatever that graph's retention policy says: on_failure:
+	// keep_all keeps a failure until this lifetime, not for good.
 	CheckpointTTL time.Duration
 
 	// SpanTTL is how long spans are kept before housekeeping deletes
