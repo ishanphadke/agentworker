@@ -22,12 +22,31 @@ import (
 // a call named finish has exactly one meaning wherever it appears.
 const finishTool = "finish"
 
+// finishRoutes is what finish has to offer: the node's declared routes
+// less the reserved error route. The validator lets a node declare error
+// beside a wired error edge, but the executor never counts that edge as a
+// way a node leaves by having succeeded (see waysOut in
+// internal/engine/execute.go), so a finish that enumerated n.Routes
+// verbatim let the model name it and sent a node that had succeeded down
+// the edge meant for one whose retries were spent. Leaving it out here
+// keeps the count below in step with the executor's, and keeps the enum
+// from showing the model a route it must not take.
+func finishRoutes(n *engine.Node) []string {
+	var out []string
+	for _, r := range n.Routes {
+		if r != engine.ErrorRoute {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // offersFinish reports whether the node is given the finish call. A node
 // with one way out or none has nothing to choose, and the executor takes
 // its only route on an empty label as it always has, so such a node is
 // offered nothing and its request is what it was before finish existed.
 func offersFinish(n *engine.Node) bool {
-	return len(n.Routes) > 1
+	return len(finishRoutes(n)) > 1
 }
 
 // finishSpec describes finish to the model for a node with these routes.
@@ -66,8 +85,8 @@ func finishCalled(n *engine.Node, calls []models.ToolCall) (route string, called
 			return "", false, fmt.Errorf("agents: node %q: the model called %s alongside %d other call(s) in the same turn, and a node cannot end and keep working at once", n.ID, finishTool, len(calls)-1)
 		}
 		route, _ := c.Arguments["route"].(string)
-		if !slices.Contains(n.Routes, route) {
-			return "", false, fmt.Errorf("agents: node %q: the model called %s with route %q, which the node does not declare (its routes are %v)", n.ID, finishTool, route, n.Routes)
+		if routes := finishRoutes(n); !slices.Contains(routes, route) {
+			return "", false, fmt.Errorf("agents: node %q: the model called %s with route %q, which the node does not declare (its routes are %v)", n.ID, finishTool, route, routes)
 		}
 		return route, true, nil
 	}

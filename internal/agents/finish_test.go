@@ -3,6 +3,7 @@ package agents
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -350,6 +351,102 @@ edges:
 	}
 	if got := stubs.nodes(); len(got) != 0 {
 		t.Errorf("nodes after the agent = %v, want none", got)
+	}
+}
+
+// The reserved error route is never finish's to offer. The validator
+// lets a node declare error beside a wired error edge, and the executor
+// never counts that edge as a way a node leaves by having succeeded (see
+// waysOut in internal/engine/execute.go), so a finish that enumerated
+// n.Routes verbatim let a model name it, and a node that had succeeded
+// came back with the error route and took the edge meant for one whose
+// retries were spent: the rollback wired behind a deploy ran after the
+// deploy worked. finish counts and offers the declared routes less error,
+// which is the executor's count, and a finish naming error is refused
+// the way any undeclared route is. The node comes off a graph the engine
+// loaded, so the shape is one a definition can reach.
+func TestFinishNeverOffersTheReservedErrorRoute(t *testing.T) {
+	const def = `
+version: v1
+name: agent-error-route
+entry: work
+
+state:
+  result: string
+
+nodes:
+  work:
+    kind: agent
+    model: smart
+    prompt: Go.
+    tools: [uppercase]
+    budget:
+      tokens: 1000
+    routes: [%s]
+  d:
+    kind: function
+    fn: after
+  rb:
+    kind: function
+    fn: rollback
+
+edges:
+  work:
+    %s
+    error: rb
+`
+	for _, tc := range []struct {
+		name, routes, edges string
+		wantTools           []string
+		wantEnum            []string
+	}{
+		// With error set aside the node has one way out, so it is offered
+		// no finish at all, and its call names a tool it was never shown.
+		{"one way out besides error", "ok, error", "ok: d", []string{"uppercase"}, nil},
+		// With a choice left the enum is that choice, and error is refused
+		// the way any route outside it is.
+		{"a choice besides error", "ok, alt, error", "ok: d\n    alt: d", []string{"uppercase", "finish"}, []string{"ok", "alt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := engine.Load([]byte(fmt.Sprintf(def, tc.routes, tc.edges)), nil)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			n, ok := g.Node("work")
+			if !ok {
+				t.Fatal("the loaded graph has no work node")
+			}
+			model := &scriptedModel{replies: []string{
+				asksFor(20, call("c1", "finish", `{"route":"error"}`)),
+				finishes("never reached", 10),
+			}}
+			rec := &spyRecorder{}
+			r := newRunner(t, model.start(t), mustRuleSet(t, nil, nil, []string{"uppercase"}), rec)
+
+			res, err := r.Run(context.Background(), n, nil)
+			if err == nil {
+				t.Fatalf("Run = %+v with no error after the model finished on the error route, want it refused: a node that succeeded must never come back with the route the executor reserves for one that failed", res)
+			}
+			if !strings.Contains(err.Error(), "finish") || !strings.Contains(err.Error(), "does not declare") {
+				t.Errorf("error = %v, want the refusal an undeclared route or tool gets", err)
+			}
+			if tc.wantEnum != nil && !strings.Contains(err.Error(), fmt.Sprintf("%v", tc.wantEnum)) {
+				t.Errorf("error = %v, want it to list the routes finish offers, %v, with error left out", err, tc.wantEnum)
+			}
+			reqs := model.requests()
+			if len(reqs) != 1 {
+				t.Fatalf("the model was called %d times, want 1: the loop stopped", len(reqs))
+			}
+			if got := reqs[0].toolNames(); !reflect.DeepEqual(got, tc.wantTools) {
+				t.Errorf("advertised tools = %v, want %v", got, tc.wantTools)
+			}
+			if got := finishEnum(t, reqs[0]); !reflect.DeepEqual(got, tc.wantEnum) {
+				t.Errorf("finish's routes = %v, want %v: error is never a route the model may choose", got, tc.wantEnum)
+			}
+			if got := len(rec.all()); got != 0 {
+				t.Errorf("recorded %d spans, want none", got)
+			}
+		})
 	}
 }
 

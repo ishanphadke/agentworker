@@ -429,10 +429,11 @@ func (r *Runner) specs(n *engine.Node) ([]models.ToolSpec, error) {
 	if !offersFinish(n) {
 		return out, nil
 	}
+	routes := finishRoutes(n)
 	if len(permissions.VisibleTools(r.Tools.Rules, []string{finishTool})) == 0 {
-		return nil, fmt.Errorf("agents: node %q: a bare deny rule hides %s from the model, and the node needs it to choose between its %d routes", n.ID, finishTool, len(n.Routes))
+		return nil, fmt.Errorf("agents: node %q: a bare deny rule hides %s from the model, and the node needs it to choose between its %d routes", n.ID, finishTool, len(routes))
 	}
-	return append(out, finishSpec(n.Routes)), nil
+	return append(out, finishSpec(routes)), nil
 }
 
 // offered reports whether the node declared this tool. The model is only
