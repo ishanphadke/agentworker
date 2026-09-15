@@ -257,3 +257,39 @@ func TestCronNextThroughAClockSetBack(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) { checkNext(t, tt.expr, tt.after, tt.want) })
 	}
 }
+
+// Next is strictly after its input, always. A trigger that answers its
+// own input is fired by the scheduler on every tick for as long as the
+// answer stands, which the old stepping did for a wildcard hour through
+// the whole hour before a skip. Every expression is asked from on the
+// minute, from seconds into it, from either side of both of New York's
+// transitions and from inside its repeated hour, and then twice more
+// from its own answer.
+func TestCronNextIsStrictlyAfterItsInput(t *testing.T) {
+	ny := zone(t, "America/New_York")
+	inputs := []time.Time{
+		at(7, 0),
+		at(7, 0).Add(30 * time.Second),
+		at(23, 59),
+		time.Date(2026, time.March, 8, 1, 0, 0, 0, ny),
+		time.Date(2026, time.March, 8, 1, 59, 0, 0, ny),
+		time.Date(2026, time.March, 8, 3, 0, 0, 0, ny),
+		time.Date(2026, time.November, 1, 5, 0, 0, 0, time.UTC).In(ny),
+		time.Date(2026, time.November, 1, 6, 0, 0, 0, time.UTC).In(ny),
+		time.Date(2026, time.November, 1, 6, 59, 0, 0, time.UTC).In(ny),
+	}
+	for _, expr := range []string{"0 * * * *", "30 * * * *", "* * * * *", "*/15 * * * *", "0 2 * * *", "30 1 * * *", "0 7 * * *", "0 0 1 * *"} {
+		c := mustCron(t, expr)
+		for _, in := range inputs {
+			from := in
+			for i := 0; i < 3; i++ {
+				got := nextWithin(t, c, from)
+				if !got.After(from) {
+					t.Errorf("%s: Next(%v) = %v, want strictly after", c, from, got)
+					break
+				}
+				from = got
+			}
+		}
+	}
+}
