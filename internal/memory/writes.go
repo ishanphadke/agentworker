@@ -81,7 +81,7 @@ func (s *Store) PutBlock(ctx context.Context, run Run, o Origin, label, content 
 // stays auditable in history.
 func (s *Store) PutRecord(ctx context.Context, run Run, o Origin, content string, supersedes ...string) (string, WriteResult, error) {
 	if content == "" {
-		return "", WriteResult{}, fmt.Errorf("record content is empty")
+		return "", WriteResult{}, &BadWriteError{Reason: "record content is empty"}
 	}
 	id := recordID(o, content)
 
@@ -175,10 +175,10 @@ func checkSupersedes(ctx context.Context, conn *sql.Conn, run Run, id string, su
 	seen := make(map[string]bool, len(supersedes))
 	for _, old := range supersedes {
 		if old == id {
-			return fmt.Errorf("record cannot supersede itself")
+			return &BadWriteError{Reason: "record cannot supersede itself"}
 		}
 		if seen[old] {
-			return fmt.Errorf("duplicate supersede target %s", old)
+			return &BadWriteError{Reason: "duplicate supersede target " + old}
 		}
 		seen[old] = true
 		by, ok := state[old]

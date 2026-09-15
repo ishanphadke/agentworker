@@ -42,6 +42,58 @@ func (e *DeniedError) Error() string {
 	return fmt.Sprintf("tool %q denied: %s", e.Tool, e.Reason)
 }
 
+// ArgumentError reports that a tool call did not run, or did not finish,
+// because of the arguments it was given: one missing, one of the wrong
+// shape, one naming something the tool will not accept. It is the tool's
+// side of what a scoped deny says from the rules' side, that this tool
+// may be used and these arguments may not, and callers tell the two apart
+// only where they must: internal/agents reports both back to the model as
+// that call's result, because in both cases the one thing that can act is
+// the caller choosing different arguments. A caller that cannot choose,
+// such as a tool node whose args are wired to channels, fails on it the
+// way it fails on any other error, and the executor routes it through the
+// node's error route.
+//
+// Only the tool knows which of its failures are about the call and which
+// are about the world. That is the same division Tool.SurfaceOrRefuse
+// makes, and it is deliberate that nothing here reads a Handler's error
+// text to guess: a store that will not answer, a backend that is
+// unreachable, a wiring mistake, are none of the caller's doing, and a
+// loop invited to retry one would pay for it again on every attempt its
+// budget allowed. That is the same argument TimeoutError makes for
+// staying fatal. A Handler raises one of these through Invalidf, and
+// anything it does not is fatal, which is the safe default for a tool
+// whose author has not thought about the question.
+//
+// Tool is stamped by the dispatcher, so a Handler writes the message and
+// not its own name.
+type ArgumentError struct {
+	Tool string
+	Err  error
+}
+
+func (e *ArgumentError) Error() string {
+	if e.Tool == "" {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("tool %q cannot use these arguments: %v", e.Tool, e.Err)
+}
+
+func (e *ArgumentError) Unwrap() error { return e.Err }
+
+// Invalidf is how a Handler says the call's arguments are the problem.
+// See ArgumentError for what that buys and who decides it.
+func Invalidf(format string, a ...any) error {
+	return &ArgumentError{Err: fmt.Errorf(format, a...)}
+}
+
+// Invalid is Invalidf for a failure that already has an error of its own,
+// such as a typed one a store returned. The chain is kept, so a caller
+// that matches on that type still finds it.
+func Invalid(err error) error {
+	return &ArgumentError{Err: err}
+}
+
 // DefaultToolTimeout bounds a call to a tool that declared no Tool.Timeout
 // of its own. It is the counterpart to engine.DefaultApprovalExpiry: a
 // package-level default a per-instance field overrides, so nothing is
@@ -176,7 +228,10 @@ func NewToolRunner(tools *Registry, rules permissions.RuleSet, rec observability
 //     and an Allow span is recorded carrying what followed as its
 //     Outcome: ran, failed, or timed_out. A call that ran past that
 //     timeout is abandoned and comes back as a *TimeoutError, with the
-//     Allow span recorded all the same: see execute.
+//     Allow span recorded all the same: see execute. A Handler that
+//     refused the arguments comes back as an *ArgumentError, with a
+//     failed Outcome on the same Allow span, since permissions allowed
+//     the call and the tool is what turned it down.
 //   - Deny: the tool did not run, a Deny span is recorded, and the error
 //     is a *DeniedError the graph can route around.
 //   - Ask: the tool did not run and nothing is recorded. The *Ask is
@@ -488,6 +543,14 @@ func (tr *ToolRunner) execute(ctx context.Context, tool Tool, surface string, ar
 		panic(o.panicked)
 	}
 	if o.err != nil {
+		var invalid *ArgumentError
+		if errors.As(o.err, &invalid) {
+			// Stamped rather than wrapped in the ordinary way, so the
+			// error still reads as one type to errors.As after the
+			// tool's name is on it. The chain is kept underneath, so a
+			// caller matching the store's own type still finds it.
+			return nil, &ArgumentError{Tool: tool.Name, Err: o.err}
+		}
 		return nil, fmt.Errorf("tool %q: %w", tool.Name, o.err)
 	}
 	return o.writes, nil

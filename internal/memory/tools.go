@@ -15,6 +15,18 @@ package memory
 // its branch on success or discarding it on failure, is the composition
 // root's job and no tool's.
 //
+// What a call gets wrong is kept separate from what the store gets
+// wrong. An argument these tools will not take, a group nothing
+// created, an id already superseded, a block over its limit: each comes
+// back as a tools.ArgumentError, which internal/agents reports to the
+// model as that call's result so the loop can write something else, and
+// which a tool node fails on like any other error, since its arguments
+// come from channels and nothing in the run can choose again. A store
+// that will not answer, a searcher nobody wired, a call made outside a
+// run: none of those is the caller's to fix, so each stays fatal.
+// callerError draws the line, and draws it on the store's own types
+// rather than on any error's text.
+//
 // Origin.Seq is the caller's, and zero unless the call supplies one. The
 // engine's step and span numbers never reach a tool handler
 // (engine.ThreadID is the only call context the engine exposes), and
@@ -52,6 +64,7 @@ package memory
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -177,7 +190,7 @@ func LoadMemoryTool(s *Store) tools.Tool {
 		Handler: func(ctx context.Context, args map[string]any) (engine.Writes, error) {
 			group := stringArg(args, "group")
 			if err := validateGroup(group); err != nil {
-				return nil, err
+				return nil, tools.Invalid(err)
 			}
 			blocks, records, err := s.Snapshot(ctx, group)
 			if err != nil {
@@ -232,11 +245,11 @@ func ReadMemoryTool(search Searcher) tools.Tool {
 			}
 			group := stringArg(args, "group")
 			if err := validateGroup(group); err != nil {
-				return nil, err
+				return nil, tools.Invalid(err)
 			}
 			query := stringArg(args, "query")
 			if query == "" {
-				return nil, fmt.Errorf("read_memory needs a query")
+				return nil, tools.Invalidf("read_memory needs a query")
 			}
 			recs, err := search.Search(ctx, group, query, readMemoryLimit)
 			if err != nil {
@@ -268,8 +281,10 @@ func ReadMemoryTool(search Searcher) tools.Tool {
 // The write lands on the calling thread's run branch, forked off the
 // group on first use, and reaches the group only when the composition
 // root merges the run. A block write over its label's character limit
-// fails with a *BlockLimitError, returned unwrapped so the caller can
-// compact and retry.
+// fails with a *BlockLimitError, marked as a bad argument so an agent
+// loop is told to compact and retry rather than the run dying on it,
+// and still matchable by errors.As for a caller that wants the sizes
+// (see callerError).
 //
 // One update_memory node per super-step unless the graph declares
 // ChannelWrite with the append reducer: receipts colliding on a replace
@@ -348,13 +363,16 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 			tier := stringArg(args, "tier")
 			label := stringArg(args, "label")
 			content := stringArg(args, "content")
+			if err := validateGroup(group); err != nil {
+				return nil, tools.Invalid(err)
+			}
 			supersedes, err := stringsArg(args, "supersedes")
 			if err != nil {
-				return nil, err
+				return nil, tools.Invalid(err)
 			}
 			seq, err := intArg(args, "seq")
 			if err != nil {
-				return nil, err
+				return nil, tools.Invalid(err)
 			}
 			// One switch owns each tier: its arm both validates the
 			// tier's shape and binds the store call that executes it, so
@@ -366,10 +384,10 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 			switch tier {
 			case tierBlock:
 				if label == "" {
-					return nil, fmt.Errorf("a block write needs a label")
+					return nil, tools.Invalidf("a block write needs a label")
 				}
 				if len(supersedes) > 0 {
-					return nil, fmt.Errorf("supersedes applies to records, not blocks: a block is replaced by writing its label")
+					return nil, tools.Invalidf("supersedes applies to records, not blocks: a block is replaced by writing its label")
 				}
 				write = func(ctx context.Context, run Run, o Origin) (string, WriteResult, error) {
 					res, err := s.PutBlock(ctx, run, o, label, content)
@@ -377,13 +395,13 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 				}
 			case tierRecord:
 				if label != "" {
-					return nil, fmt.Errorf("a record write has no label")
+					return nil, tools.Invalidf("a record write has no label")
 				}
 				write = func(ctx context.Context, run Run, o Origin) (string, WriteResult, error) {
 					return writeRecord(ctx, s, embed, run, o, content, supersedes)
 				}
 			default:
-				return nil, fmt.Errorf("unknown tier %q, want %q or %q", tier, tierBlock, tierRecord)
+				return nil, tools.Invalidf("unknown tier %q, want %q or %q", tier, tierBlock, tierRecord)
 			}
 
 			thread, ok := engine.ThreadID(ctx)
@@ -392,12 +410,12 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 			}
 			run, err := s.Fork(ctx, group, thread)
 			if err != nil {
-				return nil, err
+				return nil, callerError(err)
 			}
 
 			id, res, err := write(ctx, run, Origin{Thread: thread, Seq: seq})
 			if err != nil {
-				return nil, err
+				return nil, callerError(err)
 			}
 			commit := res.Commit
 			if res.NoOp {
@@ -435,6 +453,32 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 			}, nil
 		},
 	}
+}
+
+// callerError marks the store failures update_memory's caller can do
+// something about, so a loop that named a group nothing created, an id
+// already superseded, or a block over its limit is told to write
+// something else rather than the run dying on it. internal/agents
+// reports one back to the model as that call's result; a tool node,
+// whose arguments come from channels and cannot be chosen again, fails
+// on it as before.
+//
+// Only the failures the store gives a type or a sentinel of its own are
+// marked. What it reports as prose is a store failure until whoever
+// wrote it says otherwise, which is the division tools.ArgumentError
+// draws and the reason nothing here reads a message to decide. The
+// chain is kept, so a caller matching the store's own type still finds
+// it.
+func callerError(err error) error {
+	var limit *BlockLimitError
+	var superseded *AlreadySupersededError
+	var bad *BadWriteError
+	switch {
+	case errors.As(err, &limit), errors.As(err, &superseded), errors.As(err, &bad),
+		errors.Is(err, ErrRecordNotFound), errors.Is(err, ErrUnknownGroup):
+		return tools.Invalid(err)
+	}
+	return err
 }
 
 // writeRecord performs update_memory's record write: the record, and its

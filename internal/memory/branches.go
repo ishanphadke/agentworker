@@ -76,7 +76,7 @@ func (s *Store) Fork(ctx context.Context, group, thread string) (Run, error) {
 			return err
 		}
 		if !groupExists {
-			return fmt.Errorf("unknown memory group %q", group)
+			return fmt.Errorf("%w %q", ErrUnknownGroup, group)
 		}
 		exists, err := branchExists(ctx, conn, run.Branch)
 		if err != nil {

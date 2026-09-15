@@ -10,6 +10,24 @@ import (
 // a read targeted.
 var ErrRecordNotFound = errors.New("memory: record not found")
 
+// ErrUnknownGroup reports a group name nothing has created. It is a
+// sentinel rather than prose because a caller that named the group, an
+// agent especially, can name a different one, and update_memory reports
+// it back as a bad argument rather than failing the run over it (see
+// tools.go).
+var ErrUnknownGroup = errors.New("unknown memory group")
+
+// BadWriteError reports a write the store refused because of the values
+// it was handed rather than because of anything about the store: content
+// with nothing in it, a record told to supersede itself, the same
+// supersede target named twice. It is its own type for the reason
+// BlockLimitError is: every one of them is fixed by writing something
+// else, so update_memory hands it back to its caller to fix instead of
+// failing the run (see tools.go).
+type BadWriteError struct{ Reason string }
+
+func (e *BadWriteError) Error() string { return "memory: " + e.Reason }
+
 // BlockLimitError reports a block write that exceeded its label's
 // character limit. The write did not land in any form. A block is never
 // silently truncated, so the caller compacts and retries.

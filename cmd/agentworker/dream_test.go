@@ -525,3 +525,60 @@ func TestRunDreamingWithoutAStoreAndGroupRefusesSayingSo(t *testing.T) {
 		})
 	}
 }
+
+// The reproduction from agentworker-vlk's review, at the composition
+// level. The loop consolidates, searches again, is handed back the
+// records it has just superseded because the read tools serve the group
+// branch, and tries to supersede one of them a second time. Before, that
+// failed the node with no error route and the discard threw away the
+// good consolidation the pass had already made. Now the store's refusal
+// is that call's result, the model is told which id is already spent,
+// and the run finishes and merges the work it did get right.
+func TestRunDreamingSurvivesASecondSupersedeOfTheSameRecord(t *testing.T) {
+	home, dir := t.TempDir(), t.TempDir()
+	ids := seedDream(t, dir, "notes")
+	good, _ := json.Marshal(map[string]any{"group": "notes", "tier": "record", "content": dreamConsolidated, "supersedes": ids[:2]})
+	again, _ := json.Marshal(map[string]any{"group": "notes", "tier": "record", "content": "another go at the same pair", "supersedes": ids[:1]})
+	model := &scriptedModel{replies: []string{
+		toolCallReply("c1", "load_memory", `{"group":"notes"}`, 90, 10),
+		toolCallReply("c2", "read_memory", `{"group":"notes","query":"vendor"}`, 90, 10),
+		toolCallReply("c3", "update_memory", string(good), 90, 10),
+		toolCallReply("c4", "read_memory", `{"group":"notes","query":"vendor"}`, 90, 10),
+		toolCallReply("c5", "update_memory", string(again), 90, 10),
+		textReply("Understood, that one is already spent.", 90, 10),
+	}}
+	url := model.start(t)
+
+	var stdout, stderr bytes.Buffer
+	code := runDreaming(context.Background(), runOptions{home: home, modelURL: url, memoryDir: dir, memoryGroup: "notes"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0: one bad call must not cost the pass its good work\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+
+	st := readDream(t, dir, "notes", ids)
+	if len(st.live) != 2 {
+		t.Errorf("the group holds %v, want the consolidated record and the third original", st.live)
+	}
+	if st.superseded[0] == "" || st.superseded[1] == "" {
+		t.Errorf("originals superseded by %v, want the first two replaced by the consolidated record", st.superseded)
+	}
+	if st.superseded[2] != "" {
+		t.Errorf("the third original is superseded by %s, and nothing superseded it", st.superseded[2])
+	}
+	if len(st.branches) != 0 {
+		t.Errorf("run branches %v survive, want the dream's merged and gone", st.branches)
+	}
+
+	// The model was told why, in the terms it can act on: the id it
+	// named and what already replaced it.
+	reqs := model.requests()
+	if len(reqs) != 6 {
+		t.Fatalf("the model was called %d times, want 6: the refused call must not end the loop", len(reqs))
+	}
+	msgs, _ := reqs[5]["messages"].([]any)
+	last, _ := msgs[len(msgs)-1].(map[string]any)
+	told, _ := last["content"].(string)
+	if !strings.Contains(told, "already superseded") || !strings.Contains(told, ids[0]) {
+		t.Errorf("the model was told %q, want the id it may not name again", told)
+	}
+}
