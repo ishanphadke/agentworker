@@ -31,17 +31,40 @@ type Message struct {
 }
 
 // chatRequest is the subset of the OpenAI chat completions request body
-// this package needs. A model node makes exactly one call and reads the
-// whole answer back, so nothing here concerns streaming.
+// this package needs.
 //
 // Tools is set through buildToolRequest and never assembled in place: the
 // array a request advertises has to pass through permissions.VisibleTools
 // first, and tools.go is where that happens.
+//
+// Stream and StreamOptions are not set by either builder. Whether the
+// answer arrives whole or in chunks is the transport's business and the
+// caller's, not the graph's, so Runner.complete sets them on the request
+// a builder already finished, and only when a Runner carries a consumer
+// to stream to. Both carry omitempty, so a request with no consumer
+// encodes to the bytes it encoded to before streaming existed: false and
+// nil are omitted, and appending the fields after ResponseFormat leaves
+// the order of the rest alone.
 type chatRequest struct {
 	Model          string           `json:"model"`
 	Messages       []Message        `json:"messages"`
 	Tools          []toolDefinition `json:"tools,omitempty"`
 	ResponseFormat *responseFormat  `json:"response_format,omitempty"`
+	Stream         bool             `json:"stream,omitempty"`
+	StreamOptions  *streamOptions   `json:"stream_options,omitempty"`
+}
+
+// streamOptions asks for what a streamed answer otherwise leaves out.
+//
+// include_usage is the only member because usage is the only thing the
+// two transports would otherwise disagree about: a whole response carries
+// a usage object, and a streamed one carries none unless it is asked for.
+// A caller counting a budget against Usage has to get the same number
+// either way, so the streaming path always asks. A server that ignores
+// the option answers with no usage at all, which completion already
+// reads as a server that does not count.
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 // responseFormat asks the server to constrain generation to a JSON schema.

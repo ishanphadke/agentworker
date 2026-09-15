@@ -1,0 +1,267 @@
+package models
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// DeltaFunc receives the assistant's text as the server produces it,
+// one fragment per call, in order, before the call it belongs to has
+// returned.
+//
+// Text is all it receives. A tool call arrives fragmented too, as
+// incomplete JSON that names arguments nothing has finished choosing
+// yet, and handing that to a consumer would be offering a decision the
+// model has not made. Calls are assembled and come back whole on the
+// Turn, the same values the whole-response path yields, so a consumer
+// watching a stream sees what the model said and a caller dispatching
+// tools sees what it asked for.
+//
+// It returns nothing. A consumer is a watcher, and a watcher that has
+// stopped watching is not a failed completion: the run carries on and
+// the caller still gets its answer. Cancelling the request's context is
+// how a caller stops a stream it no longer wants.
+//
+// It is called on the goroutine reading the response, so a slow consumer
+// slows the read. Whoever hands one in owns that; the daemon's endpoint
+// hands in a publish onto a buffered channel.
+type DeltaFunc func(text string)
+
+// sseData is the field prefix of an SSE line carrying a payload. Every
+// other field the format defines (event, id, retry) and every comment
+// line are skipped: a chat completion puts its whole chunk in data and
+// nothing here is driven by the rest.
+const sseData = "data:"
+
+// sseDone is the payload that ends a stream, in place of a chunk.
+//
+// It is required, not merely recognised. Without it a stream that was
+// cut and a stream that finished look identical: both are a body that
+// stopped arriving, and the partial text read so far would be returned
+// as though the model had finished saying it. Every server this package
+// speaks to sends it, so insisting costs nothing and buys the one thing
+// a caller cannot recover on its own.
+const sseDone = "[DONE]"
+
+// readStream reads an SSE body into the envelope a whole response would
+// have decoded into, handing each text fragment to onDelta on the way.
+//
+// What comes back is a chatResponse and not an answer, so the reading of
+// it -- whether empty content is a failure, what a refusal means, how
+// tool calls decode, when usage counts -- stays in one place for both
+// transports. This function's whole job is the wire format.
+//
+// limit bounds the body the way readCapped bounds a whole one, counted
+// across the stream rather than per chunk: an endless stream is the same
+// unbounded allocation an endless body is, arriving more slowly.
+func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, error) {
+	var (
+		acc  streamAccumulator
+		read int64
+		done bool
+	)
+	// The LimitReader stops a single unterminated line from being
+	// buffered without bound; the counter is what turns going over into
+	// this package's own error rather than a truncated last line.
+	r := bufio.NewReader(io.LimitReader(body, limit+1))
+	for !done {
+		line, err := r.ReadString('\n')
+		read += int64(len(line))
+		if read > limit {
+			return chatResponse{}, &ResponseLimitError{Path: chatPath, Limit: limit}
+		}
+		if payload, ok := streamPayload(line); ok {
+			if payload == sseDone {
+				// Nothing follows it, and a server holding the
+				// connection open afterwards is not waited on.
+				done = true
+				continue
+			}
+			if err := acc.add(payload, onDelta); err != nil {
+				return chatResponse{}, err
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return chatResponse{}, err
+		}
+	}
+	if !done {
+		return chatResponse{}, errors.New("the stream ended without the " + sseDone + " that closes one, so what arrived is part of an answer rather than an answer")
+	}
+	return acc.response(), nil
+}
+
+// streamPayload pulls the payload out of one line of an SSE body,
+// reporting false for a line that carries none: a comment, a field this
+// package does not read, or the blank line between events.
+//
+// The payload is one whole JSON document per data line, which is the
+// shape every OpenAI-compatible server sends. The format also allows a
+// payload split across consecutive data lines, and a server doing that
+// would have each half fail to parse as JSON, which is the right
+// outcome for a stream this package cannot read: an error rather than a
+// silently half-read answer.
+func streamPayload(line string) (string, bool) {
+	line = strings.TrimRight(line, "\r\n")
+	rest, ok := strings.CutPrefix(line, sseData)
+	if !ok {
+		return "", false
+	}
+	// The format allows one optional space after the colon and no more.
+	return strings.TrimPrefix(rest, " "), true
+}
+
+// chatChunk is one streamed chunk: the same envelope as a whole
+// response, with the message arriving as a delta and the choices array
+// empty on the chunk that carries usage alone.
+type chatChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content   string             `json:"content"`
+			Refusal   string             `json:"refusal"`
+			ToolCalls []toolCallFragment `json:"tool_calls"`
+		} `json:"delta"`
+	} `json:"choices"`
+	Usage *Usage         `json:"usage"`
+	Error *responseError `json:"error"`
+}
+
+// toolCallFragment is part of one tool call.
+//
+// Index says which call of the turn it belongs to, since a model may ask
+// for several at once and their fragments interleave. It is a pointer
+// because a server that sends one call and omits the field means the
+// call it is already sending, and zero would be indistinguishable from
+// that if the field were absent.
+//
+// Arguments is a string rather than a json.RawMessage because a fragment
+// is a piece of text, not a document: on its own it is rarely valid
+// JSON. Concatenated, the pieces are the same arguments a whole response
+// carries in one go, and decodeArguments reads them from there.
+type toolCallFragment struct {
+	Index    *int   `json:"index"`
+	ID       string `json:"id"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+// streamAccumulator assembles chunks into the one message they describe.
+type streamAccumulator struct {
+	content   strings.Builder
+	refusal   strings.Builder
+	calls     []toolCallEnvelope
+	arguments []*strings.Builder
+	usage     *Usage
+	failure   *responseError
+	sawChoice bool
+}
+
+// add folds one chunk in, handing any text to onDelta.
+func (a *streamAccumulator) add(payload string, onDelta DeltaFunc) error {
+	var chunk chatChunk
+	if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+		return fmt.Errorf("decoding a stream chunk: %w", err)
+	}
+	if chunk.Error != nil {
+		a.failure = chunk.Error
+	}
+	if chunk.Usage != nil {
+		a.usage = chunk.Usage
+	}
+	if len(chunk.Choices) == 0 {
+		// The usage chunk, or a keepalive. Not a choice, so a stream of
+		// nothing but these still reports no choices rather than an
+		// empty answer.
+		return nil
+	}
+	a.sawChoice = true
+
+	// The first choice and no other, because that is the one a whole
+	// response is read from.
+	delta := chunk.Choices[0].Delta
+	a.refusal.WriteString(delta.Refusal)
+	if delta.Content != "" {
+		a.content.WriteString(delta.Content)
+		onDelta(delta.Content)
+	}
+	for _, f := range delta.ToolCalls {
+		if err := a.addFragment(f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addFragment folds one tool call fragment into the call it belongs to.
+//
+// An index naming a call further along than the next one is refused. A
+// stream that skipped a call is one whose calls cannot be assembled in
+// the order the model asked for them, and guessing would either invent
+// an empty call or silently renumber the rest; it also keeps an
+// arbitrary index from sizing an allocation here.
+func (a *streamAccumulator) addFragment(f toolCallFragment) error {
+	// With no index the fragment belongs to the call already open, or
+	// opens the first one.
+	i := 0
+	switch {
+	case f.Index != nil:
+		i = *f.Index
+	case len(a.calls) > 0:
+		i = len(a.calls) - 1
+	}
+	if i < 0 {
+		return fmt.Errorf("a tool call fragment is indexed %d, and a call has no position before the first", i)
+	}
+	switch {
+	case i == len(a.calls):
+		a.calls = append(a.calls, toolCallEnvelope{})
+		a.arguments = append(a.arguments, &strings.Builder{})
+	case i > len(a.calls):
+		return fmt.Errorf("a tool call fragment is indexed %d with %d call(s) open: the stream skipped one and what the model asked for cannot be assembled", i, len(a.calls))
+	}
+
+	// Only the arguments arrive in pieces. The id and the name are sent
+	// once, with the fragment that opens a call, and every fragment
+	// after it leaves them empty; taking the last non-empty one rather
+	// than concatenating means a server that repeats them sends the same
+	// call rather than a doubled one.
+	if f.ID != "" {
+		a.calls[i].ID = f.ID
+	}
+	if f.Function.Name != "" {
+		a.calls[i].Function.Name = f.Function.Name
+	}
+	a.arguments[i].WriteString(f.Function.Arguments)
+	return nil
+}
+
+// response renders what was assembled as the envelope a whole response
+// would have decoded into.
+//
+// Choices stays nil when no chunk carried one, so a stream that said
+// nothing reports having no choices, which is what the same answer
+// arriving whole reports.
+func (a *streamAccumulator) response() chatResponse {
+	out := chatResponse{Usage: a.usage, Error: a.failure}
+	if !a.sawChoice {
+		return out
+	}
+	for i := range a.calls {
+		a.calls[i].Function.Arguments = json.RawMessage(a.arguments[i].String())
+	}
+	out.Choices = []chatChoice{{Message: chatMessage{
+		Content:   a.content.String(),
+		Refusal:   a.refusal.String(),
+		ToolCalls: a.calls,
+	}}}
+	return out
+}

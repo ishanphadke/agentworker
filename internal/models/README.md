@@ -20,4 +20,18 @@ The read is traced, so `Recorder` is required whenever `SystemPrompt` is set and
 
 A read that fails fails the node, before the model is called. With a prompt source configured that applies to every model node, including nodes that reference no memory. Failing closed is the point: an installation-wide instruction that silently goes missing is a worse outcome than a run that stops.
 
+## Streaming
+
+`Runner.Stream`, when set, asks the server for the answer in chunks and receives the assistant's text as it arrives, one fragment per call, in order, before the call it belongs to has returned. Unset is every call this package made before streaming existed, down to the bytes of the request body: the two fields it adds to the request carry `omitempty`, so a call with no consumer sends what it always sent.
+
+It is one mechanism and not two. `complete` sets `stream` and `stream_options` on a request a builder already finished, so the streaming path shares the request builder, the `permissions.VisibleTools` filter and the alias table with the whole-response path. What comes back off the wire is assembled into the same envelope a whole response decodes into, so the reply is read by the same code: whether empty content is a failure, what a refusal means, how tool calls decode, and when usage counts are decided once, below the transport. Only the reader differs.
+
+Three consequences are worth stating because they are what a caller depends on:
+
+- **Tool calls assemble.** A provider streams a call as fragments, whole in the one that opens it apart from the arguments, which arrive as text split anywhere, often mid-JSON. The fragments are joined and decoded through the same `decodeArguments` a whole response uses, so a streamed turn yields the same `ToolCall` values a whole one does for the same logical answer.
+- **Usage is asked for.** A streamed answer carries no usage unless the request asks, and a caller counting a budget has to get the same number either way, so the streaming path always sets `include_usage`. A server that ignores it reports nothing, which `completion` already reads as a server that does not count.
+- **A stream that does not finish fails the call.** The `[DONE]` that closes a stream is required, not merely recognised: without it a stream that was cut and a stream that finished are the same body that stopped arriving, and the partial text would come back as though the model had finished saying it. The consumer will have seen the fragments that did arrive, which is what watching a stream means, but the caller gets an error and no content, so nothing part-said is written as a node's result.
+
+Only text reaches a consumer. A tool call arriving in fragments is arguments nothing has finished choosing yet, and handing that on would be offering a decision the model has not made.
+
 Design rule: keep the abstraction thin. Provider-specific extras (prompt caching, thinking budgets) stay reachable through escape hatches rather than being averaged away.

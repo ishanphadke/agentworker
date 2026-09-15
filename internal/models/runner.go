@@ -254,8 +254,9 @@ func redactURL(raw string) string {
 // ModelNode doc comment): Run's whole job is one HTTP round trip, wrapped
 // in the retry-with-repair guard from repair.go.
 //
-// Streaming is out of scope: a model node returns once, so there is
-// nothing for the caller to observe mid-response.
+// Run still returns once, whatever Stream is set to. Streaming is how the
+// answer is read off the wire and who gets to watch it arrive, not a
+// second way of finishing a node.
 type Runner struct {
 	// BaseURL is the OpenAI-compatible server's base, without a trailing
 	// /chat/completions. Empty defaults to DefaultBaseURL.
@@ -316,6 +317,23 @@ type Runner struct {
 	// in characters. Unset (<= 0) defaults to DefaultMaxInputChars. See
 	// inputs.go.
 	MaxInputChars int
+
+	// Stream, when set, asks the server for the answer in chunks and
+	// receives the assistant's text as it arrives. Nil is every call
+	// this package made before streaming existed, down to the bytes of
+	// the request body.
+	//
+	// It sits on the Runner rather than on a call because every call a
+	// Runner makes belongs to one run, and a run is what somebody
+	// watches. Run and Converse both reach complete, so a consumer set
+	// here sees a model node's answer and an agent loop's turns alike,
+	// and neither path has a way to build a request that skips it.
+	//
+	// A stream that does not finish fails the call. The consumer will
+	// have seen the fragments that did arrive, which is what watching a
+	// stream means, but the caller gets an error and no content, so
+	// nothing part-said is written as a node's result. See sseDone.
+	Stream DeltaFunc
 }
 
 var (
@@ -556,37 +574,27 @@ func (r *Runner) send(ctx context.Context, req chatRequest) (string, error) {
 // protocol-level error (a network failure, a non-2xx status, or an
 // envelope this package cannot make sense of). None of these are what the
 // repair loop exists for.
+//
+// With a Stream consumer set it asks for the answer in chunks and hands
+// the text to the consumer as it arrives. That changes the transport and
+// nothing else: the same builders made the request, the same envelope
+// comes out the other end, and everything below this line runs on it
+// either way.
 func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, error) {
-	body, err := json.Marshal(req)
-	if err != nil {
-		return completion{}, fmt.Errorf("encoding request: %w", err)
+	if r.Stream != nil {
+		req.Stream = true
+		req.StreamOptions = &streamOptions{IncludeUsage: true}
 	}
 
-	url := strings.TrimRight(r.baseURL(), "/") + chatPath
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	resp, err := r.post(ctx, req)
 	if err != nil {
-		return completion{}, fmt.Errorf("building request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	r.APIKey.authorize(httpReq)
-
-	resp, err := r.httpClient().Do(httpReq)
-	if err != nil {
-		return completion{}, fmt.Errorf("sending request: %w", scrubURL(err))
+		return completion{}, err
 	}
 	defer resp.Body.Close()
 
-	respBody, err := readCapped(resp.Body, r.maxResponseBytes(), chatPath)
+	envelope, err := r.readEnvelope(resp)
 	if err != nil {
-		return completion{}, fmt.Errorf("reading response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return completion{}, fmt.Errorf("server returned status %d: %s", resp.StatusCode, string(respBody))
-	}
-
-	var envelope chatResponse
-	if err := json.Unmarshal(respBody, &envelope); err != nil {
-		return completion{}, fmt.Errorf("decoding response envelope: %w", err)
+		return completion{}, err
 	}
 	// Which reader applies is the request's to say. A request that
 	// offered no tools is the structured-output path, where an answer
@@ -613,4 +621,63 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 		usage = nil
 	}
 	return completion{content: content, usage: usage, toolCalls: calls}, nil
+}
+
+// post sends one chat completion request and hands back the open
+// response for a reader to drain.
+//
+// It is the whole request side of a call, and it is one function because
+// there is one request: a streamed call and a whole one differ in how
+// the answer is read and in two fields chatRequest carries, never in how
+// the body is built, which endpoint it goes to, or what credential it
+// carries.
+func (r *Runner) post(ctx context.Context, req chatRequest) (*http.Response, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("encoding request: %w", err)
+	}
+
+	url := strings.TrimRight(r.baseURL(), "/") + chatPath
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("building request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	r.APIKey.authorize(httpReq)
+
+	resp, err := r.httpClient().Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("sending request: %w", scrubURL(err))
+	}
+	return resp, nil
+}
+
+// readEnvelope drains one response into the envelope the reply is read
+// from, whole or streamed.
+//
+// A status other than 200 is read as a whole body whichever was asked
+// for, because a server refusing a request answers with its reason and
+// not with a stream, and the refusal should read the same either way.
+func (r *Runner) readEnvelope(resp *http.Response) (chatResponse, error) {
+	if r.Stream != nil && resp.StatusCode == http.StatusOK {
+		envelope, err := readStream(resp.Body, r.maxResponseBytes(), r.Stream)
+		if err != nil {
+			return chatResponse{}, fmt.Errorf("reading response: %w", err)
+		}
+		return envelope, nil
+	}
+
+	respBody, err := readCapped(resp.Body, r.maxResponseBytes(), chatPath)
+	if err != nil {
+		return chatResponse{}, fmt.Errorf("reading response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return chatResponse{}, fmt.Errorf("server returned status %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	var envelope chatResponse
+	if err := json.Unmarshal(respBody, &envelope); err != nil {
+		return chatResponse{}, fmt.Errorf("decoding response envelope: %w", err)
+	}
+	return envelope, nil
 }

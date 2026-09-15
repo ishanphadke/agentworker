@@ -8,19 +8,32 @@ import (
 
 // chatResponse is the subset of the OpenAI chat completions response body
 // this package reads.
+//
+// Its parts are named types rather than anonymous ones so a streamed
+// answer can be assembled into the same value a whole one decodes into
+// (stream.go). The JSON is unchanged by that: same fields, same tags,
+// same nesting. Sharing the value is what makes the two transports share
+// content, reply and the usage rule below them, rather than each growing
+// its own reading of the same envelope.
 type chatResponse struct {
-	Choices []struct {
-		Message struct {
-			Content   string             `json:"content"`
-			Refusal   string             `json:"refusal"`
-			ToolCalls []toolCallEnvelope `json:"tool_calls"`
-		} `json:"message"`
-	} `json:"choices"`
-	Usage *Usage `json:"usage"`
-	Error *struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-	} `json:"error"`
+	Choices []chatChoice   `json:"choices"`
+	Usage   *Usage         `json:"usage"`
+	Error   *responseError `json:"error"`
+}
+
+type chatChoice struct {
+	Message chatMessage `json:"message"`
+}
+
+type chatMessage struct {
+	Content   string             `json:"content"`
+	Refusal   string             `json:"refusal"`
+	ToolCalls []toolCallEnvelope `json:"tool_calls"`
+}
+
+type responseError struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
 }
 
 // Usage is what a server reported one completion cost, in the
