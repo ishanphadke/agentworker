@@ -17,7 +17,7 @@ import (
 // It is skipped unless AGENTWORKER_LIVE_MODEL_URL and
 // AGENTWORKER_LIVE_MODEL name a reachable OpenAI-compatible server and
 // the model to draft with, so the committed suite passes with no model
-// anywhere. A scripted test proves the wiring; only this proves the
+// anywhere. A scripted test proves the wiring. Only this proves the
 // prompt, since what a pass asks a model to do is not something a
 // scripted reply can be wrong about.
 //

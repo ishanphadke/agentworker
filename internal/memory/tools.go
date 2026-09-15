@@ -459,7 +459,7 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 // something about, so a loop that named a group nothing created, an id
 // already superseded, or a block over its limit is told to write
 // something else rather than the run dying on it. internal/agents
-// reports one back to the model as that call's result; a tool node,
+// reports one back to the model as that call's result. A tool node,
 // whose arguments come from channels and cannot be chosen again, fails
 // on it as before.
 //

@@ -16,7 +16,7 @@ import (
 // picky is a tool that refuses the arguments it will not take the way a
 // tool is meant to, and fails at its own work the way anything else
 // does, so one test can hold both sides of the split against each other.
-// word:"" is the model calling wrongly; word:"boom" is the tool's world
+// word:"" is the model calling wrongly. word:"boom" is the tool's world
 // falling over.
 func picky() tools.Tool {
 	return tools.Tool{
@@ -113,9 +113,9 @@ func TestLoopTellsTheModelWhichArgumentsAToolWillNotTake(t *testing.T) {
 		t.Errorf("the model was told %q, want the tool named so it knows which call failed", told)
 	}
 
-	// Permissions allowed the call; the tool turned it down. The span
-	// has to say so, or the advisor reads a tool's own refusal as a rule
-	// refusing it.
+	// Permissions allowed the call and the tool turned it down. The
+	// span has to say so, or the advisor reads a tool's own refusal as a
+	// rule refusing it.
 	spans := rec.all()
 	if len(spans) != 2 {
 		t.Fatalf("recorded %d spans, want one per call: %+v", len(spans), spans)

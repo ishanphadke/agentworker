@@ -463,8 +463,8 @@ func (s *Store) Runs(ctx context.Context) ([]Run, error) {
 // conservative reading on purpose. A thread with a checkpoint may be
 // running in another process, parked for a person, or waiting to be
 // rewound, and its branch is the only copy of what it wrote, so being
-// wrong about it loses records; being wrong the other way leaves a dead
-// branch for one more sweep. A branch whose merge conflicted is kept for
+// wrong about it loses records, and being wrong the other way leaves a
+// dead branch for one more sweep. A branch whose merge conflicted is kept for
 // the same reason and by the same rule: its thread succeeded and keeps
 // its last checkpoint, and the branch holds the records the group never
 // got.

@@ -417,8 +417,8 @@ func TestARefusedSurfaceIsADenyWithNoRuleAndCannotFinishAnAsk(t *testing.T) {
 // and its outcome failed: permissions allowed the call and the tool is
 // what turned it down, so recording a deny here would name the allowing
 // rule as the one that refused it. The error stays an ordinary node
-// failure, which is what keeps a tool node routing around it as before;
-// only internal/agents, whose caller can pick different arguments,
+// failure, which is what keeps a tool node routing around it as before.
+// Only internal/agents, whose caller can pick different arguments,
 // treats it as an invitation.
 func TestDispatchReportsAHandlersArgumentRefusalAsAnArgumentError(t *testing.T) {
 	reg := NewRegistry()

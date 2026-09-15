@@ -550,7 +550,7 @@ func toolResults(t *testing.T, reqs []dreamRequest, tool string) []string {
 
 // What a rule set has to allow for the pass to run unattended is the
 // pass's to say, since a surface is built by the tool that owns it. The
-// bundled own-group rules allow all three; the engine's own default,
+// bundled own-group rules allow all three. The engine's own default,
 // which is to ask, allows none, and a composition root refuses a dream
 // there rather than letting it park where nobody can answer it.
 func TestDreamingCallsAreWhatTheBundledRulesAllow(t *testing.T) {
