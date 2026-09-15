@@ -67,10 +67,11 @@ func runScheduleRun(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	// An interrupt is how the daemon is stopped. It ends the loop, and it
-	// reaches a run in flight through the handler that run installs
-	// itself, the same one "agent run" installs, so the run is cancelled
-	// and checkpointed rather than killed.
+	// An interrupt is how the daemon is stopped. It ends the loop, which
+	// starts no further job, and it is the parent of the context each
+	// run is given, so it reaches the run in flight the way Ctrl-C
+	// reaches "agent run": the run is cancelled and checkpointed rather
+	// than killed.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
@@ -183,11 +184,12 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 // a fresh thread id each time. A parked run is not a failure: the graph
 // did what it was asked and is waiting, and its own report on stdout says
 // so and how to answer it. Every other non-zero exit is reported as the
-// job failing. ctx is unused because runDefinition installs the same
-// interrupt handler "agent run" does, which is how a stop reaches it.
+// job failing. The scheduler's context is the run's parent, so a stop
+// reaches a run in flight; the run's own interrupt handler, the one
+// "agent run" installs, sits under it.
 func scheduledRun(home string, s scheduler.Schedule, stdout, stderr io.Writer) func(context.Context) error {
-	return func(context.Context) error {
-		switch code := runDefinition(scheduledOptions(home, s), stdout, stderr); code {
+	return func(ctx context.Context) error {
+		switch code := runDefinition(ctx, scheduledOptions(home, s), stdout, stderr); code {
 		case 0, exitParked:
 			return nil
 		default:

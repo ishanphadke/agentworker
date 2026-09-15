@@ -163,10 +163,20 @@ func (s *Scheduler) start() error {
 // firing before the job runs, which is what makes a due job run once: a
 // job that takes longer than its interval is not owed the firings its own
 // run covered, and is simply due again the moment it finishes.
+//
+// A stop, which is ctx ending, is looked for before each job: the job in
+// flight was given ctx and ends however it ends, and no job after it is
+// started, so one interrupt ends the process rather than every job that
+// was due behind the one it reached. A job not started stays due, and a
+// restart runs it.
 func (s *Scheduler) tick(ctx context.Context) time.Time {
 	now := s.now()
 	for _, j := range s.Jobs {
 		if s.due[j.Name].After(now) {
+			continue
+		}
+		if ctx.Err() != nil {
+			s.logf(s.now(), "job %s: due, not started: stopping", j.Name)
 			continue
 		}
 		fired := s.now()

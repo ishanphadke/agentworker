@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -81,15 +84,31 @@ func writeSchedule(t *testing.T, home, body string) string {
 	return path
 }
 
-// daemon is "schedule run" running over a home in the background. Its
-// buffers are read only once it has returned, so nothing reads them while
-// it is still writing.
+// syncBuffer is a buffer a test may read while the daemon writes it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// daemon is "schedule run" running over a home in the background.
 type daemon struct {
 	t         *testing.T
 	home      string
 	cancel    context.CancelFunc
 	done      chan int
-	out, errs bytes.Buffer
+	out, errs syncBuffer
 }
 
 func serve(t *testing.T, home string) *daemon {
@@ -113,33 +132,29 @@ func (d *daemon) stop() (code int, stdout, stderr string) {
 	}
 }
 
-// waitForFiring polls the state file under the home until it remembers
-// the named job firing, which the scheduler writes the moment the job
-// starts. That is how a test observes a scheduled run without reading
-// the daemon's output while it is still writing it and without opening
-// the stores it holds open: a second handle taken while the daemon is
-// writing would contend for the same file. A firing is recorded before
-// the job runs, and stop returns only after the job in flight has
-// finished, so what the job left behind is read after stop. A daemon
-// that exits first fails the test with its output rather than waiting
-// out the deadline.
-func (d *daemon) waitForFiring(job string) {
+// waitForOutcome polls the daemon's output until the named job has run
+// to its outcome, done or failed, which is when what the run left behind
+// can be read without opening the stores the daemon holds open. It waits
+// for the outcome rather than the firing, which is recorded before the
+// job runs, because a stop reaches the run in flight: a daemon stopped
+// the moment a firing was recorded cancels the run it just started. A
+// daemon that exits first fails the test with its output rather than
+// waiting out the deadline.
+func (d *daemon) waitForOutcome(job string) {
 	d.t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
-	path := filepath.Join(d.home, scheduleStateName)
 	for {
 		select {
 		case code := <-d.done:
-			d.t.Fatalf("schedule run exited %d before %s fired\nstdout:\n%s\nstderr:\n%s", code, job, d.out.String(), d.errs.String())
+			d.t.Fatalf("schedule run exited %d before %s ran\nstdout:\n%s\nstderr:\n%s", code, job, d.out.String(), d.errs.String())
 		default:
 		}
-		// A partly written file does not parse and reads as not yet.
-		var fired map[string]time.Time
-		if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &fired) == nil && !fired[job].IsZero() {
+		out := d.out.String()
+		if strings.Contains(out, "job "+job+": done") || strings.Contains(out, "job "+job+": failed") {
 			return
 		}
 		if time.Now().After(deadline) {
-			d.t.Fatalf("after 30s %s has not fired: %s holds %v", job, scheduleStateName, fired)
+			d.t.Fatalf("after 30s %s has not run to an outcome:\n%s", job, out)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -266,7 +281,7 @@ schedules:
 `)
 
 	d := serve(t, home)
-	d.waitForFiring("nightly")
+	d.waitForOutcome("nightly")
 	code, stdout, stderr := d.stop()
 	threads := storeThreads(t, home)
 	if code != 0 {
@@ -339,8 +354,8 @@ schedules:
 `)
 
 	d := serve(t, home)
-	// broken is second, so its firing means gate has already run.
-	d.waitForFiring("broken")
+	// broken is second, so its outcome means gate has already run.
+	d.waitForOutcome("broken")
 	code, stdout, stderr := d.stop()
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0: one job failing does not fail the scheduler\nstderr:\n%s", code, stderr)
@@ -407,7 +422,7 @@ schedules:
 `)
 
 	d := serve(t, home)
-	d.waitForFiring("nightly")
+	d.waitForOutcome("nightly")
 	code, stdout, stderr := d.stop()
 	threads := storeThreads(t, home)
 	if code != 0 {
@@ -429,5 +444,90 @@ schedules:
 
 	if len(threads) != 2 || threads[0] != "fresh-failure" || !strings.HasPrefix(threads[1], "nightly-") {
 		t.Errorf("threads = %v, want the fresh failure kept, the stale one gone, and the schedule's run", threads)
+	}
+}
+
+// A stop reaches the run in flight and starts no more jobs. The first
+// schedule's run is a model node whose server answers only when released,
+// so the run is in flight when the daemon is stopped. The stop is what
+// ends the run, cancelled, and the second schedule, due at the same
+// moment, is never started: one Ctrl-C ends the process rather than
+// every job that was due behind the one it reached.
+func TestScheduleRunStopsTheRunInFlightAndStartsNoMore(t *testing.T) {
+	reached := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		srv.Close()
+	})
+
+	home := t.TempDir()
+	slow := write(t, "slow.yaml", modelDef)
+	nightly := write(t, "nightly.yaml", nightlyDef)
+	writeSchedule(t, home, `
+schedules:
+  - {name: slow, every: 1h, definition: `+slow+`, model_url: `+srv.URL+`}
+  - {name: nightly, every: 1h, definition: `+nightly+`}
+`)
+
+	d := serve(t, home)
+	select {
+	case <-reached:
+	case code := <-d.done:
+		t.Fatalf("schedule run exited %d before the slow run reached its model server\nstdout:\n%s\nstderr:\n%s", code, d.out.String(), d.errs.String())
+	case <-time.After(30 * time.Second):
+		t.Fatal("the slow run did not reach its model server")
+	}
+
+	stopped := time.Now()
+	d.cancel()
+	var code int
+	select {
+	case code = <-d.done:
+	case <-time.After(10 * time.Second):
+		// The run in flight did not hear the stop. Release it by hand so
+		// the rest can be reported rather than waited out.
+		t.Errorf("the run in flight did not end within 10s of the scheduler being stopped")
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case code = <-d.done:
+		case <-time.After(30 * time.Second):
+			t.Fatal("schedule run did not stop even once its run was released")
+		}
+	}
+	t.Logf("schedule run returned %v after the stop", time.Since(stopped).Round(time.Millisecond))
+	stdout, stderr := d.out.String(), d.errs.String()
+
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0: a stop is not a failure\nstderr:\n%s", code, stderr)
+	}
+	for _, want := range []string{"job slow: running", "job slow: failed: agent run exited 1", "job nightly: due, not started: stopping", "stopped"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not say %q:\n%s", want, stdout)
+		}
+	}
+	if !strings.Contains(stderr, "ended cancelled") {
+		t.Errorf("stderr does not report the run in flight as cancelled:\n%s", stderr)
+	}
+	if strings.Contains(stdout, "job nightly: running") {
+		t.Errorf("the second schedule was started after the stop:\n%s", stdout)
+	}
+
+	var fired map[string]time.Time
+	if data, err := os.ReadFile(filepath.Join(home, scheduleStateName)); err != nil {
+		t.Fatalf("reading the state file: %v", err)
+	} else if err := json.Unmarshal(data, &fired); err != nil {
+		t.Fatalf("the state file does not parse: %v\n%s", err, data)
+	}
+	if _, started := fired["nightly"]; started {
+		t.Errorf("the state file remembers nightly firing, so a restart would not run it:\n%v", fired)
 	}
 }

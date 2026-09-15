@@ -362,3 +362,39 @@ func TestStartRefusesAStateFileItCannotRead(t *testing.T) {
 		t.Errorf("start = %v, want a refusal naming the file", err)
 	}
 }
+
+// A stop reaches the job in flight and starts no more. Every interval job
+// is due at once on a first start, so one interrupt during the first
+// would otherwise leave the rest to run to completion. Here the first job
+// cancels the context it was given, the way Ctrl-C cancels the daemon's
+// while a run is in flight: the second, due at the same moment, is not
+// started, and stays due so a restart runs it.
+func TestAStopDuringAJobStartsNoMoreJobs(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	second := &counting{}
+	var log bytes.Buffer
+	s := &Scheduler{
+		Jobs: []Job{
+			{Name: "first", Trigger: Interval{Every: time.Hour}, Run: func(ctx context.Context) error {
+				cancel()
+				return ctx.Err()
+			}},
+			{Name: "second", Trigger: Interval{Every: time.Hour}, Run: second.run},
+		},
+		Now: (&clock{t: at(9, 0)}).now,
+		Log: &log,
+	}
+	mustStart(t, s)
+	s.tick(ctx)
+
+	if second.runs != 0 {
+		t.Errorf("the second job ran %d times after the first job's stop, want 0", second.runs)
+	}
+	if !s.due["second"].Equal(at(9, 0)) {
+		t.Errorf("the second job is due %v, want still %v so a restart runs it", s.due["second"], at(9, 0))
+	}
+	if !strings.Contains(log.String(), "job second: due, not started: stopping") {
+		t.Errorf("the log does not say why the second job was not started:\n%s", log.String())
+	}
+}
