@@ -718,10 +718,16 @@ func TestAgentRunRejectsJSONOfTheWrongShape(t *testing.T) {
 }
 
 // keepAllDef is shoutDef under the one retention choice an author can make
-// for a success: keep every step.
+// for a success: keep every step. pruneFailuresDef is the mirror, the one
+// choice they can make for a failure.
 const keepAllDef = shoutDef + `
 retention:
   on_success: keep_all
+`
+
+const pruneFailuresDef = shoutDef + `
+retention:
+  on_failure: report_only
 `
 
 // threadCheckpoints counts what a thread still holds in the store agent
@@ -775,6 +781,15 @@ func TestAgentRunAppliesTheGraphsRetentionPolicy(t *testing.T) {
 	}
 	if got := threadCheckpoints(t, home, "kept"); got != 4 {
 		t.Errorf("a successful run under keep_all holds %d checkpoints, want all 4", got)
+	}
+
+	prune := write(t, "prune.yaml", pruneFailuresDef)
+	code, _, stderr = runCLI(t, home, "--thread", "pruned", "--set", "parts=[1,2]", prune)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "pruned"); got != 1 {
+		t.Errorf("a failed run under report_only holds %d checkpoints, want only the failure", got)
 	}
 
 	// No rule matches, so the run parks at the tool node and is finished by
