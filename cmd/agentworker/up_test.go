@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -458,6 +459,108 @@ func TestUpWritesTheTokenAndRunsTheSchedulerInProcess(t *testing.T) {
 	defer d2.stop()
 	if client2.token != client.token {
 		t.Errorf("second start serves token %q, want the first start's %q", client2.token, client.token)
+	}
+}
+
+// A run over the API gets the daemon's context, which is what the
+// README promises and what nothing else in the suite tells apart from a
+// fresh one: with context.Background() in its place every other test
+// still passes, because every other run finishes on its own.
+//
+// The run here does not. Its model node's server answers only when
+// released, so the run is inside the model call when the daemon is
+// stopped, and the stop is the only thing that can end it. What comes
+// back is the run cancelled and checkpointed, with the exit code the
+// command would have given, over the connection the client was still
+// holding. This is the same shape as the scheduler's own stop test, one
+// surface over.
+func TestUpStopsARunInFlightOverTheAPI(t *testing.T) {
+	reached := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		srv.Close()
+	})
+
+	home := t.TempDir()
+	writeSchedule(t, home, "schedules: []\n")
+	path := write(t, "slow.yaml", modelDef)
+	d, client, _ := startUp(t, home)
+
+	// The request is made by hand rather than through the client's
+	// helpers, since those report a failure on the test's goroutine and
+	// this one is not on it.
+	type answer struct {
+		status int
+		body   string
+		err    error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		body := `{"definition":` + quoted(path) + `,"model_url":` + quoted(srv.URL) + `,"thread":"in-flight"}`
+		req, err := http.NewRequest("POST", client.base+"/runs", strings.NewReader(body))
+		if err != nil {
+			answered <- answer{err: err}
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+client.token)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			answered <- answer{err: err}
+			return
+		}
+		defer res.Body.Close()
+		data, err := io.ReadAll(res.Body)
+		answered <- answer{status: res.StatusCode, body: string(data), err: err}
+	}()
+
+	select {
+	case <-reached:
+	case a := <-answered:
+		t.Fatalf("the run answered (status %d, err %v) before it reached its model server\n%s", a.status, a.err, a.body)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the run did not reach its model server")
+	}
+
+	stopped := time.Now()
+	code, stdout, stderr := d.stop()
+	t.Logf("up returned %v after the stop", time.Since(stopped).Round(time.Millisecond))
+	if code != 0 {
+		t.Errorf("exit code = %d, want 0: a stop is not a failure\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if strings.Contains(stderr, "still in flight after") {
+		t.Errorf("the stop waited out the shutdown grace, so the run did not hear it:\n%s", stderr)
+	}
+
+	var a answer
+	select {
+	case a = <-answered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the run's request never answered, so the stop did not reach it")
+	}
+	if a.err != nil {
+		t.Fatalf("the run's request failed: %v", a.err)
+	}
+	if a.status != http.StatusOK {
+		t.Fatalf("the run answered %d, want 200\n%s", a.status, a.body)
+	}
+	var rep server.Report
+	if err := json.Unmarshal([]byte(a.body), &rep); err != nil {
+		t.Fatalf("the run's answer is not a report: %v\n%s", err, a.body)
+	}
+	if rep.Exit != 1 {
+		t.Errorf("exit = %d, want 1: a cancelled run is a run that did not finish\nstdout:\n%s\nstderr:\n%s", rep.Exit, rep.Stdout, rep.Stderr)
+	}
+	if !strings.Contains(rep.Stderr, "ended cancelled") {
+		t.Errorf("the report does not say the run was cancelled:\nstdout:\n%s\nstderr:\n%s", rep.Stdout, rep.Stderr)
 	}
 }
 
