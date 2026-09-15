@@ -37,8 +37,8 @@ That first run parks: `uppercase` matches no permission rule, and no rule means 
 What is real and what is not:
 
 - **Implemented and tested**: `engine`, `memory`, `models`, `functions`, `tools`, `permissions`, `observability`, `sqlitestore`, and `cmd/agentworker`. Each package's README or doc comment says how much of its own design is built, and the ones with aspirational sections label them as such.
-- **A README and nothing else**: `scheduler` and `server`. There is no daemon, no HTTP API, and no dashboard yet.
-- **Not implemented, and they say so**: `init`, `chat`, and `up` print "not implemented yet". `agent` nodes have no runner, the MCP client and sandboxed code executor `internal/tools` describes do not exist, and `internal/observability` records tool-call spans only.
+- **Implemented, no dashboard yet**: `scheduler` and `server`. `agentworker up` is the daemon, serving the JSON API and an SSE stream of a run in flight on loopback behind a bearer token.
+- **Every command this binary offers is implemented**: `init`, `agent validate`, `agent run`, `agent list`, `agent resume`, `agent spans`, `memory serve`, `schedule run`, `chat` and `up`. The sandboxed code executor `internal/tools` describes does not exist, and `internal/observability` records tool-call spans only.
 
 ```bash
 go test ./...

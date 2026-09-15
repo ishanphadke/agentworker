@@ -464,6 +464,46 @@ func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *
 // memory tool called wrongly passes validate with a warning that the tool
 // is unimplemented and is refused by that run (agentworker-c6y).
 func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot, transcripts string, memoryTools bool, mounted []tools.Tool) (*engine.Registry, error) {
+	if mem != nil {
+		// The app-wide system prompt reaches the model in the system
+		// role through the runner, never through a channel: a channel's
+		// contents reach a model node as data and a system prompt is
+		// instructions, so routing one through the data path would
+		// either demote it to data or void the labelling for everything
+		// else. internal/memory/prompt.go owns the other half of that
+		// boundary. Memory unconfigured means no source, so the runner
+		// builds exactly the request it built before memory existed.
+		model.SystemPrompt = mem
+		model.Recorder = rec
+	}
+
+	toolRunner, err := toolRunnerOver(rules, rec, mem, embed, docRoot, memoryTools, mounted)
+	if err != nil {
+		return nil, err
+	}
+
+	agentRunner, err := agents.NewRunner(model, toolRunner)
+	if err != nil {
+		return nil, err
+	}
+	agentRunner.Transcripts = transcripts
+
+	return engine.NewRegistry().
+		Register(engine.KindFunction, functions.NewRunner(functions.Builtins())).
+		Register(engine.KindTool, toolRunner).
+		Register(engine.KindModel, model).
+		Register(engine.KindAgent, agentRunner), nil
+}
+
+// toolRunnerOver builds the one chokepoint every tool call goes through:
+// the table of tools this machine offers, the rules each call is judged
+// against, and the recorder that spans the verdict.
+//
+// It is separate from dispatchTable because a graph is not the only
+// thing that dispatches a tool. "agentworker chat" has no graph at all
+// and still has to reach tools on exactly these terms, and a second
+// list of what a stock build offers would be a list that drifts.
+func toolRunnerOver(rules permissions.RuleSet, rec observability.Recorder, mem *memory.Store, embed memory.Embedder, docRoot string, memoryTools bool, mounted []tools.Tool) (*tools.ToolRunner, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships, plus the document
 	// extractor builtin:ingest calls, which has to be here or that
@@ -482,18 +522,6 @@ func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model 
 		if err := toolReg.Register(t); err != nil {
 			return nil, fmt.Errorf("registering tools: %w", err)
 		}
-	}
-	if mem != nil {
-		// The app-wide system prompt reaches the model in the system
-		// role through the runner, never through a channel: a channel's
-		// contents reach a model node as data and a system prompt is
-		// instructions, so routing one through the data path would
-		// either demote it to data or void the labelling for everything
-		// else. internal/memory/prompt.go owns the other half of that
-		// boundary. Memory unconfigured means no source, so the runner
-		// builds exactly the request it built before memory existed.
-		model.SystemPrompt = mem
-		model.Recorder = rec
 	}
 	if memoryTools {
 		// The memory tools join the same registry as the builtins, so
@@ -522,22 +550,7 @@ func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model 
 		}
 	}
 
-	toolRunner, err := tools.NewToolRunner(toolReg, rules, rec)
-	if err != nil {
-		return nil, err
-	}
-
-	agentRunner, err := agents.NewRunner(model, toolRunner)
-	if err != nil {
-		return nil, err
-	}
-	agentRunner.Transcripts = transcripts
-
-	return engine.NewRegistry().
-		Register(engine.KindFunction, functions.NewRunner(functions.Builtins())).
-		Register(engine.KindTool, toolRunner).
-		Register(engine.KindModel, model).
-		Register(engine.KindAgent, agentRunner), nil
+	return tools.NewToolRunner(toolReg, rules, rec)
 }
 
 // openMemory opens the store the memory flags point at and ensures the

@@ -11,10 +11,7 @@ What works today:
 - **`agentworker init`** creates `~/.agentworker/` and writes a starter `permissions.yaml`, a starter `models.yaml`, and a copy of `agents/hello-world.yaml`, never overwriting a file that is already there. It looks for a local Ollama at `localhost:11434` and probes each model it lists with a handful of fixed requests, reporting per model whether structured output works, whether tool calling works, and whether the model holds back when no tool is warranted, and it says only what it measured. Documented below.
 - **`agentworker schedule run`** reads `schedule.yaml` beside `models.yaml` under the home (or `--schedules`), runs the engine's housekeeping every hour, first in line when a schedule is due at the same moment (expiring approvals and applying retention under each scheduled definition, then deleting failed runs' checkpoints past `checkpoint_ttl` and spans past `span_ttl`), and each schedule when its `cron` or `every` is due, as an `agent run` of that definition under the runtime flags the entry names, through the same function. Firings are remembered in `schedule-state.json`, so a restart runs an overdue job once now rather than once per missed firing. It ticks until interrupted. A relative `definition` in the file is resolved against the file. A relative `permissions`, `models` or `memory_dir` is resolved against the working directory `schedule run` was started in, as `agent run` reads the flag, and a refusal of one that is not there names that directory. `internal/scheduler/README.md` has the file's shape.
 - **`agentworker up`** is the worker daemon: one process that embeds `schedule run` as it is and serves a JSON API on loopback, behind a bearer token, over the same functions the commands above call (the inbox, the trace, run, resume, validate, and the schedule), with an SSE endpoint carrying what a run is doing while it does it. No dashboard yet. Documented below.
-
-Not yet, and prints "not implemented yet" rather than pretending:
-
-- **`agentworker chat`**: an interactive session with an agent, no daemon required.
+- **`agentworker chat`** is an interactive session with a model, no daemon and no definition required: it talks to the `smart` alias over this machine's tools, printing the answer as the model writes it. Documented below.
 
 This package does wiring only: flag parsing, config loading, and constructing the objects defined in `internal/`. No business logic lives here.
 
@@ -151,6 +148,21 @@ Serves one memory store to an MCP client over stdio: it exposes `load_memory`, `
 - **An interrupt ends the server cleanly**, closing the store and freeing the lock rather than dying with it held. Teaching `agent run` to route its own memory tools to a running server is out of scope for v1 (agentworker-68c): a run finds the store either free or served, not shared.
 
 Exit codes: `0` the client disconnected or an interrupt ended it, `1` it could not open what it needs (the store, the span store, the rules), `2` the command line was wrong.
+
+## `chat`
+
+```
+agentworker chat [--model ALIAS] [--model-url URL] [--permissions FILE] [--models FILE]
+```
+
+A conversation with one model, in the terminal, until `/exit` or the end of input. `--model` defaults to `smart`, the alias `init` fills with the largest model that returned valid structured output and called a tool, which is what a conversation with tools in it needs. The answer is printed as it arrives rather than after the call, which is the whole reason streaming exists: `models.Runner.Stream` is set to a consumer that writes each fragment to the screen.
+
+- **It is not a way round the rules.** There is no graph here and nothing is checkpointed, but everything below the graph is the same: `models.Converse` builds the request and filters the tools through `permissions.VisibleTools`, and every call goes through `ToolRunner.Dispatch`, judged by the same `permissions.yaml` and recorded as a span in the same store. A chat gets a thread id of its own, `chat-<hex>`, so `agentworker agent spans <thread>` reads a conversation's calls back exactly as it reads a run's.
+- **An ask is answered by the person, who is already here.** A call matching no rule parks a run and waits for somebody to come back to it. In a chat the question goes into the same terminal the conversation is in, `add(17+25) matches no rule. run it? [y/N]`, and the answer is recorded as an ask a person answered rather than as an allow nobody was asked about. The end of input is a no. A denial is that call's result and the conversation carries on, for the reason `internal/agents` gives: a scoped deny leaves the tool visible because the model is the only thing that can pick different arguments.
+- **A turn ceiling, because there is no budget.** An agent node is bounded by the token budget its definition declares, and a chat has nowhere to declare one, so one message costs at most 12 model calls. A model that answers every tool result with another tool call is stopped and told so.
+- **No memory.** A memory store takes an exclusive lock on its directory for as long as it is open, and a conversation is open for as long as the person is talking, so a chat holding one would lock out every run on the machine. A chat therefore offers the tools a run without `--memory-dir` offers: the builtins and whatever `mcp.yaml` mounts.
+
+Exit codes: `0` the conversation ended, `1` it could not open the home, the stores or the configuration, or a call failed, `2` the command line was wrong.
 
 ## `up`
 

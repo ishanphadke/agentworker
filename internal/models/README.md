@@ -36,6 +36,8 @@ Three consequences are worth stating because they are what a caller depends on:
 
 One thing a stream cannot put back together: a character split across two chunks. The accumulator joins strings `encoding/json` has already decoded, and half a character is not a string, so each half becomes U+FFFD with no error reported and `hi 😀!` sent as `"\ud83d"` then `"\ude00"` arrives as `hi ??!`. Both shapes of split are a server sending a chunk that is not a valid JSON document, since a chunk is one whole document and neither half of a character is a valid JSON string, so the fix is to decode JSON strings by hand on the hottest path here in order to be bug-compatible with a server that has left the format. Not done. Measured against the default Ollama, 38 emoji arrived as 38 whole chunks with no lone surrogate on the wire, and `TestACharacterSplitAcrossChunksIsLost` holds the limit so a later fix changes it deliberately.
 
+Two consumers exist. `agentworker up` publishes a run's fragments over the daemon's SSE endpoint (`cmd/agentworker/broker.go`), and `agentworker chat` prints them to the terminal as the model writes them. Both reach the model through `Converse` and dispatch through the one tool chokepoint, so neither is a second path.
+
 Only text reaches a consumer. A tool call arriving in fragments is arguments nothing has finished choosing yet, and handing that on would be offering a decision the model has not made.
 
 Design rule: keep the abstraction thin. Provider-specific extras (prompt caching, thinking budgets) stay reachable through escape hatches rather than being averaged away.
