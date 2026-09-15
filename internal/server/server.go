@@ -290,6 +290,10 @@ func (h *handler) inbox(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) spans(w http.ResponseWriter, r *http.Request) {
 	thread := r.PathValue("thread")
+	if err := checkThread(thread); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	spans, err := h.b.Spans.Spans(r.Context(), observability.Filter{SessionID: thread})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("reading spans: %v", err))
@@ -312,6 +316,15 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "definition is required")
 		return
 	}
+	// An empty thread is the request asking for one to be derived, which
+	// is what leaving --thread off does. A thread that is given has to be
+	// one the daemon can put under the home.
+	if req.Thread != "" {
+		if err := checkThread(req.Thread); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	// The pairing "agent run" checks at parse time, checked where the
 	// request is parsed for the same reason.
 	if (req.MemoryDir == "") != (req.MemoryGroup == "") {
@@ -332,6 +345,10 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) resume(w http.ResponseWriter, r *http.Request) {
 	thread := r.PathValue("thread")
+	if err := checkThread(thread); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	var req ResumeRequest
 	if err := decode(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -379,6 +396,49 @@ func (h *handler) schedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, scheduleView(cfg, path))
+}
+
+// checkThread refuses a thread id that is not one safe path segment.
+//
+// A thread id reaches the filesystem. A resume with grant writes the
+// thread's durable grants to <home>/grants/<thread>.yaml, so the id is
+// the path, and a path joined from it is cleaned: an id with ".." in it
+// climbs out of the home and the grant lands wherever it leads, written
+// with no rule evaluated, no dispatch, and no span to say it happened.
+//
+// Go's mux does not settle this. A literal slash splits the path, so
+// /threads/a/b/resume matches no pattern and 404s, but %2F is unescaped
+// into PathValue, so "..%2F..%2Fpwn" arrives here as "../../pwn" and
+// looks like an ordinary id. The hole is older than the API, since
+// "agent run --thread" reaches it too, and a person typing their own
+// --thread is not the same risk as a socket taking one from whoever
+// holds the token, so it is closed here, where the socket is.
+//
+// One segment of ASCII letters, digits, "-", "_" and ".", and not a
+// name made only of dots. That is what the daemon's own ids are (a
+// slug of the graph's name, a dash, and eight hex digits, where the
+// slug is already reduced to that alphabet), so nothing it generates is
+// refused, and it leaves "." and ".." out, which are the two names that
+// are directory entries rather than files.
+func checkThread(thread string) error {
+	const rule = `a thread is one path segment of ASCII letters, digits, "-", "_" and ".", and not a name made only of dots, since it names a file under the home and anything else names one somewhere else`
+	if thread == "" {
+		return errors.New("thread is required: " + rule)
+	}
+	dots := true
+	for _, r := range thread {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			dots = false
+		case r == '.':
+		default:
+			return fmt.Errorf("thread %q is not a thread id: %s", thread, rule)
+		}
+	}
+	if dots {
+		return fmt.Errorf("thread %q is not a thread id: %s", thread, rule)
+	}
+	return nil
 }
 
 // claim takes the run slot for the caller, or refuses the request naming

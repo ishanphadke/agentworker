@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -632,4 +633,63 @@ func TestTwoConcurrentRunsRaceOnNothing(t *testing.T) {
 	if got := <-statuses; got != http.StatusOK {
 		t.Errorf("the request that got the slot: status %d, want 200", got)
 	}
+}
+
+// A thread id is one path segment, whatever the caller sends. The id is
+// the path a resume writes the thread's grants to, so one that climbs
+// out of the home writes the grant out of it, with no rule evaluated,
+// no dispatch and no span. A literal slash never gets this far, since
+// /threads/a/b/resume matches no pattern, so the encoded form is the
+// one that has to be refused: %2F is unescaped into PathValue and
+// arrives looking like an ordinary id. Each of the five reaches the
+// backend before this check, and none of them after.
+func TestAThreadIdIsOnePathSegment(t *testing.T) {
+	ts, c := serve(t)
+	for _, thread := range []string{"../../../tmp/pwn", "../../etc", "a\x00b", "....", "x y"} {
+		escaped := url.PathEscape(thread)
+		status, body := call(t, ts, "POST", "/threads/"+escaped+"/resume",
+			`{"definition":"x.yaml","route":"approve","grant":true}`, testToken)
+		if status != http.StatusBadRequest || !strings.Contains(body, "is not a thread id") {
+			t.Errorf("resume of %q (sent as %q): status %d, want 400 refusing the id\n%s", thread, escaped, status, body)
+		}
+		status, body = call(t, ts, "GET", "/threads/"+escaped+"/spans", "", testToken)
+		if status != http.StatusBadRequest || !strings.Contains(body, "is not a thread id") {
+			t.Errorf("spans of %q (sent as %q): status %d, want 400 refusing the id\n%s", thread, escaped, status, body)
+		}
+		status, body = call(t, ts, "POST", "/runs", `{"definition":"x.yaml","thread":`+jsonString(thread)+`}`, testToken)
+		if status != http.StatusBadRequest || !strings.Contains(body, "is not a thread id") {
+			t.Errorf("run under %q: status %d, want 400 refusing the id\n%s", thread, status, body)
+		}
+	}
+	if seen := c.list(); len(seen) != 0 {
+		t.Errorf("a refused thread id reached the backend: %v", seen)
+	}
+
+	// An empty {thread} is no route at all, and an empty one in a run's
+	// body is the request asking for an id to be derived, which is what
+	// leaving --thread off does.
+	if status, _ := call(t, ts, "POST", "/threads//resume", `{"definition":"x.yaml","route":"approve"}`, testToken); status == http.StatusOK {
+		t.Error("an empty thread in the path was served")
+	}
+	status, body := call(t, ts, "POST", "/runs", `{"definition":"x.yaml","thread":""}`, testToken)
+	if status != http.StatusOK {
+		t.Errorf("a run with no thread was refused: status %d\n%s", status, body)
+	}
+
+	// What the daemon itself generates is a slug of the graph's name, a
+	// dash and eight hex digits, and a name with nothing in that
+	// alphabet slugs to dashes. Neither is refused.
+	for _, thread := range []string{"hello-world-a1b2c3d4", "----a1b2c3d4", "t.1_2"} {
+		if status, body := call(t, ts, "GET", "/threads/"+thread+"/spans", "", testToken); status != http.StatusOK {
+			t.Errorf("thread %q was refused: status %d\n%s", thread, status, body)
+		}
+	}
+}
+
+func jsonString(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
 }
