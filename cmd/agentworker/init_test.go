@@ -181,8 +181,11 @@ func TestInitSaysSoWhenThereIsNoOllama(t *testing.T) {
 // fakeModel scripts one model behind fakeOllama. behaviour is one of:
 // good (valid enum, the right tool, prose when none fits), trigger-happy
 // (the right tool when one fits and get_weather when none does, which is
-// what the spike measured on llama3.2:3b), or embedding (refuses chat,
-// answers embeddings).
+// what the spike measured on llama3.2:3b), tool-shy (valid enum, and
+// prose to everything, so it never calls the tool a question needs),
+// no-tools (valid enum, and the server refuses any request that offers
+// tools, which is how Ollama answers for a model built without tool
+// support), or embedding (refuses chat, answers embeddings).
 type fakeModel struct {
 	name, digest, behaviour string
 	size                    int64
@@ -280,6 +283,11 @@ func (f *fakeOllama) serve(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte(`{"error":{"message":"\"` + req.Model + `\" does not support chat","type":"api_error"}}`))
 			return
 		}
+		if m.behaviour == "no-tools" && len(req.Tools) > 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":{"message":"\"` + req.Model + `\" does not support tools","type":"api_error"}}`))
+			return
+		}
 		if req.ResponseFormat != nil {
 			w.Write([]byte(`{"choices":[{"message":{"content":"{\"route\":\"billing\"}"}}]}`))
 			return
@@ -290,6 +298,8 @@ func (f *fakeOllama) serve(w http.ResponseWriter, r *http.Request) {
 			w.Write([]byte(`{"choices":[{"message":{"content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"` + name + `","arguments":` + string(enc) + `}}]}}]}`))
 		}
 		switch {
+		case m.behaviour == "tool-shy":
+			w.Write([]byte(`{"choices":[{"message":{"content":"An answer in prose."}}]}`))
 		case strings.Contains(user, "Paris"):
 			call("get_weather", `{"city":"Paris"}`)
 		case strings.Contains(user, "17 plus 25"):
@@ -401,11 +411,11 @@ func TestInitCachesProbeResultsByDigest(t *testing.T) {
 	}
 }
 
-// The aliases a fresh models.yaml names come from the probe: the smallest
-// model that returned structured output is fast, the largest that also
-// called tools and held back is smart, and a model that embeds and does
-// not chat is embed. The file reads back through the same readModels a
-// run uses.
+// The aliases a fresh models.yaml names come from the probe: of the
+// models that returned structured output, called tools and held back, the
+// smallest is fast and the largest is smart, and a model that embeds and
+// does not chat is embed. The file reads back through the same readModels
+// a run uses.
 func TestInitFillsAliasesFromTheProbe(t *testing.T) {
 	t.Run("a full set", func(t *testing.T) {
 		fake := newFakeOllama(t,
@@ -422,7 +432,7 @@ func TestInitFillsAliasesFromTheProbe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the written models.yaml does not read back: %v", err)
 		}
-		want := map[string]string{"fast": "llama3.2:3b", "smart": "gemma3:27b", "embed": "nomic-embed-text:latest"}
+		want := map[string]string{"fast": "gemma3:27b", "smart": "gemma3:27b", "embed": "nomic-embed-text:latest"}
 		for alias, model := range want {
 			if got := aliases[alias]; got != model {
 				t.Errorf("alias %s = %q, want %q", alias, got, model)
@@ -434,7 +444,7 @@ func TestInitFillsAliasesFromTheProbe(t *testing.T) {
 	})
 
 	t.Run("nothing safe for agent nodes", func(t *testing.T) {
-		fake := newFakeOllama(t, fakeModel{name: "llama3.2:3b", digest: "sha256:b", behaviour: "trigger-happy", size: 2e9})
+		fake := newFakeOllama(t, fakeModel{name: "gemma3:4b", digest: "sha256:b", behaviour: "no-tools", size: 3e9})
 		home := t.TempDir()
 		code, _, stderr := initCLI(t, home, "--model-url", fake.url())
 		if code != 0 {
@@ -444,7 +454,7 @@ func TestInitFillsAliasesFromTheProbe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the written models.yaml does not read back: %v", err)
 		}
-		if got := aliases["smart"]; got != "llama3.2:3b" {
+		if got := aliases["smart"]; got != "gemma3:4b" {
 			t.Errorf("alias smart = %q, want the only model that returned structured output", got)
 		}
 		if _, named := aliases["embed"]; named {
@@ -458,4 +468,141 @@ func TestInitFillsAliasesFromTheProbe(t *testing.T) {
 			t.Errorf("models.yaml does not say why smart is a fallback:\n%s", body)
 		}
 	})
+}
+
+// The chooser agrees with the probe's warning (agentworker-0mg). fast was
+// once the smallest model that returned structured output, which on a
+// machine like the one the bead was filed from put it on the very model
+// the report above had just called unsafe for agent nodes, and an agent
+// node reads the same alias table a model node does. A model that reached
+// for a tool unasked is now out of every alias, fast is chosen from the
+// models that passed all three probes, and when none did, fast is left
+// unnamed and stderr says so rather than naming the least bad.
+func TestInitKeepsATriggerHappyModelOutOfEveryAlias(t *testing.T) {
+	t.Run("a smaller trigger-happy model is passed over for fast", func(t *testing.T) {
+		fake := newFakeOllama(t,
+			fakeModel{name: "llama3.2:3b", digest: "sha256:a", behaviour: "trigger-happy", size: 2e9},
+			fakeModel{name: "qwen2.5:7b", digest: "sha256:b", behaviour: "good", size: 5e9},
+			fakeModel{name: "gemma3:27b", digest: "sha256:c", behaviour: "good", size: 17e9},
+		)
+		home := t.TempDir()
+		code, stdout, stderr := initCLI(t, home, "--model-url", fake.url())
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		aliases, _, err := readModels(home, "")
+		if err != nil {
+			t.Fatalf("the written models.yaml does not read back: %v", err)
+		}
+		want := map[string]string{"fast": "qwen2.5:7b", "smart": "gemma3:27b"}
+		for alias, model := range want {
+			if got := aliases[alias]; got != model {
+				t.Errorf("alias %s = %q, want %q", alias, got, model)
+			}
+		}
+		if strings.Contains(stderr, "names no model for fast") {
+			t.Errorf("stderr says fast is unnamed when a model qualified:\n%s", stderr)
+		}
+	})
+
+	t.Run("only a trigger-happy model", func(t *testing.T) {
+		fake := newFakeOllama(t, fakeModel{name: "llama3.2:3b", digest: "sha256:a", behaviour: "trigger-happy", size: 2e9})
+		home := t.TempDir()
+		code, stdout, stderr := initCLI(t, home, "--model-url", fake.url())
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		aliases, _, err := readModels(home, "")
+		if err != nil {
+			t.Fatalf("the written models.yaml does not read back: %v", err)
+		}
+		for _, alias := range []string{"fast", "smart"} {
+			if got, named := aliases[alias]; named {
+				t.Errorf("alias %s = %q, want it left unnamed: the only model reached for a tool unasked", alias, got)
+			}
+		}
+		modelsPath := filepath.Join(home, modelsName)
+		body, err := os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(body), "# fast:") {
+			t.Errorf("models.yaml does not carry fast commented out with why:\n%s", body)
+		}
+		if !strings.Contains(stderr, modelsPath+" names no model for fast") {
+			t.Errorf("stderr does not say that no fast alias was written:\n%s", stderr)
+		}
+
+		// A second init keeps the file it finds, and a line saying no
+		// fast alias was written would then be about a file init did not
+		// touch, which may well name one by hand.
+		code, stdout, stderr = initCLI(t, home, "--model-url", fake.url())
+		if code != 0 {
+			t.Fatalf("second init: exit code = %d, want 0\nstderr:\n%s", code, stderr)
+		}
+		if !strings.Contains(stdout, "kept "+modelsPath) {
+			t.Fatalf("second init does not say it kept %s:\n%s", modelsPath, stdout)
+		}
+		if strings.Contains(stderr, "names no model for fast") {
+			t.Errorf("second init claims it wrote no fast alias into a file it kept:\n%s", stderr)
+		}
+	})
+
+	// Two ways of not passing all three that are not a restraint failure:
+	// smart may still fall back to such a model, fast may not.
+	for _, tc := range []struct{ name, behaviour string }{
+		{"a model the server refuses tools for", "no-tools"},
+		{"a model that never calls the tool a question needs", "tool-shy"},
+	} {
+		t.Run(tc.name+" is not fast either", func(t *testing.T) {
+			fake := newFakeOllama(t, fakeModel{name: "gemma3:4b", digest: "sha256:a", behaviour: tc.behaviour, size: 3e9})
+			home := t.TempDir()
+			code, stdout, stderr := initCLI(t, home, "--model-url", fake.url())
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			}
+			aliases, _, err := readModels(home, "")
+			if err != nil {
+				t.Fatalf("the written models.yaml does not read back: %v", err)
+			}
+			if got, named := aliases["fast"]; named {
+				t.Errorf("alias fast = %q, want it left unnamed: the model did not pass all three probes", got)
+			}
+			if got := aliases["smart"]; got != "gemma3:4b" {
+				t.Errorf("alias smart = %q, want the fallback: the model returned structured output and was not seen reaching for a tool", got)
+			}
+			if !strings.Contains(stderr, "names no model for fast") {
+				t.Errorf("stderr does not say that no fast alias was written:\n%s", stderr)
+			}
+		})
+	}
+}
+
+// Every definition shipped under agents/ loads, validates, and passes the
+// contract pass against the stock registry, the way the engine's corpus
+// test walks its testdata. hello-world.yaml is what init copies and
+// example.yaml is what the README points a new user at, and a sample
+// that does not validate is worse than none (agentworker-98s).
+func TestShippedAgentsValidateAgainstTheStockRegistry(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", agentsDirName, "*.yaml"))
+	if err != nil {
+		t.Fatalf("globbing the shipped agents: %v", err)
+	}
+	if len(paths) == 0 {
+		t.Fatal("found no shipped agents, so this proves nothing")
+	}
+	for _, path := range paths {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := validateFile(path, &stdout, &stderr); code != 0 {
+				t.Errorf("exit %d, want 0:\n%s", code, stderr.String())
+			}
+			// A warning, not an error, and the one a shipped sample must
+			// not earn: a builtin or tool the stock registry lacks is a
+			// sample that validates and then fails its first run.
+			if strings.Contains(stderr.String(), "no registered runner implements") {
+				t.Errorf("names something a stock build does not implement:\n%s", stderr.String())
+			}
+		})
+	}
 }

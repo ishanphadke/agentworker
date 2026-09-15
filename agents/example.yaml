@@ -1,34 +1,108 @@
-# Example agent definition. `agentworker init` copies this into new installations.
-# Validate with: agentworker agent validate agents/example.yaml
-version: v1
-name: daily-briefing
-description: Summarizes configured feeds every morning.
+# Annotated reference for the definition format: one graph that loads,
+# validates, and passes the contract check on a stock build, with the
+# fields each kind of node takes explained where they are used.
+#
+#   agentworker agent validate agents/example.yaml
+#
+# Once "agentworker init" has named a model for fast, it runs too:
+#
+#   agentworker agent run --set 'notes=["standup moved to 10", "prod deploy at noon"]' agents/example.yaml
+#
+# The first thing to run on a new installation is hello-world.yaml, which
+# is what init copies into the home directory, because it needs no model
+# server. Agent nodes, fan-out, joins, error routes and subgraphs are
+# shown by the samples under internal/engine/testdata/workflows/valid.
+version: v1 # the one schema version this build reads
+name: daily-briefing # names the run's thread unless --thread does
+description: Turns the day's notes into a briefing and flags what needs attention.
 
-model: fast # alias resolved by the model layer (see internal/models)
+entry: gather # the node a run starts at
 
-system_prompt: |
-  You are a concise research assistant. Summarize clearly, cite sources,
-  and flag anything that needs the user's attention.
+# state declares every channel a node may read or write. A channel is a
+# bare type (string, integer, number, boolean, array, object) or a mapping
+# with a reducer, which says how a write meets what is already there:
+# replace (the default), append (collect writes into an array), or add
+# (fold a number into a running total).
+state:
+  notes: { type: array } # --set 'notes=[...]' fills it before the first node runs
+  brief: string # shorthand for { type: string }
+  summary: string
+  attention: string
+  result: string # what the uppercase tool writes, see headline
 
-tools:
-  - web_fetch # native tool from the registry
-  # - mcp: filesystem        # example: mount an MCP server's tools
+nodes:
+  # A function node calls a builtin from internal/functions. args maps each
+  # name the builtin reads onto a channel, and its writes land on the
+  # channels the builtin names, so both are checked before a run starts.
+  gather:
+    kind: function
+    fn: assemble_brief # joins the parts into one document, written to brief
+    args:
+      parts: notes # argument: channel
+    routes: [gathered] # the labels this node may emit; edges below say where each leads
 
-permissions:
-  # Calls matching no rule default to "ask", so list only the exceptions.
-  allow:
-    - web_fetch # bare rule: every call to this tool
-  deny:
-    # Scoped rule: the tool stays available and only matching calls are blocked.
-    # update_memory's surface is group/tier/label, so this blocks every block
-    # write in the daily-briefing memory group (the persona and human blocks
-    # below) and leaves record writes alone.
-    - update_memory(daily-briefing/block/*)
+  # A model node makes one call and reads a structured answer out of it.
+  summarize:
+    kind: model
+    model: fast # alias resolved by the model layer (see internal/models): ~/.agentworker/models.yaml maps it to a model installed here
+    inputs: # channels the model is shown, as a data turn the prompt never splices in (see internal/models/inputs.go)
+      brief: brief
+    prompt: |
+      You are a concise research assistant. Summarize these notes clearly,
+      and flag anything that needs the user's attention.
+    output_schema: # the JSON Schema the reply has to satisfy
+      type: object
+      properties:
+        summary: { type: string }
+        attention: # the one property whose enum lists the routes is where the route is read from
+          type: string
+          enum: [flag, routine]
+      required: [summary, attention]
+    outputs: # property: channel, for what the reply should keep
+      summary: summary
+      attention: attention
+    routes: [flag, routine]
+    retry: # attempts inside one entry before the node fails, and how many entries a run allows (both default to 1)
+      per_entry: 2
+      max_entries: 1
 
-memory:
-  blocks: [persona, human]
-  archival: true
+  # A human node parks the run until a person answers with one of its
+  # routes: agentworker agent resume agents/example.yaml <thread> noted
+  review:
+    kind: human
+    prompt: |
+      The briefing flagged something. Read it before it goes out.
+    expires: 1d # how long the ask waits before the run is abandoned (default 3d, or the word never)
+    routes: [noted]
 
-schedule:
-  cron: "0 7 * * *"
-  misfire: run_once # run_once | skip | run_all
+  # A tool node calls a native tool from the registry. What the call may do
+  # is decided per machine in ~/.agentworker/permissions.yaml, never here: a
+  # bare rule (uppercase) matches every call to the tool, a scoped rule
+  # (uppercase(hello*)) only the calls whose surface matches, and a call
+  # matching no rule is an ask that parks the run. uppercase is one of the
+  # two illustrative tools a stock build ships. A real installation mounts
+  # its own, and the node looks the same. Memory is mounted the same way,
+  # never named here: "agent run --memory-dir --memory-group" registers
+  # load_memory, read_memory and update_memory beside the builtins.
+  headline:
+    kind: tool
+    tool: uppercase
+    args:
+      text: summary # parameter: channel; the tool writes the result channel
+
+# edges say where each route leads. A route with no edge is a mistake the
+# loader reports, and a node with no edge ends its branch.
+edges:
+  gather:
+    gathered: summarize
+  summarize:
+    flag: review
+    routine: headline
+  review:
+    noted: headline
+
+# retention says which checkpoints of a finished run are kept: report_only
+# the last one, keep_all every one. These are the defaults, written out.
+retention:
+  on_success: report_only
+  on_failure: keep_all
