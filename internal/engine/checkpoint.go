@@ -362,8 +362,15 @@ func (m *MemoryCheckpointer) Prune(ctx context.Context, threadID string, keep []
 		}
 	}
 	// Sequence numbers are preserved rather than renumbered, so a
-	// reference held elsewhere still points at the same step.
-	m.threads[threadID] = kept
+	// reference held elsewhere still points at the same step. A thread
+	// with nothing kept is dropped rather than left as an empty entry,
+	// since the SQLite store knows a thread only by its rows and Threads
+	// must not list one here that it would not list there.
+	if len(kept) == 0 {
+		delete(m.threads, threadID)
+	} else {
+		m.threads[threadID] = kept
+	}
 	return len(saved) - len(kept), nil
 }
 
