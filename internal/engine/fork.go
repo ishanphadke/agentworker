@@ -218,10 +218,14 @@ func (e *Executor) Rewind(ctx context.Context, threadID string, at int) (*Checkp
 // question, payload and all, where checkStale has never heard of it and
 // nothing records the ruling: a second authorization of a call already
 // made, an authorization of one that was denied, or a fresh clock on an
-// ask nobody answered in time. The one park a branch may start from is
-// the thread's latest, where the question is still open, and Fork and
-// Rewind each say what they do with it. The remedy for the rest is to
-// pick a step before the ask, from which the run asks again on its own.
+// ask nobody answered in time. The checkpoint Approve writes is refused
+// too. It is running rather than parked, but it carries the answer for
+// the next step to deliver, and a branch from it delivers that answer
+// again to a call nobody was asked about a second time. The one park a
+// branch may start from is the thread's latest, where the question is
+// still open, and Fork and Rewind each say what they do with it. The
+// remedy for the rest is to pick a step before the ask, from which the
+// run asks again on its own.
 func (e *Executor) branchPoint(ctx context.Context, threadID string, at int, act string) (*Checkpoint, error) {
 	c, err := e.Checkpointer.Get(ctx, threadID, at)
 	if err != nil {
@@ -252,6 +256,14 @@ func (e *Executor) branchPoint(ctx context.Context, threadID string, at int, act
 	if ofAnotherGraph(c, e.Graph.Fingerprint()) {
 		return nil, fmt.Errorf("cannot %s thread %q at checkpoint %d, which graph %q wrote under a definition other than the one in hand: continuing it here would run it against nodes the run was never given, so run it under the definition that wrote it or start a new run under this one",
 			act, threadID, at, c.GraphName)
+	}
+	// The one checkpoint that carries an answer is the one Approve wrote:
+	// step never copies an answer onto its output, and park clears the
+	// one it consumed. Its status is running, so the switch below would
+	// let it through.
+	if c.Answer != nil {
+		return nil, fmt.Errorf("cannot %s thread %q at checkpoint %d: it carries the answer to the question the thread was parked on, which the next step delivers to the node that asked, so branching from it would run that call again on an authorization nobody gave twice. Pick a step before the ask and let the run ask again",
+			act, threadID, at)
 	}
 	switch c.Status {
 	case StatusApprovalAbandoned:

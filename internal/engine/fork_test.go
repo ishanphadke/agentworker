@@ -1024,6 +1024,71 @@ func TestForkRefusesAnAskThatWasAlreadyDecided(t *testing.T) {
 	}
 }
 
+// The checkpoint Approve writes is a running one carrying the person's
+// answer for the next step to deliver, so it sat outside the two
+// statuses branchPoint refused. A fork of it, or a rewind onto it, copied
+// the answer into a fresh checkpoint that the next Run handed to the
+// guarded node without anyone being asked: one approval ran the call
+// once per branch. A checkpoint carrying an answer is refused for the
+// reason an answered park is, and the source keeps its answer, which its
+// own next step consumes exactly once.
+func TestBranchingCannotReplayAGrantedAnswer(t *testing.T) {
+	ctx := context.Background()
+	var decided []string
+	e, cp := newExec(t, askGraph, askRunner(&decided))
+
+	parked, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if parked.Status != StatusAwaitingApproval {
+		t.Fatalf("the run is %v, want it parked, so this test proves nothing", parked.Status)
+	}
+	answered, err := e.Approve(ctx, "t1", parked.Seq, "approve", nil)
+	if err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if answered.Status != StatusRunning || answered.Answer == nil {
+		t.Fatalf("Approve wrote %v with answer %v, want a running checkpoint carrying the answer, so this test proves nothing", answered.Status, answered.Answer)
+	}
+	before, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+
+	if _, err := e.Fork(ctx, "t1", answered.Seq, "t2"); err == nil {
+		t.Error("a fork of the answered checkpoint was allowed, want it refused: it carries an authorization nobody gave the fork")
+	}
+	if _, err := cp.Latest(ctx, "t2"); !errors.Is(err, ErrNoCheckpoint) {
+		t.Errorf("the refused fork wrote a checkpoint to t2 (%v), want nothing written", err)
+	}
+	if _, err := e.Rewind(ctx, "t1", answered.Seq); err == nil {
+		t.Error("a rewind onto the answered checkpoint was allowed, want it refused: the run would deliver the answer a second time")
+	}
+	after, err := cp.List(ctx, "t1")
+	if err != nil {
+		t.Fatalf("List after the refusals: %v", err)
+	}
+	if len(after) != len(before) {
+		t.Errorf("the refused rewind appended to t1: %d checkpoints, want the %d it had", len(after), len(before))
+	}
+	if len(decided) != 0 {
+		t.Errorf("the call was decided %v before the thread that was asked ran", decided)
+	}
+
+	// The answer is still the source's to consume, once.
+	final, err := e.Run(ctx, "t1")
+	if err != nil {
+		t.Fatalf("run of the answered thread: %v", err)
+	}
+	if final.Status != StatusSucceeded {
+		t.Errorf("the answered thread ended %v, want succeeded", final.Status)
+	}
+	if !reflect.DeepEqual(decided, []string{"approve"}) {
+		t.Errorf("the call was decided %v, want [approve] exactly once: one approval is one run of the call", decided)
+	}
+}
+
 // A fork of a question still open is the same question asked of a second
 // thread, so it is as old as the source and expires when the source does.
 // The stamp is the one field a fork of a running step replaces, and a fork
