@@ -577,3 +577,32 @@ func TestInitKeepsATriggerHappyModelOutOfEveryAlias(t *testing.T) {
 		})
 	}
 }
+
+// Every definition shipped under agents/ loads, validates, and passes the
+// contract pass against the stock registry, the way the engine's corpus
+// test walks its testdata. hello-world.yaml is what init copies and
+// example.yaml is what the README points a new user at, and a sample
+// that does not validate is worse than none (agentworker-98s).
+func TestShippedAgentsValidateAgainstTheStockRegistry(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", agentsDirName, "*.yaml"))
+	if err != nil {
+		t.Fatalf("globbing the shipped agents: %v", err)
+	}
+	if len(paths) == 0 {
+		t.Fatal("found no shipped agents, so this proves nothing")
+	}
+	for _, path := range paths {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := validateFile(path, &stdout, &stderr); code != 0 {
+				t.Errorf("exit %d, want 0:\n%s", code, stderr.String())
+			}
+			// A warning, not an error, and the one a shipped sample must
+			// not earn: a builtin or tool the stock registry lacks is a
+			// sample that validates and then fails its first run.
+			if strings.Contains(stderr.String(), "no registered runner implements") {
+				t.Errorf("names something a stock build does not implement:\n%s", stderr.String())
+			}
+		})
+	}
+}

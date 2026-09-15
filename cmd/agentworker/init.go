@@ -28,9 +28,11 @@ const agentsDirName = "agents"
 const capabilitiesName = "capabilities.json"
 
 // starterAgentName is the shipped sample init copies into the home. It is
-// hello-world.yaml and not example.yaml on purpose: example.yaml reaches
-// for capabilities nothing implements yet and does not load
-// (agentworker-98s), and a starter that does not run is worse than none.
+// hello-world.yaml and not example.yaml on purpose: hello-world runs end
+// to end on a stock build with no model server, which is the state of
+// the machine init has just set up, and init prints the run line that
+// tries it. example.yaml is the annotated reference for the format and
+// needs a model behind its fast alias (agentworker-98s).
 const starterAgentName = "hello-world.yaml"
 
 // starterAgent is agents/hello-world.yaml, embedded so the binary can
