@@ -83,13 +83,16 @@ allow:
 // comment explains what a server entry is and how a rule matches a
 // mounted tool, since that is the one thing about MCP rules that is not
 // the builtin case.
-const starterMCP = `# MCP servers this machine mounts. "agent run", "agent resume" and
-# "agent validate" read this file; each entry names a stdio server the
-# run starts and asks for its tools, which then dispatch through the same
-# permission and span chokepoint as the builtins. Which servers a machine
-# runs is deployment, not workflow, so this lives here beside models.yaml
-# and never in a portable agent definition. No servers is the default,
-# which is why every line below is a comment.
+const starterMCP = `# MCP servers this machine mounts. "agent run" and "agent resume" read
+# this file; each entry names a stdio server the run starts and asks for
+# its tools, which then dispatch through the same permission and span
+# chokepoint as the builtins. "agent validate" does not read it and
+# starts no server: a graph naming a mounted tool validates with a
+# warning that nothing implements the tool, and "agent run" checks the
+# call against the server's own schema before its first node. Which
+# servers a machine runs is deployment, not workflow, so this lives here
+# beside models.yaml and never in a portable agent definition. No servers
+# is the default, which is why every line below is a comment.
 #
 #mcp:
 #  docs:

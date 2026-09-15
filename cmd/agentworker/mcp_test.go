@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/goccy/go-yaml"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/mcp/mcptest"
@@ -66,6 +69,56 @@ nodes:
     args:
       text: text
 `
+
+// Every rule example in the README's mcp.yaml section is in the form the
+// rules file takes and loads through its strict parser, and none is in
+// the flow form the section once used, allow: [fetch({"url":...})],
+// which goccy refuses over the quotes inside the brackets. The section is
+// read from the README beside this package, so an example edited into one
+// that does not load fails here rather than in a reader's file.
+func TestReadmeMCPRuleExamplesLoad(t *testing.T) {
+	data, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, found := strings.Cut(string(data), "\n## `mcp.yaml`\n")
+	if !found {
+		t.Fatal("README.md has no mcp.yaml section")
+	}
+	if i := strings.Index(section, "\n## "); i >= 0 {
+		section = section[:i]
+	}
+
+	if flow := regexp.MustCompile("`(deny|ask|allow): \\[").FindString(section); flow != "" {
+		t.Errorf("the section shows a rule in flow form, which its quotes do not survive: %s", flow)
+	}
+	rules := 0
+	for _, m := range regexp.MustCompile("(?s)```yaml\n(.*?)```").FindAllStringSubmatch(section, -1) {
+		block := m[1]
+		if strings.HasPrefix(block, "mcp:") {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, mcpName), []byte(block), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if cfg, err := readMCP(dir); err != nil || len(cfg.Servers) != 1 {
+				t.Errorf("the server example does not read as one server: %v, %v\n%s", cfg.Servers, err, block)
+			}
+			continue
+		}
+		var f rulesFile
+		if err := yaml.UnmarshalWithOptions([]byte(block), &f, yaml.Strict()); err != nil {
+			t.Errorf("a rule example does not load as a rules file: %v\n%s", err, block)
+			continue
+		}
+		if _, err := permissions.ParseRuleSet(f.Deny, f.Ask, f.Allow); err != nil {
+			t.Errorf("a rule example does not parse: %v\n%s", err, block)
+		}
+		rules += len(f.Deny) + len(f.Ask) + len(f.Allow)
+	}
+	if rules == 0 {
+		t.Fatal("the section holds no rule example in a yaml block to check")
+	}
+}
 
 func TestReadMCPTreatsAMissingFileAsNoServers(t *testing.T) {
 	cfg, err := readMCP(t.TempDir())
