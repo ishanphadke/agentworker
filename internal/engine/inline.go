@@ -69,6 +69,14 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 	// rewrites maps a subgraph node's id to the id that replaces it as an
 	// edge target, which is the namespaced entry of the graph pasted in.
 	rewrites := map[string]string{}
+	// exits maps a subgraph node's id to the namespaced ids of the nodes
+	// its onward edge was hung on, which is what a join in this graph that
+	// names the subgraph node waits on instead.
+	exits := map[string][]string{}
+	// own indexes this graph's own nodes in out.Nodes. Only their wait
+	// lists can name a subgraph node of this graph: a pasted node's list
+	// was rewritten at its own level and namespaced on the way in.
+	var own []int
 	// collected holds every edge before target rewriting, both the ones
 	// paste produced and the parent's own.
 	var collected []Edge
@@ -76,6 +84,7 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 
 	for _, n := range g.Nodes {
 		if n.Kind != KindSubgraph {
+			own = append(own, len(out.Nodes))
 			out.Nodes = append(out.Nodes, n)
 			continue
 		}
@@ -103,7 +112,7 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 		// with the node it belonged to.
 		onward, _ := g.Edge(n.ID)
 
-		nodes, edges, channels, entry, err := paste(n, sub, onward)
+		nodes, edges, channels, entry, exit, err := paste(n, sub, onward)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -112,6 +121,16 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 		out.Channels = append(out.Channels, channels...)
 		collected = append(collected, edges...)
 		rewrites[n.ID] = entry
+		exits[n.ID] = exit
+	}
+
+	for _, i := range own {
+		j, err := joinAcrossSubgraphs(out.Nodes[i], exits)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		out.Nodes[i].Join = j
 	}
 
 	for _, e := range g.Edges {
@@ -170,6 +189,13 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 //
 //   - Node.ID
 //   - Node.Join.Wait, the predecessors a wait-mode join holds for
+//   - Node.Join.Wait in the parent, where an entry naming the subgraph
+//     node becomes the namespaced ids of the subgraph's exits, meaning
+//     the nodes the parent's onward edge is hung on. A join waits on
+//     arrivals and those are what arrive, so under wait mode the
+//     subgraph has arrived when every exit has, which is the reading
+//     that leaves the author's join modes meaning what they ordinarily
+//     mean (agentworker-b59).
 //   - Edge.From
 //   - Edge.Routes values, the ids each label leads to
 //   - Graph.Entry, which becomes the id the subgraph node is replaced by
@@ -216,20 +242,11 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 // omits the channel from its own state block and says in its header that
 // the host declares it, which is what internal/subgraphs/ingest.yaml
 // does with the six names its extractor, chunker and memory tool write.
-//
-// One known gap, which fails loudly rather than silently. A wait-mode
-// join in the PARENT that names a subgraph node in its wait list breaks:
-// the node is gone by the time validation runs, so the load fails with
-// "joins on %q, which is not a node". Rewriting it is not the one-for-one
-// substitution the edges get, because a join waits on arrivals and a
-// subgraph arrives from whichever of its exits routes to that join, which
-// may be several of them or none. Deciding what a parent join means
-// across a subgraph boundary is a design question and not a renaming, so
-// it is left to its own change.
 
 // paste namespaces a subgraph's nodes and edges under the id of the node
 // it replaces, applies the parent's channel mapping, and returns the id
-// that now stands in for the subgraph node.
+// that now stands in for the subgraph node along with the exits it hung
+// the parent's onward edge on.
 //
 // onward is the edge block that left the subgraph node, or nil when the
 // subgraph ends the branch. It is re-hung on the subgraph's exit nodes,
@@ -240,7 +257,7 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 // The contract that makes this predictable: a subgraph meant to be chained
 // declares its exit labels on its terminal nodes and leaves them without
 // edges, and the parent names the same labels on its subgraph node.
-func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, channels []Channel, entry string, err error) {
+func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, channels []Channel, entry string, exits []string, err error) {
 	ns := func(id string) string { return host.ID + NamespaceSeparator + id }
 
 	inputs := host.Subgraph.Inputs
@@ -252,12 +269,12 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, cha
 	}
 	for inner := range inputs {
 		if !declared[inner] {
-			return nil, nil, nil, "", fmt.Errorf("node %q maps input %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
+			return nil, nil, nil, "", nil, fmt.Errorf("node %q maps input %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
 		}
 	}
 	for inner := range outputs {
 		if !declared[inner] {
-			return nil, nil, nil, "", fmt.Errorf("node %q maps output %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
+			return nil, nil, nil, "", nil, fmt.Errorf("node %q maps output %q, which subgraph %q does not declare", host.ID, inner, host.Subgraph.Source)
 		}
 	}
 
@@ -348,6 +365,7 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, cha
 			if len(routes) == 0 {
 				continue
 			}
+			exits = append(exits, from)
 			if wired != nil {
 				for label, targets := range routes {
 					wired[label] = targets
@@ -358,7 +376,7 @@ func paste(host Node, sub *Graph, onward *Edge) (nodes []Node, edges []Edge, cha
 		}
 	}
 
-	return nodes, edges, channels, ns(sub.Entry), nil
+	return nodes, edges, channels, ns(sub.Entry), exits, nil
 }
 
 // namespaceJoin moves a wait-mode join's list onto the namespaced ids its
@@ -382,6 +400,44 @@ func namespaceJoin(j *Join, ns func(string) string) *Join {
 		}
 	}
 	return &out
+}
+
+// joinAcrossSubgraphs rewrites a wait list that names a subgraph node of
+// this graph to name that subgraph's exits, which are the nodes that can
+// arrive. A join: any names no nodes and needs nothing.
+//
+// A subgraph nothing leaves has no exit to wait on. Dropping the entry
+// would leave the join waiting on whatever else it named as though the
+// author had never mentioned the subgraph, and validation would accept
+// that, so it is refused here instead.
+//
+// The Join is copied for the reason namespaceJoin copies it: the node is
+// the caller's, and Inline promises not to modify its argument.
+func joinAcrossSubgraphs(n Node, exits map[string][]string) (*Join, error) {
+	j := n.Join
+	if j == nil || j.Any {
+		return j, nil
+	}
+	var wait []string
+	rewritten := false
+	for _, w := range j.Wait {
+		exit, subgraph := exits[w]
+		if !subgraph {
+			wait = append(wait, w)
+			continue
+		}
+		if len(exit) == 0 {
+			return nil, fmt.Errorf("node %q joins on %q, a subgraph nothing leaves, so no exit of it can arrive", n.ID, w)
+		}
+		wait = append(wait, exit...)
+		rewritten = true
+	}
+	if !rewritten {
+		return j, nil
+	}
+	out := *j
+	out.Wait = wait
+	return &out, nil
 }
 
 // renameNodeChannels rewrites channel references a node carries so they
