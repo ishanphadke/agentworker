@@ -188,15 +188,13 @@ nodes:
 // failure as an example. Load rejects one now, and this says so against
 // the samples rather than against a graph written for the test.
 func TestValidSamplesReadOnlyDeclaredChannelsFromToolNodes(t *testing.T) {
-	resolver := dirResolver{root: samplesRoot}
-
 	for _, path := range samplePaths(t, "valid") {
 		t.Run(filepath.Base(path), func(t *testing.T) {
 			data, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatalf("reading: %v", err)
 			}
-			g, err := Load(data, resolver)
+			g, err := Load(data, dirResolver{root: filepath.Dir(path)})
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
