@@ -157,6 +157,25 @@ func TestSpanValidate(t *testing.T) {
 			span:    Span{SessionID: "s1", Tool: "system_prompt", Verdict: permissions.VerdictAllow, Outcome: OutcomeRan},
 			wantErr: true,
 		},
+		{
+			name: "well formed runner read naming the commit it was served from",
+			span: Span{SessionID: "s1", Tool: "system_prompt", Verdict: permissions.VerdictAllow, Ref: "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m"},
+		},
+		{
+			name:    "allowed, dispatched call carrying a ref",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAllow, Rule: allowRule, Outcome: OutcomeRan, Ref: "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m"},
+			wantErr: true,
+		},
+		{
+			name:    "deny verdict carrying a ref",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictDeny, Rule: rule, Ref: "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m"},
+			wantErr: true,
+		},
+		{
+			name:    "answered ask carrying a ref",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Ref: "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m"},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -481,8 +481,41 @@ func TestSQLiteRecorderPersistsOutcome(t *testing.T) {
 	}
 }
 
+// The runner's read is the one span whose subject is versioned, and the
+// version is what makes the delivered prompt recoverable: the trace has
+// to hold it, not only the fact that a read happened.
+func TestSQLiteRecorderPersistsRef(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+
+	const commit = "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m"
+	if _, err := r.Record(ctx, Span{
+		SessionID: "s1",
+		Tool:      "system_prompt",
+		Verdict:   permissions.VerdictAllow,
+		Ref:       commit,
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	var ref, surface string
+	var rule sql.NullString
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT ref, surface, rule FROM tool_spans WHERE session_id = 's1' AND seq = 0`).Scan(&ref, &surface, &rule); err != nil {
+		t.Fatalf("reading back ref: %v", err)
+	}
+	if ref != commit {
+		t.Errorf("ref = %q, want %q", ref, commit)
+	}
+	// The commit went in its own column. Surface stays what it is
+	// documented to be, and nothing was matched here.
+	if surface != "" || rule.Valid {
+		t.Errorf("surface = %q, rule = %v, want both empty on a runner read", surface, rule)
+	}
+}
+
 // preOutcomeSchema is the table as it shipped with Abandoned and Waited
-// but before Outcome, kept verbatim for the same reason
+// but before Outcome and Ref, kept verbatim for the same reason
 // preAbandonedSchema is.
 const preOutcomeSchema = `
 CREATE TABLE IF NOT EXISTS tool_spans (
@@ -538,13 +571,29 @@ func TestSQLiteRecorderMigratesADatabaseWrittenBeforeOutcomeExisted(t *testing.T
 		t.Fatalf("Record into a migrated database: %v", err)
 	}
 
-	var outcome string
-	if err := old.db.QueryRowContext(ctx,
-		`SELECT outcome FROM tool_spans WHERE session_id = 's1' AND seq = 0`).Scan(&outcome); err != nil {
-		t.Fatalf("reading back the migrated column: %v", err)
+	if _, err := old.Record(ctx, Span{
+		SessionID: "s1",
+		Tool:      "system_prompt",
+		Verdict:   permissions.VerdictAllow,
+		Ref:       "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m",
+	}); err != nil {
+		t.Fatalf("Record a runner read into a migrated database: %v", err)
 	}
-	if outcome != "timed_out" {
-		t.Errorf("outcome = %q, want timed_out", outcome)
+
+	var outcome, ref string
+	if err := old.db.QueryRowContext(ctx,
+		`SELECT outcome, ref FROM tool_spans WHERE session_id = 's1' AND seq = 0`).Scan(&outcome, &ref); err != nil {
+		t.Fatalf("reading back the migrated columns: %v", err)
+	}
+	if outcome != "timed_out" || ref != "" {
+		t.Errorf("dispatched call: outcome = %q, ref = %q, want timed_out and no ref", outcome, ref)
+	}
+	if err := old.db.QueryRowContext(ctx,
+		`SELECT outcome, ref FROM tool_spans WHERE session_id = 's1' AND seq = 1`).Scan(&outcome, &ref); err != nil {
+		t.Fatalf("reading back the migrated columns: %v", err)
+	}
+	if outcome != "" || ref != "r4r4hb4o5f7h3h9bd6ii9oiku27d4p2m" {
+		t.Errorf("runner read: outcome = %q, ref = %q, want no outcome and the commit", outcome, ref)
 	}
 
 	fresh := openTestRecorder(t)

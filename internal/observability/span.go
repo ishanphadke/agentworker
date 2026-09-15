@@ -24,7 +24,9 @@ import (
 // read is not a tool call: nothing dispatches it, no permissions.Decision
 // sits behind it, and no agent can call it. Its span carries the
 // synthetic tool name "system_prompt", an empty Surface, VerdictAllow,
-// and a nil Rule, since nothing was evaluated against a pattern.
+// a nil Rule, since nothing was evaluated against a pattern, and in Ref
+// the store commit the prompt was read at, which is what makes the
+// prompt that node was sent recoverable afterwards.
 //
 // That pairing is what identifies it. VerdictAllow with a nil Rule is
 // unreachable from the tool chokepoint, because permissions.Evaluate
@@ -119,6 +121,19 @@ type Span struct {
 	// answer instead of a timeout. It is set exactly when Abandoned is
 	// true.
 	Waited time.Duration
+
+	// Ref is the version of its source a runner-performed read was
+	// served from: for the system prompt, the memory store's Dolt commit,
+	// so the prompt as delivered is what SELECT ... AS OF Ref returns.
+	// Without it two runs carrying different installation-wide
+	// instructions leave identical spans, and the read is recorded but
+	// what was read is not, which is the one thing about that read worth
+	// auditing. Only a runner read carries one, the allow-with-nil-Rule
+	// pairing above, and Validate rejects it anywhere else: a dispatched
+	// call reads no versioned source, and a Ref there would be a claim
+	// nothing checked. It is not Surface, which is the string Evaluate
+	// matched against, and is meaningless where nothing was evaluated.
+	Ref string
 }
 
 // Outcome is what followed an allowed tool call. The empty value is no
@@ -184,6 +199,9 @@ func (s Span) Validate() error {
 		return errors.New("observability: allow span with no rule carries an outcome, but nothing was dispatched")
 	case s.Outcome == "" && s.Verdict == permissions.VerdictAllow && s.Rule != nil:
 		return errors.New("observability: allowed call records no outcome")
+	}
+	if s.Ref != "" && (s.Verdict != permissions.VerdictAllow || s.Rule != nil) {
+		return fmt.Errorf("observability: %v span carries a ref, but only a runner-performed read is served from a versioned source", s.Verdict)
 	}
 
 	// An ask skips the usual tool-name requirement, answered or abandoned.
