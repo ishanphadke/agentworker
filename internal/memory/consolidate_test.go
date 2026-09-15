@@ -491,6 +491,14 @@ func TestDreamingPromptAsksForOnePassOfReadsThenWrites(t *testing.T) {
 		"Do not call read_memory again once you have called update_memory",
 		"Superseding the same record twice is an error",
 		"lists the ids that call superseded",
+		// The loop reaches records by search and nothing else, so it
+		// has to be told what search matches, when to give up, and not
+		// to write a record about having given up. Three live models
+		// searched "*", "all records" and "everything", then wrote a
+		// record saying they had found nothing.
+		"It matches words inside a record",
+		"three searches in a row come back empty",
+		"Never write a record about this pass",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the prompt does not say %q:\n%s", want, text)

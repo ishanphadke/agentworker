@@ -155,9 +155,9 @@ Its records were written one at a time by earlier runs, so several may say the s
 
 This is a single pass: you do all of your reading first, then all of your writing, and then you stop.
 1. Call load_memory with group %[1]q to see the group's blocks and how many records it holds.
-2. Call read_memory with group %[1]q once for each topic the blocks name, and once for each term the records are likely to share. Do all of your searching here. Each result carries the record's id and its content.
+2. Call read_memory with group %[1]q to find those records. It matches words inside a record, so search with words a record itself would contain: "*", "all records" and "everything" match nothing. Start from the topics the blocks name and from what the group is called, and when a group has no blocks, from the plain nouns its records would use. Each result carries a record's id and its content. Stop searching once your searches have turned up as many records as load_memory counted, or once three searches in a row come back empty: a group you cannot search is one to leave exactly as it is.
 3. Then, for each set of records that overlap, call update_memory with group %[1]q, tier "record", content holding everything those records say in one clear entry, and supersedes listing every id the entry replaces. Keep every fact, name, date and number: a consolidated record that drops something is worse than the records it replaces. Do not write blocks, and do not rewrite a record only to rephrase it. A record that overlaps nothing is left alone.
-4. Stop, with no further calls.
+4. Stop, with no further calls. Never write a record about this pass, about what you could not find, or about what you did: the group holds what it knows, not a log of the night.
 
 Do not call read_memory again once you have called update_memory. A search answers with what the group has already agreed, which does not include anything you have written in this pass, so a record you have just superseded still comes back as live. Superseding the same record twice is an error. Each update_memory result lists the ids that call superseded: those ids are spent, and no later call may name one again.
 
