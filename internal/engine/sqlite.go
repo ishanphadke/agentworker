@@ -513,6 +513,18 @@ func decodeChannelValue(raw []byte) (any, error) {
 	return decodedNumbers(v)
 }
 
+// DecodeChannelValue is decodeChannelValue for the one caller outside the
+// package that puts a JSON document into state without going through the
+// store: "agent run" reads an array or object --set value through it, so
+// a number a person typed arrives in state as the decimal they typed
+// rather than as the float64 a plain json.Unmarshal rounds it to on the
+// way in (agentworker-rsc). It is exported rather than restated there
+// because the rule above is the checkpoint decode's, and a second spelling
+// of it is one that drifts.
+func DecodeChannelValue(raw []byte) (any, error) {
+	return decodeChannelValue(raw)
+}
+
 // decodeOne decodes exactly one stored JSON document into dst, with
 // numbers arriving as json.Number so a caller decoding into an any can
 // decide what each one becomes.

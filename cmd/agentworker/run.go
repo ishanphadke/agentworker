@@ -808,6 +808,13 @@ func initialWrites(g *engine.Graph, sets []string) (engine.Writes, error) {
 // channelValue reads one --set value as the type its channel declares.
 // Array and object take JSON, which is the only notation that can express
 // them and the one the state itself is stored in.
+//
+// They are read by the store's own decode rather than by json.Unmarshal,
+// which reads every number as a float64 and so rounds an integer past 2^53
+// to its neighbour here, at the entry point, before anything stores it. A
+// state number's identity is the decimal it was written as, and the rule
+// that says so belongs to the checkpoint decode (engine.DecodeChannelValue),
+// not to a second spelling of it here.
 func channelValue(c engine.Channel, raw string) (any, error) {
 	switch c.Type {
 	case engine.TypeString:
@@ -835,20 +842,31 @@ func channelValue(c engine.Channel, raw string) (any, error) {
 		return b, nil
 
 	case engine.TypeArray:
-		var v []any
-		if err := json.Unmarshal([]byte(raw), &v); err != nil {
-			return nil, fmt.Errorf("channel %q holds an array, and %q is not JSON for one: %w", c.Name, raw, err)
+		v, err := engine.DecodeChannelValue([]byte(raw))
+		if arr, ok := v.([]any); ok {
+			return arr, nil
 		}
-		return v, nil
+		return nil, notJSONFor(c, "an array", raw, err)
 
 	case engine.TypeObject:
-		var v map[string]any
-		if err := json.Unmarshal([]byte(raw), &v); err != nil {
-			return nil, fmt.Errorf("channel %q holds an object, and %q is not JSON for one: %w", c.Name, raw, err)
+		v, err := engine.DecodeChannelValue([]byte(raw))
+		if obj, ok := v.(map[string]any); ok {
+			return obj, nil
 		}
-		return v, nil
+		return nil, notJSONFor(c, "an object", raw, err)
 	}
 	return nil, fmt.Errorf("channel %q has type %s, which this build cannot read off a command line", c.Name, c.Type)
+}
+
+// notJSONFor says a --set value is not the array or object its channel
+// holds: with the decoder's reason when it had one, and without when the
+// value was JSON for some other shape, which the decoder has no complaint
+// about.
+func notJSONFor(c engine.Channel, shape, raw string, err error) error {
+	if err != nil {
+		return fmt.Errorf("channel %q holds %s, and %q is not JSON for one: %w", c.Name, shape, raw, err)
+	}
+	return fmt.Errorf("channel %q holds %s, and %q is not JSON for one", c.Name, shape, raw)
 }
 
 // newThreadID makes an id a person can read off the terminal and type back

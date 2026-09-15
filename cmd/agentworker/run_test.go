@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -622,5 +623,90 @@ edges:
 	}
 	if strings.Contains(stderr, "failed at node") {
 		t.Errorf("the run started and died at the node, which is the late failure this exists to prevent:\n%s", stderr)
+	}
+}
+
+// exactDef declares the two channel shapes --set reads as JSON, and a node
+// that writes neither, so what comes back out of the store is what --set
+// put in.
+const exactDef = `
+version: v1
+name: exact
+entry: note
+
+state:
+  rows:   { type: array }
+  meta:   { type: object }
+  digest: string
+
+nodes:
+  note:
+    kind: function
+    fn: record_empty_window
+`
+
+// threadState reads a thread's newest state back out of the store agent
+// run wrote, which is the only view of what a checkpoint round trip kept.
+func threadState(t *testing.T, home, thread string) *engine.State {
+	t.Helper()
+	cp, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("opening the checkpoint store: %v", err)
+	}
+	defer cp.Close()
+	latest, err := cp.Latest(context.Background(), thread)
+	if err != nil {
+		t.Fatalf("reading thread %s: %v", thread, err)
+	}
+	return latest.State
+}
+
+// An array or object --set value is JSON, and a plain json.Unmarshal reads
+// every number in it as a float64, so an integer past 2^53 was rounded to
+// its neighbour at the command line, before the store ever saw it. The
+// store reads a number back as the digits it was stored as, and the entry
+// point now reads --set under that same rule (engine.DecodeChannelValue),
+// so the id a person typed is the id the run holds.
+func TestAgentRunKeepsALargeIntegerInsideAnArrayOrObjectExact(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "exact.yaml", exactDef)
+
+	code, stdout, stderr := runCLI(t, home,
+		"--thread", "exact-1",
+		"--set", `rows=[{"id":9007199254740993}]`,
+		"--set", `meta={"id":9007199254740993}`,
+		path)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+
+	const want = int64(9007199254740993)
+	s := threadState(t, home, "exact-1")
+	if rows, _ := s.Get("rows"); !reflect.DeepEqual(rows, []any{map[string]any{"id": want}}) {
+		t.Errorf("rows read back as %#v, want the id exact at %d", rows, want)
+	}
+	if meta, _ := s.Get("meta"); !reflect.DeepEqual(meta, map[string]any{"id": want}) {
+		t.Errorf("meta read back as %#v, want the id exact at %d", meta, want)
+	}
+}
+
+// Valid JSON of the wrong shape is refused the way text that is not JSON
+// is, naming the shape the channel wanted.
+func TestAgentRunRejectsJSONOfTheWrongShape(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "exact.yaml", exactDef)
+
+	for _, set := range []string{`rows={"id":1}`, `meta=[1]`, `rows=null`} {
+		t.Run(set, func(t *testing.T) {
+			code, stdout, stderr := runCLI(t, home, "--set", set, path)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			}
+			name, _, _ := strings.Cut(set, "=")
+			shape := map[string]string{"rows": "array", "meta": "object"}[name]
+			if !strings.Contains(stderr, name) || !strings.Contains(stderr, shape) {
+				t.Errorf("stderr does not say channel %q wanted an %s:\n%s", name, shape, stderr)
+			}
+		})
 	}
 }
