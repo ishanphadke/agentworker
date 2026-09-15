@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/permissions"
 )
 
 // The dreaming pass: sleep-time consolidation of a group's archival
@@ -142,6 +143,40 @@ func Dreaming(group string) (*engine.Graph, error) {
 		return nil, fmt.Errorf("the dreaming graph does not validate: %w", err)
 	}
 	return g, nil
+}
+
+// DreamingCalls returns the calls the pass makes over group as the
+// permission engine sees them: one per tool, with the surface that
+// tool's own Surface func builds for the arguments the prompt asks for.
+// A rule set that allows all three runs the pass unattended, which is
+// what DefaultRules(group) is for, and a composition root checks them
+// before the first model call so a dream that would stop to ask is
+// refused rather than parked.
+//
+// Refusing is the whole point. A dream runs at three in the morning
+// over a graph that exists only in Go, so an ask it raises has nobody
+// to answer it and no definition for "agent resume" to name: the run
+// waits forever, the scheduler counts the job done, and the branch it
+// forked is never settled. Everything about that is better said before
+// the model is paid for, which is the argument the bare-deny check
+// already makes for itself.
+//
+// read_memory's surface is the query text (#68's table, and see
+// DefaultRules), which nothing can predict, so its call carries an
+// empty surface. That is what a bare rule matches, which is the form
+// DefaultRules uses and the only form a check made before the loop runs
+// can judge. A scoped rule on read_memory that asks about some queries
+// and not others is not caught here, and is caught at runtime instead,
+// where a park is the pass failing.
+func DreamingCalls(group string) ([]permissions.ToolCall, error) {
+	if err := validateGroup(group); err != nil {
+		return nil, err
+	}
+	return []permissions.ToolCall{
+		{Tool: toolLoadMemory, Surface: group},
+		{Tool: toolReadMemory},
+		{Tool: toolUpdateMemory, Surface: group + "/" + tierRecord},
+	}, nil
 }
 
 // dreamingPrompt is the task the loop starts from. It is instructions,

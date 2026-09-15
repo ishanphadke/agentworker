@@ -365,3 +365,90 @@ func TestHousekeepingExpiresAFailureExactlyAtItsLifetime(t *testing.T) {
 		t.Errorf("threads after the sweep = %v, want only the failure exactly at its lifetime gone", threads)
 	}
 }
+
+// A memory run branch is deleted by the completion that merges or
+// discards it, and nothing deletes one whose completion never ran. The
+// sweep is the only thing that ever will, so it runs here, with the
+// thread list this pass read: a branch belonging to a thread the store
+// still knows is kept, whatever state that thread is in.
+func TestHousekeepingSweepsMemoryRunBranchesNoThreadClaims(t *testing.T) {
+	cp := engine.NewMemoryCheckpointer()
+	now := time.Now()
+	a := mustLoad(t, graphA)
+	save(t, cp, &engine.Checkpoint{ThreadID: "alive", Status: engine.StatusRunning, GraphName: a.Name, Fingerprint: a.Fingerprint()}, now.Add(-time.Hour))
+
+	var got []string
+	var log bytes.Buffer
+	h := &Housekeeping{
+		Checkpoints: cp,
+		Now:         func() time.Time { return now },
+		Log:         &log,
+		Memory: func(_ context.Context, threads []string) ([]string, error) {
+			got = append([]string(nil), threads...)
+			return []string{"runs/notes/abc-dreaming-dead"}, nil
+		},
+	}
+	if err := h.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(got) != 1 || got[0] != "alive" {
+		t.Errorf("the sweep was given threads %v, want the ones the store holds", got)
+	}
+	if !strings.Contains(log.String(), "runs/notes/abc-dreaming-dead") {
+		t.Errorf("the log does not name the branch it discarded:\n%s", log.String())
+	}
+}
+
+// A sweep that failed is reported and the rest of the pass still runs,
+// the way every other sweep here is treated, and a pass that could not
+// read its threads does not sweep at all: without the list there is
+// nothing to tell an orphan from a live run's branch, and guessing
+// would delete the only copy of what a running thread wrote.
+func TestHousekeepingSkipsTheMemorySweepWithoutAThreadList(t *testing.T) {
+	var log bytes.Buffer
+	called := false
+	h := &Housekeeping{
+		Checkpoints: brokenThreads{engine.NewMemoryCheckpointer()},
+		Spans:       &spanStore{},
+		SpanTTL:     time.Hour,
+		Log:         &log,
+		Memory: func(context.Context, []string) ([]string, error) {
+			called = true
+			return nil, nil
+		},
+	}
+	err := h.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "listing threads") {
+		t.Fatalf("Run err = %v, want the thread listing reported", err)
+	}
+	if called {
+		t.Error("the memory sweep ran with no thread list, and would have had to guess")
+	}
+
+	// A sweep that fails is reported and the other sweeps still run.
+	spans := &spanStore{n: 2}
+	log.Reset()
+	h = &Housekeeping{
+		Checkpoints: engine.NewMemoryCheckpointer(),
+		Spans:       spans,
+		SpanTTL:     time.Hour,
+		Log:         &log,
+		Memory: func(context.Context, []string) ([]string, error) {
+			return nil, errors.New("the memory store will not open")
+		},
+	}
+	err = h.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "the memory store will not open") {
+		t.Fatalf("Run err = %v, want the sweep's failure reported", err)
+	}
+	if spans.calls != 1 {
+		t.Errorf("the span sweep ran %d times, want it to run despite the memory sweep failing", spans.calls)
+	}
+}
+
+// brokenThreads is a checkpoint store whose thread listing fails.
+type brokenThreads struct{ engine.Checkpointer }
+
+func (brokenThreads) Threads(context.Context) ([]string, error) {
+	return nil, errors.New("the checkpoint store is closed")
+}

@@ -423,6 +423,53 @@ func (s *Store) Runs(ctx context.Context) ([]Run, error) {
 	return s.listRuns(ctx, "")
 }
 
+// OrphanRunBranches names the live run branches whose thread the caller
+// no longer holds: the branches a run forked and nothing ever merged or
+// discarded, left behind by a process that was killed, a completion that
+// could not finish, or a thread whose checkpoints have since been swept
+// away. One per such run, forever, since nothing else in the store ever
+// deletes a branch.
+//
+// threads is every thread the checkpoint store still knows about, and a
+// branch is kept if any of them could have forked it. That is the
+// conservative reading on purpose. A thread with a checkpoint may be
+// running in another process, parked for a person, or waiting to be
+// rewound, and its branch is the only copy of what it wrote, so being
+// wrong about it loses records; being wrong the other way leaves a dead
+// branch for one more sweep. A branch whose merge conflicted is kept for
+// the same reason and by the same rule: its thread succeeded and keeps
+// its last checkpoint, and the branch holds the records the group never
+// got.
+//
+// The thread id is not recoverable from a branch name, so the match runs
+// the other way, recomputing each given thread's hash and keeping the
+// branches that carry one. A caller that hands over no threads at all
+// therefore gets every run branch in the store, which is correct for an
+// empty checkpoint store and worth knowing before passing a list that
+// failed to load.
+func (s *Store) OrphanRunBranches(ctx context.Context, threads []string) ([]string, error) {
+	runs, err := s.Runs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	claimed := make(map[string]bool, len(threads))
+	for _, t := range threads {
+		if t == "" {
+			continue
+		}
+		claimed[threadHash(t)] = true
+	}
+	var orphans []string
+	for _, run := range runs {
+		_, hash, ok := parseRunBranch(run.Branch)
+		if !ok || claimed[hash] {
+			continue
+		}
+		orphans = append(orphans, run.Branch)
+	}
+	return orphans, nil
+}
+
 // listRuns reads dolt_branches under runs/ and reconstructs Run values.
 // With a thread it keeps only that thread's branches and stamps them with
 // it. With "" it keeps every run branch and leaves Thread empty.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -545,4 +546,49 @@ func toolResults(t *testing.T, reqs []dreamRequest, tool string) []string {
 		}
 	}
 	return out
+}
+
+// What a rule set has to allow for the pass to run unattended is the
+// pass's to say, since a surface is built by the tool that owns it. The
+// bundled own-group rules allow all three; the engine's own default,
+// which is to ask, allows none, and a composition root refuses a dream
+// there rather than letting it park where nobody can answer it.
+func TestDreamingCallsAreWhatTheBundledRulesAllow(t *testing.T) {
+	calls, err := DreamingCalls("notes")
+	if err != nil {
+		t.Fatalf("DreamingCalls: %v", err)
+	}
+	want := []permissions.ToolCall{
+		{Tool: toolLoadMemory, Surface: "notes"},
+		{Tool: toolReadMemory},
+		{Tool: toolUpdateMemory, Surface: "notes/record"},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("DreamingCalls = %+v, want %+v", calls, want)
+	}
+
+	bundled := mustDefaultRules(t, "notes")
+	for _, call := range calls {
+		if got := permissions.Evaluate(bundled, call).Verdict; got != permissions.VerdictAllow {
+			t.Errorf("the bundled rules answer %s(%s) with %v, want allow: an unattended pass cannot be asked", call.Tool, call.Surface, got)
+		}
+		if got := permissions.Evaluate(permissions.RuleSet{}, call).Verdict; got != permissions.VerdictAsk {
+			t.Errorf("with no rules at all %s(%s) answers %v, want ask", call.Tool, call.Surface, got)
+		}
+	}
+
+	// Every tool the graph declares has a call here, or a rule could
+	// stop the pass on one nothing checked.
+	g, err := Dreaming("notes")
+	if err != nil {
+		t.Fatalf("Dreaming: %v", err)
+	}
+	node, _ := g.Node(g.Entry)
+	if len(calls) != len(node.Agent.Tools) {
+		t.Errorf("the pass declares %v and DreamingCalls covers %d of them", node.Agent.Tools, len(calls))
+	}
+
+	if _, err := DreamingCalls("runs"); err == nil {
+		t.Error("DreamingCalls accepted a reserved group name")
+	}
 }

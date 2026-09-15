@@ -324,6 +324,40 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 // report for the same reason and before memory settles, so the two
 // commands retain alike as well.
 func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
+	return drive(ctx, e, mem, threadID, parkAnswerable, stdout, stderr)
+}
+
+// driveUnattended is driveToCompletion for a run nobody can answer: a
+// park is the run failing rather than the run waiting.
+//
+// Only the dreaming pass takes it, and the reason is the pass's, not a
+// preference. It runs at three in the morning over a graph that exists
+// only in Go, so an ask it raises has no person awake to answer it and
+// no definition for "agent resume" to name. Left parked it would wait
+// for a resume that cannot be typed, be reported to the scheduler as
+// the job done, and hold the run branch it forked until something swept
+// it. Everything the rules can be asked about before the model is paid
+// for is refused there instead (see runDreaming); what is left is a
+// surface no check could predict, and the honest answer to it is that
+// the pass failed.
+func driveUnattended(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
+	return drive(ctx, e, mem, threadID, parkUnanswerable, stdout, stderr)
+}
+
+// parkPolicy is what a run's caller does when the run stops to ask.
+type parkPolicy int
+
+const (
+	// parkAnswerable is every command a person runs: the thread waits,
+	// the report says how to answer it, and exitParked says so.
+	parkAnswerable parkPolicy = iota
+
+	// parkUnanswerable is a run started by nothing a person is watching:
+	// there is nobody to wait for, so the park is the failure it is.
+	parkUnanswerable
+)
+
+func drive(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, park parkPolicy, stdout, stderr io.Writer) int {
 	g := e.Graph
 
 	final, err := e.Run(ctx, threadID)
@@ -349,6 +383,16 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 		return mergeRunMemory(ctx, mem, threadID, stderr)
 
 	case engine.StatusAwaitingApproval:
+		if park == parkUnanswerable {
+			// The thread stays parked, which is what it is, and the
+			// next start's approval sweep abandons it. What must not
+			// wait is the branch: nothing will ever resume this run, so
+			// its writes are discarded now rather than left for a sweep
+			// to find years later.
+			reportUnanswerable(stderr, g, final)
+			discardRunMemory(ctx, mem, threadID, stderr)
+			return 1
+		}
 		reportParked(stdout, g, final)
 		return exitParked
 
@@ -1052,6 +1096,24 @@ func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
 		route = choices[0]
 	}
 	fmt.Fprintf(w, "answer it with: agentworker agent resume <definition> %s %s --at %d\n", cp.ThreadID, route, cp.Seq)
+}
+
+// reportUnanswerable says why a park nobody can answer is the run
+// failing: what it stopped to ask about, so an operator can write the
+// rule that settles it, and what became of the run's memory, so nobody
+// goes looking for a branch that is gone.
+func reportUnanswerable(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
+	kind := "unknown"
+	if n, found := g.Node(cp.Node); found {
+		kind = n.Kind.String()
+	}
+	fmt.Fprintf(w, "thread %s stopped at node %q (%s) to ask a person, and nothing started it can answer\n", cp.ThreadID, cp.Node, kind)
+	if cp.ParkSurface != "" {
+		fmt.Fprintf(w, "  surface    %s\n", cp.ParkSurface)
+	}
+	fmt.Fprintf(w, "  checkpoint %d\n", cp.Seq)
+	fmt.Fprintf(w, "allow or deny that surface in your permission rules so the next run does not stop on it\n")
+	fmt.Fprintf(w, "the run's memory branch is discarded, and the next run's approval sweep abandons the thread\n")
 }
 
 // writeWaiting renders one waiting thread the way both a parked run's

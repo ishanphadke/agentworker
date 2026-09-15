@@ -21,18 +21,17 @@ import (
 // dreamingRun is the dreaming pass as a scheduler job body: one run of
 // the built-in consolidation graph under the dreaming block's options,
 // with a fresh thread id each time, reported the way a scheduled
-// definition's run is. A parked dream is not a failure, since the graph
-// stopped to ask and its own report says how to answer, and every other
-// non-zero exit is the job failing. The scheduler's context is the run's
-// parent, so a stop reaches a dream in flight.
+// definition's run is. Every non-zero exit is the job failing, a dream
+// that stopped to ask included: a scheduled definition's park is the
+// job done and waiting because a person can answer it, and nothing can
+// answer a dream's (see driveUnattended). The scheduler's context is
+// the run's parent, so a stop reaches a dream in flight.
 func dreamingRun(home string, stdout, stderr io.Writer) func(context.Context, scheduler.RunOptions) error {
 	return func(ctx context.Context, o scheduler.RunOptions) error {
-		switch code := runDreaming(ctx, scheduledOptions(home, scheduler.Schedule{Options: o}), stdout, stderr); code {
-		case 0, exitParked:
-			return nil
-		default:
+		if code := runDreaming(ctx, scheduledOptions(home, scheduler.Schedule{Options: o}), stdout, stderr); code != 0 {
 			return fmt.Errorf("dreaming exited %d", code)
 		}
+		return nil
 	}
 }
 
@@ -44,6 +43,13 @@ func dreamingRun(home string, stdout, stderr io.Writer) func(context.Context, sc
 // any run's and its memory branch merges on success and is discarded on
 // failure like any run's. Everything it can refuse it refuses before the
 // model is paid for, as runDefinition does.
+//
+// Two things are the pass's own, and both follow from its running with
+// nobody watching. A rule that would stop one of its own calls to ask
+// refuses it here, beside the bare-deny check, because an ask a dream
+// raises has no person awake to answer it. And a park the checks could
+// not predict, a call to a surface no rule anticipated, is the pass
+// failing rather than the pass waiting: see driveUnattended.
 //
 // Two things a definition's run gets are left out on purpose. Nothing
 // mounts this machine's MCP servers, since the pass names only the
@@ -81,6 +87,22 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 	if hidden := hiddenTools(g, rules); len(hidden) > 0 {
 		fmt.Fprintf(stderr, "dreaming: a bare deny rule hides %s from the model, and the pass cannot run without it: scope the rule to a surface, such as %s(%s/*), to keep the tool and gate the calls\n",
 			strings.Join(hidden, " and "), hidden[0], o.memoryGroup)
+		return 1
+	}
+	// And a rule that would stop one of the pass's own calls to ask. A
+	// dream runs unattended over a graph that exists only in Go, so an
+	// ask it raises has nobody awake to answer it and no definition for
+	// "agent resume" to name: the run would wait for a resume nobody can
+	// type while the scheduler counted the job done. Refusing here is
+	// the same trade the bare-deny check makes, one surface further on.
+	asked, err := askedCalls(o.memoryGroup, rules)
+	if err != nil {
+		fmt.Fprintf(stderr, "dreaming: %v\n", err)
+		return 1
+	}
+	if len(asked) > 0 {
+		fmt.Fprintf(stderr, "dreaming: these rules would stop the pass to ask, and a dream has nobody to ask: %s\n", strings.Join(asked, "; "))
+		fmt.Fprintln(stderr, "allow those surfaces for the group the pass consolidates, which is what the bundled own-group rules do, or stop scheduling it")
 		return 1
 	}
 
@@ -160,7 +182,47 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 	fmt.Fprintf(stdout, "running %q over memory group %q as thread %s\n", g.Name, o.memoryGroup, threadID)
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
-	return driveToCompletion(ctx, e, mem, threadID, stdout, stderr)
+	return driveUnattended(ctx, e, mem, threadID, stdout, stderr)
+}
+
+// askedCalls names the calls the pass itself makes that rules would stop
+// to ask about, each with the rule that did it, so a refusal says what
+// to change rather than that something is wrong.
+//
+// What the pass calls, and with which surface, is internal/memory's to
+// say (memory.DreamingCalls), since a surface is built by the tool that
+// owns it. read_memory's is the query text, which nothing can predict,
+// so it is checked in the bare form the bundled rules use: a scoped ask
+// on read_memory matching some queries and not others is not caught
+// here, and meets driveUnattended at runtime instead.
+//
+// Only Ask is refused. A deny is already handled: the call is stopped at
+// the chokepoint with a deny span, the model is told, and the loop
+// carries on reading, which is a dream configured to read and not
+// write, not a dream that cannot run.
+func askedCalls(group string, rules permissions.RuleSet) ([]string, error) {
+	calls, err := memory.DreamingCalls(group)
+	if err != nil {
+		return nil, err
+	}
+	var asked []string
+	for _, call := range calls {
+		decision := permissions.Evaluate(rules, call)
+		if decision.Verdict != permissions.VerdictAsk {
+			continue
+		}
+		asked = append(asked, fmt.Sprintf("%s: %s", renderCall(call), decision.Reason))
+	}
+	return asked, nil
+}
+
+// renderCall writes one call the way a rule naming it would be written,
+// which is the form an operator has to add.
+func renderCall(call permissions.ToolCall) string {
+	if call.Surface == "" {
+		return call.Tool
+	}
+	return call.Tool + "(" + call.Surface + ")"
 }
 
 // hiddenTools names the tools the graph's agent nodes declare that rules

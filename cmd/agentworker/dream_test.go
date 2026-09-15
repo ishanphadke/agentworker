@@ -315,14 +315,17 @@ func TestRunDreamingIsStoppedByADenyRuleWithASpan(t *testing.T) {
 	})
 }
 
-// A dream runs under the group it consolidates and no other. The bundled
-// rules allow that group's own access, so a write the model aims at
-// another group falls to the default ask and parks the run, which is
-// "the job done and waiting" to the scheduler and a failure to nobody:
-// the group is untouched, the parked run reports the surface a person
-// would judge, and the job body returns nil for it, as it returns an
-// error for a dream that failed.
-func TestRunDreamingParksAWriteToAnotherGroup(t *testing.T) {
+// A dream runs under the group it consolidates and no other. The
+// bundled rules allow that group's own access, so a write the model
+// aims at another group falls to the default ask, and a dream has
+// nobody to ask: it runs at three in the morning over a graph that
+// exists only in Go, so the "agent resume" line that would answer it
+// has no definition to name. Parking it would leave the job reported
+// done, the thread waiting for a resume nobody can type, and the run
+// branch it forked held until something swept it. So the pass fails,
+// says which surface stopped it, and its branch is discarded there and
+// then.
+func TestRunDreamingFailsRatherThanParkingOnAWriteToAnotherGroup(t *testing.T) {
 	home, dir := t.TempDir(), t.TempDir()
 	ids := seedDream(t, dir, "notes")
 	stray, _ := json.Marshal(map[string]any{"group": "other", "tier": "record", "content": dreamConsolidated})
@@ -330,26 +333,81 @@ func TestRunDreamingParksAWriteToAnotherGroup(t *testing.T) {
 	url := model.start(t)
 
 	var stdout, stderr bytes.Buffer
-	if err := dreamingRun(home, &stdout, &stderr)(context.Background(), scheduler.RunOptions{ModelURL: url, MemoryDir: dir, MemoryGroup: "notes"}); err != nil {
-		t.Fatalf("the job reported a parked dream as %v, want nil\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	err := dreamingRun(home, &stdout, &stderr)(context.Background(), scheduler.RunOptions{ModelURL: url, MemoryDir: dir, MemoryGroup: "notes"})
+	if err == nil || !strings.Contains(err.Error(), "dreaming exited 1") {
+		t.Fatalf("the job reported an unanswerable dream as %v, want dreaming exited 1\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
-	for _, want := range []string{"is waiting for a person", "surface    other/record", "answer it with: agentworker agent resume"} {
-		if !strings.Contains(stdout.String(), want) {
-			t.Errorf("stdout does not say %q:\n%s", want, stdout.String())
+	for _, want := range []string{
+		"to ask a person, and nothing started it can answer",
+		"surface    other/record",
+		"the run's memory branch is discarded",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
 		}
 	}
-	if st := readDream(t, dir, "notes", ids); len(st.live) != 3 || len(st.branches) != 0 {
-		t.Errorf("the group holds %v with branches %v, want the three originals and no branch", st.live, st.branches)
+	if strings.Contains(stdout.String(), "agent resume") {
+		t.Errorf("stdout offers an agent resume line for a graph no definition names:\n%s", stdout.String())
 	}
 
-	// The same body reports a dream that failed as the job failing, with
-	// the exit code, the way a scheduled run's does.
+	// The group is untouched and nothing is left behind. A branch held
+	// for a resume that cannot happen is the leak this closes: one per
+	// dream, forever, since nothing else deletes a run branch.
+	st := readDream(t, dir, "notes", ids)
+	if len(st.live) != 3 {
+		t.Errorf("the group holds %v, want the three originals", st.live)
+	}
+	if len(st.branches) != 0 {
+		t.Errorf("run branches %v survive an unanswerable dream, want none", st.branches)
+	}
+
+	// The same body reports a dream that failed outright as the job
+	// failing too, with the exit code, the way a scheduled run's does.
 	failing := &scriptedModel{}
 	stdout.Reset()
 	stderr.Reset()
-	err := dreamingRun(home, &stdout, &stderr)(context.Background(), scheduler.RunOptions{ModelURL: failing.start(t), MemoryDir: dir, MemoryGroup: "notes"})
+	err = dreamingRun(home, &stdout, &stderr)(context.Background(), scheduler.RunOptions{ModelURL: failing.start(t), MemoryDir: dir, MemoryGroup: "notes"})
 	if err == nil || !strings.Contains(err.Error(), "dreaming exited 1") {
 		t.Errorf("the job reported a failed dream as %v, want dreaming exited 1", err)
+	}
+}
+
+// Everything the rules would stop the pass to ask about is refused
+// before the model is paid for, the way a bare deny already was: the
+// pass names its own three calls, and an ask on any of them is a dream
+// that would park where nothing can answer it. A deny is not refused,
+// since a denied call is stopped at the chokepoint and the loop carries
+// on, which is a dream configured to read and not write.
+func TestRunDreamingIsRefusedWhenTheRulesWouldStopItToAsk(t *testing.T) {
+	for _, tt := range []struct {
+		name, rules, want string
+	}{
+		{"ask on the write", "ask:\n  - update_memory(notes/*)\n", "update_memory(notes/record)"},
+		{"ask on the bootstrap", "ask:\n  - load_memory\n", "load_memory(notes)"},
+		{"ask on the search", "ask:\n  - read_memory\n", "read_memory"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home, dir := t.TempDir(), t.TempDir()
+			ids := seedDream(t, dir, "notes")
+			model := &scriptedModel{replies: dreamReplies(ids)}
+
+			var stdout, stderr bytes.Buffer
+			code := runDreaming(context.Background(), runOptions{home: home, modelURL: model.start(t), rules: write(t, "rules.yaml", tt.rules), memoryDir: dir, memoryGroup: "notes"}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+			}
+			for _, want := range []string{"would stop the pass to ask", tt.want} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+				}
+			}
+			if got := len(model.requests()); got != 0 {
+				t.Errorf("the model was called %d times, want none: the pass was refused first", got)
+			}
+			if threads := storeThreads(t, home); len(threads) != 0 {
+				t.Errorf("threads %v were started, want none", threads)
+			}
+		})
 	}
 }
 
@@ -580,5 +638,75 @@ func TestRunDreamingSurvivesASecondSupersedeOfTheSameRecord(t *testing.T) {
 	told, _ := last["content"].(string)
 	if !strings.Contains(told, "already superseded") || !strings.Contains(told, ids[0]) {
 		t.Errorf("the model was told %q, want the id it may not name again", told)
+	}
+}
+
+// seedOrphanBranch leaves a run branch the way a process killed
+// mid-write would: forked, written to, never merged and never
+// discarded, with no checkpoint anywhere naming its thread. Nothing in
+// the store deletes one, so before the sweep this was one leaked branch
+// per killed, parked or conflicted run, forever.
+func seedOrphanBranch(t *testing.T, dir, group, thread string) string {
+	t.Helper()
+	ctx := context.Background()
+	store, err := memory.Open(ctx, dir, memory.Options{})
+	if err != nil {
+		t.Fatalf("opening the memory store: %v", err)
+	}
+	defer store.Close()
+	if err := store.CreateGroup(ctx, group); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	run, err := store.Fork(ctx, group, thread)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if _, _, err := store.PutRecord(ctx, run, memory.Origin{Thread: thread}, "what the dead run believed"); err != nil {
+		t.Fatalf("PutRecord: %v", err)
+	}
+	return run.Branch
+}
+
+// Housekeeping sweeps the memory run branches no thread claims, which
+// is the only thing in the build that ever retires one: Store.Runs had
+// no caller outside its own tests, so a run whose completion never ran
+// left its branch in the store for good. The daemon opens the store for
+// the sweep and closes it again, the way every job that touches memory
+// does, since one process holds the lock and this one deliberately does
+// not hold it open.
+func TestScheduleRunSweepsOrphanMemoryRunBranches(t *testing.T) {
+	home, dir := t.TempDir(), t.TempDir()
+	ids := seedDream(t, dir, "notes")
+	orphan := seedOrphanBranch(t, dir, "notes", "a thread nothing remembers")
+	model := &scriptedModel{replies: dreamReplies(ids)}
+	writeSchedule(t, home, `
+dreaming:
+  every: 1d
+  model_url: `+model.start(t)+`
+  memory_dir: `+dir+`
+  memory_group: notes
+`)
+
+	d := serve(t, home)
+	d.waitForOutcome("housekeeping")
+	d.waitForOutcome("dreaming")
+	code, stdout, stderr := d.stop()
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	for _, want := range []string{"memory run branches no thread claims", orphan} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout does not say %q:\n%s", want, stdout)
+		}
+	}
+
+	// The orphan is gone and the dream's own branch went with its
+	// merge, so nothing is left behind either way.
+	st := readDream(t, dir, "notes", ids)
+	if len(st.branches) != 0 {
+		t.Errorf("run branches %v survive, want the orphan swept and the dream's merged", st.branches)
+	}
+	if len(st.live) != 1 {
+		t.Errorf("the group holds %v, want only the consolidated record: the sweep must not touch what merged", st.live)
 	}
 }
