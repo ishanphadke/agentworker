@@ -459,6 +459,155 @@ func TestMemoryServerNamesOneSessionPerConnection(t *testing.T) {
 	}
 }
 
+// settle's merge-conflict arm: a connection's write that collides with
+// what the group accumulated meanwhile is discarded, not left on a
+// branch, and the error names the collision. The state is built by hand
+// because a conflict needs the group to move between a branch's fork and
+// its merge, which one connection's serialized calls never let happen on
+// their own: the connection forks a branch and writes it, another writer
+// moves the same block in the group, and only then does settle merge the
+// connection's branch. Without the arm the conflict would fall to the
+// generic merge-failure path, which leaves the branch in place, so the
+// discard is the half a mutant drops.
+func TestSettleDiscardsAConflictingBranch(t *testing.T) {
+	ctx := context.Background()
+	store := openStore(t)
+	rec := &spanLog{}
+	srv, err := NewMemoryServer(store, keywordSearcher{store}, nil, allowAll(t), rec)
+	if err != nil {
+		t.Fatalf("NewMemoryServer: %v", err)
+	}
+	const session = "mcp:fake-client:conflict"
+
+	// The connection's own branch, forked off the group and written but
+	// not yet settled.
+	connRun, err := store.Fork(ctx, group, session)
+	if err != nil {
+		t.Fatalf("forking the connection's run: %v", err)
+	}
+	if _, err := store.PutBlock(ctx, connRun, memory.Origin{Thread: session}, "persona", "from the connection"); err != nil {
+		t.Fatalf("PutBlock on the connection's branch: %v", err)
+	}
+
+	// Meanwhile the group moves the same block, via another run merged in.
+	otherRun, err := store.Fork(ctx, group, "other")
+	if err != nil {
+		t.Fatalf("forking the other run: %v", err)
+	}
+	if _, err := store.PutBlock(ctx, otherRun, memory.Origin{Thread: "other"}, "persona", "from elsewhere"); err != nil {
+		t.Fatalf("PutBlock on the other branch: %v", err)
+	}
+	if err := store.Merge(ctx, otherRun); err != nil {
+		t.Fatalf("merging the other run must succeed: %v", err)
+	}
+
+	// settle now merges the connection's branch and must find the
+	// collision, discard the branch, and report it.
+	err = srv.settle(ctx, session, nil)
+	if err == nil {
+		t.Fatal("settle returned nil for a conflicting write")
+	}
+	if !strings.Contains(err.Error(), "conflicts") || !strings.Contains(err.Error(), "discarded") {
+		t.Errorf("settle error = %v, want it to say the write conflicted and was discarded", err)
+	}
+	var conflict *memory.MergeConflictError
+	if !errors.As(err, &conflict) {
+		t.Errorf("settle error does not wrap *MergeConflictError: %v", err)
+	}
+
+	// The branch is gone, so the next call does not inherit it, and the
+	// group is what the other run left, untouched by the discarded write.
+	runs, err := store.RunsForThread(ctx, session)
+	if err != nil {
+		t.Fatalf("RunsForThread: %v", err)
+	}
+	if len(runs) != 0 {
+		t.Errorf("the conflicting branch survived settle: %v", runs)
+	}
+	blocks, _, err := store.Snapshot(ctx, group)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(blocks) != 1 || blocks[0].Label != "persona" || blocks[0].Content != "from elsewhere" {
+		t.Errorf("group blocks = %+v, want only the other run's write, the discarded one gone", blocks)
+	}
+}
+
+// gatedSearcher blocks in Search until its gate is closed, and announces
+// on entered each time a call reaches it. It is how the serialization
+// test holds one call inside dispatch while a second tries to start.
+type gatedSearcher struct {
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (g *gatedSearcher) Search(context.Context, string, string, int) ([]memory.Record, error) {
+	g.entered <- struct{}{}
+	<-g.gate
+	return nil, nil
+}
+
+// The per-connection serialization s.calls provides: the SDK dispatches
+// every call on its own goroutine (jsonrpc2.Async), so two calls on one
+// connection would run their fork, commit, merge and settle interleaved
+// were the lock gone. The lock is held across dispatch and settle, so a
+// second call cannot even enter dispatch while the first holds it. A
+// blocking Search pins the first call inside dispatch; the second must
+// not reach Search until the first is released, and must then run.
+func TestMemoryServerSerializesCallsOnAConnection(t *testing.T) {
+	store := openStore(t)
+	gs := &gatedSearcher{entered: make(chan struct{}, 2), gate: make(chan struct{})}
+	rec := &spanLog{}
+	srv, err := NewMemoryServer(store, gs, nil, allowAll(t), rec)
+	if err != nil {
+		t.Fatalf("NewMemoryServer: %v", err)
+	}
+	s := connect(t, srv, store, rec, nil)
+
+	call := func() <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.session.CallTool(context.Background(), &sdk.CallToolParams{
+				Name: "read_memory", Arguments: map[string]any{"group": group, "query": "x"},
+			})
+			done <- err
+		}()
+		return done
+	}
+
+	first := call()
+	select {
+	case <-gs.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first call never reached Search")
+	}
+
+	second := call()
+	select {
+	case <-gs.entered:
+		t.Fatal("a second call entered dispatch while the first held the connection: s.calls does not serialize, and two calls' settles can interleave")
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	// Release the first; the second may now run, and both must succeed.
+	close(gs.gate)
+	select {
+	case <-gs.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second call never ran after the first was released")
+	}
+	for i, done := range []<-chan error{first, second} {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("call %d: %v", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("call %d never returned", i)
+		}
+	}
+}
+
 // A cancelled context ends Serve even with the client still connected,
 // which is what lets an interrupt close the store and free its lock.
 func TestServeEndsWhenItsContextDoes(t *testing.T) {
