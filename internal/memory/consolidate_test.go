@@ -408,3 +408,133 @@ func TestDreamingFailedDraftLeavesTheGroupUntouched(t *testing.T) {
 		t.Errorf("the group holds %d live records after the discard, want 3: %v", len(got), got)
 	}
 }
+
+// The hazard the pass is shaped around. The read tools serve the group
+// branch and update_memory writes the run branch, so a search made after
+// a write answers with the records that write just superseded still
+// live, and naming one of them again fails at the store. The pass keeps
+// out of that by reading before it writes and never after, which the
+// prompt says and this pins, and by naming the spent ids on the write
+// receipt, which is the only thing in the loop that can say what it has
+// already superseded.
+func TestDreamingReadsBeforeItWritesBecauseAReadCannotSeeTheWrite(t *testing.T) {
+	ctx := context.Background()
+	s, _ := testStore(t)
+	if err := s.CreateGroup(ctx, "notes"); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	ids := seedOverlap(t, s, "notes")
+
+	write, _ := json.Marshal(map[string]any{
+		"group": "notes", "tier": "record", "content": consolidated, "supersedes": []string{ids[0], ids[1]},
+	})
+	model := &dreamModel{replies: []string{
+		calls("update_memory", string(write)),
+		calls("read_memory", `{"group":"notes","query":"vendor"}`),
+		done(),
+	}}
+	e, _ := dreamExecutor(t, s, "notes", model.start(t), mustDefaultRules(t, "notes"), &toolSpyRecorder{})
+	if _, err := e.Start(ctx, "dreaming-1", nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	final, err := e.Run(ctx, "dreaming-1")
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if final.Status != engine.StatusSucceeded {
+		t.Fatalf("status = %v, want succeeded", final.Status)
+	}
+
+	// The search that followed the write answered with both superseded
+	// records still live, because it read the group and the write is on
+	// the run branch. That is the contract, not a defect, and it is why
+	// the prompt forbids the call.
+	results := toolResults(t, model.requests(), "read_memory")
+	if len(results) != 1 {
+		t.Fatalf("the loop was handed %d read results, want the one its second call made", len(results))
+	}
+	for i, id := range []string{ids[0], ids[1]} {
+		if !strings.Contains(results[0], id) {
+			t.Errorf("the read after the write did not return superseded record %d (%s) as live, so this test no longer covers the hazard:\n%s", i, id, results[0])
+		}
+	}
+
+	// The receipt is what the loop has instead. It names both ids, so a
+	// loop that keeps to its own results cannot name either again.
+	receipts := toolResults(t, model.requests(), "update_memory")
+	if len(receipts) != 1 {
+		t.Fatalf("the loop was handed %d write receipts, want one", len(receipts))
+	}
+	for i, id := range []string{ids[0], ids[1]} {
+		if !strings.Contains(receipts[0], id) {
+			t.Errorf("the write receipt does not name spent id %d (%s):\n%s", i, id, receipts[0])
+		}
+	}
+	if strings.Contains(receipts[0], ids[2]) {
+		t.Errorf("the write receipt names %s, which the call did not supersede:\n%s", ids[2], receipts[0])
+	}
+}
+
+// The prompt is the whole of what the loop is told, so the ordering the
+// pass depends on has to be in it: read everything first, write, stop.
+// The instruction to search again while the searches keep turning up
+// overlap is what agentworker-vlk's review found the pass talking itself
+// into an error with, and it is gone.
+func TestDreamingPromptAsksForOnePassOfReadsThenWrites(t *testing.T) {
+	g, err := Dreaming("notes")
+	if err != nil {
+		t.Fatalf("Dreaming: %v", err)
+	}
+	prompt, _ := g.Node(g.Entry)
+	text := prompt.Agent.Prompt
+	for _, want := range []string{
+		"Do not call read_memory again once you have called update_memory",
+		"Superseding the same record twice is an error",
+		"lists the ids that call superseded",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the prompt does not say %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "Search again") {
+		t.Errorf("the prompt still tells the loop to search again after writing:\n%s", text)
+	}
+	read, write := strings.Index(text, "2. Call read_memory"), strings.Index(text, "3. Then, for each set of records")
+	if read < 0 || write < 0 || read > write {
+		t.Errorf("the prompt does not ask for its reads before its writes:\n%s", text)
+	}
+}
+
+// toolResults collects what the loop was handed back for each call to
+// tool, out of the last request the model server saw: a tool result
+// follows the assistant turn that named the call, and the last request
+// carries every one of them.
+func toolResults(t *testing.T, reqs []dreamRequest, tool string) []string {
+	t.Helper()
+	if len(reqs) == 0 {
+		t.Fatal("the model was never called")
+	}
+	msgs := reqs[len(reqs)-1].Messages
+	var out []string
+	for _, m := range msgs {
+		if m.Role != "tool" {
+			continue
+		}
+		// Each tool's result carries its own channel's vocabulary, which
+		// is what tells them apart here: a write receipt names a commit
+		// and a read result names the results channel.
+		switch tool {
+		case "update_memory":
+			if strings.Contains(m.Content, `"commit"`) {
+				out = append(out, m.Content)
+			}
+		case "read_memory":
+			if strings.Contains(m.Content, ChannelResults) {
+				out = append(out, m.Content)
+			}
+		default:
+			out = append(out, m.Content)
+		}
+	}
+	return out
+}

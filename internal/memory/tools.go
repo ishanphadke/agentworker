@@ -74,11 +74,12 @@ import (
 //   - ChannelResults (array): one object per matching record, keys "id",
 //     "content", "thread", "seq", "created_at" (RFC 3339).
 //   - ChannelWrite (object): the write receipt, keys "group", "tier",
-//     "label" (empty for a record), "id" (empty for a block), "commit",
-//     "noop" (bool). "commit" names a Dolt commit whose state carries the
-//     write: the last commit this call created, or, when "noop" is true,
-//     the run branch's head, whose committed state already held an
-//     identical write (see UpdateMemoryTool).
+//     "label" (empty for a record), "id" (empty for a block),
+//     "supersedes" (the ids this write superseded, empty for a block),
+//     "commit", "noop" (bool). "commit" names a Dolt commit whose state
+//     carries the write: the last commit this call created, or, when
+//     "noop" is true, the run branch's head, whose committed state
+//     already held an identical write (see UpdateMemoryTool).
 //
 // One writer per channel per super-step. Declared with a bare type these
 // channels get the replace reducer, and replace refuses two writers in
@@ -409,14 +410,27 @@ func UpdateMemoryTool(s *Store, embed Embedder) tools.Tool {
 					return nil, err
 				}
 			}
+			// The ids go back on the receipt because an agent loop's
+			// only other way to learn what it has superseded is to
+			// search, and the read tools serve the group branch, where
+			// this write has not landed: a record superseded a moment
+			// ago still comes back live, and naming it again fails.
+			// Saying so in the receipt is what lets a loop keep track of
+			// its own writes without reading state it cannot see (see
+			// consolidate.go).
+			spent := make([]any, 0, len(supersedes))
+			for _, old := range supersedes {
+				spent = append(spent, old)
+			}
 			return engine.Writes{
 				ChannelWrite: map[string]any{
-					"group":  group,
-					"tier":   tier,
-					"label":  label,
-					"id":     id,
-					"commit": commit,
-					"noop":   res.NoOp,
+					"group":      group,
+					"tier":       tier,
+					"label":      label,
+					"id":         id,
+					"supersedes": spent,
+					"commit":     commit,
+					"noop":       res.NoOp,
 				},
 			}, nil
 		},

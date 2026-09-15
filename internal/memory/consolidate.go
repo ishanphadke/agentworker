@@ -39,6 +39,32 @@ import (
 // records enter the context window only by search, and a pass that
 // spliced every record into its prompt would grow with the store the way
 // the tier split exists to prevent.
+//
+// A dream is one read and one write: every read_memory call the loop
+// makes comes before every update_memory call, and nothing is read
+// after the first write. That is forced by the split tools.go fixes
+// between the two halves. The read tools serve the group branch, since
+// what a group knows is what has merged, and update_memory writes the
+// thread's run branch, which reaches the group only when the
+// composition root merges it at the end. So a search made after a write
+// cannot see that write: a record the pass has just superseded still
+// comes back as live, and naming it in a second supersedes list fails
+// at the store with *AlreadySupersededError. A loop told to iterate
+// would therefore consolidate once and then talk itself into an error,
+// which is what agentworker-vlk's review found it doing. The prompt
+// asks for all of the searching first and none of it afterwards, and
+// every update_memory receipt names the ids that call superseded, so
+// the loop can see what it has already spent without asking the store
+// again.
+//
+// The alternative, having the read tools resolve the calling thread's
+// run branch when it has one, is a change to a contract every reader in
+// the build shares (tools.go's header, and agentworker-aa1). It is also
+// one that would make a read answer differently on a replay than on the
+// first attempt, since the replayed loop finds the dead attempt's
+// commits already on the branch, which is the determinism the write
+// path's idempotency key exists to hold. Neither is this pass's to
+// decide, so the pass is shaped to the contract instead.
 
 const (
 	// DreamingGraphName names the pass's graph, and so the thread ids its
@@ -127,11 +153,13 @@ func dreamingPrompt(group string) string {
 
 Its records were written one at a time by earlier runs, so several may say the same thing in different words, or each hold part of one fact. Replace each such set with one dense record, and leave everything else as it is.
 
-Work through it like this:
+This is a single pass: you do all of your reading first, then all of your writing, and then you stop.
 1. Call load_memory with group %[1]q to see the group's blocks and how many records it holds.
-2. Call read_memory with group %[1]q and a query for each topic the blocks name, or for terms the records are likely to share, and read what comes back. Each result carries the record's id and its content.
-3. Where two or more records overlap, call update_memory with group %[1]q, tier "record", content holding everything those records say in one clear entry, and supersedes listing every id the entry replaces. Keep every fact, name, date and number: a consolidated record that drops something is worse than the records it replaces. Do not write blocks, and do not rewrite a record only to rephrase it.
-4. Search again for other topics while the searches keep turning up overlap.
+2. Call read_memory with group %[1]q once for each topic the blocks name, and once for each term the records are likely to share. Do all of your searching here. Each result carries the record's id and its content.
+3. Then, for each set of records that overlap, call update_memory with group %[1]q, tier "record", content holding everything those records say in one clear entry, and supersedes listing every id the entry replaces. Keep every fact, name, date and number: a consolidated record that drops something is worse than the records it replaces. Do not write blocks, and do not rewrite a record only to rephrase it. A record that overlaps nothing is left alone.
+4. Stop, with no further calls.
 
-Stop, with no further calls, when there is nothing left to consolidate. A group with no overlapping records is left exactly as it was.`, group)
+Do not call read_memory again once you have called update_memory. A search answers with what the group has already agreed, which does not include anything you have written in this pass, so a record you have just superseded still comes back as live. Superseding the same record twice is an error. Each update_memory result lists the ids that call superseded: those ids are spent, and no later call may name one again.
+
+A group with no overlapping records is left exactly as it was: make no calls to update_memory at all.`, group)
 }
