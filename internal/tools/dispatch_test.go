@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -334,5 +335,79 @@ func TestAParkPayloadInTheOldShapeIsRejectedByTheIdentityCheck(t *testing.T) {
 	}
 	if len(rec.all()) != 0 {
 		t.Errorf("recorded %d spans, want none: nothing was dispatched", len(rec.all()))
+	}
+}
+
+// A tool that will not build a surface (Tool.SurfaceOrRefuse) is refused
+// before any rule is consulted: the Handler never runs, the caller gets a
+// *DeniedError with no rule and no surface, and the one span says deny
+// with no rule and no surface, since nothing was matched against
+// anything. The allow rule here would match any surface at all, so a
+// dispatch that evaluated anyway would show up as an allow. Finish,
+// handed such a call for an ask raised earlier, cannot check it against
+// that ask and fails loudly, running and recording nothing, the way a
+// call that rebuilds to a different surface does.
+func TestARefusedSurfaceIsADenyWithNoRuleAndCannotFinishAnAsk(t *testing.T) {
+	ctx := threadContext(t, "refused-surface")
+	ran := false
+	refusing := Tool{
+		Name: "refusing",
+		SurfaceOrRefuse: func(args map[string]any) (string, error) {
+			if args["ok"] == true {
+				return "fine", nil
+			}
+			return "", errors.New("the argument cannot be confirmed")
+		},
+		Handler: func(context.Context, map[string]any) (engine.Writes, error) {
+			ran = true
+			return engine.Writes{"result": "ran"}, nil
+		},
+	}
+	reg := NewRegistry()
+	mustRegister(t, reg, refusing)
+	rec := &spyRecorder{}
+	tr, err := NewToolRunner(reg, mustRuleSet(t, nil, nil, []string{"refusing(*)"}), rec)
+	if err != nil {
+		t.Fatalf("NewToolRunner: %v", err)
+	}
+	call := Call{Tool: "refusing", Args: map[string]any{"ok": false}}
+
+	writes, ask, err := tr.Dispatch(ctx, call)
+	var denied *DeniedError
+	if !errors.As(err, &denied) {
+		t.Fatalf("Dispatch = writes %v, ask %v, err %v; want a *DeniedError", writes, ask, err)
+	}
+	if denied.Tool != "refusing" || denied.Rule != nil || denied.Surface != "" {
+		t.Errorf("DeniedError = %+v, want tool refusing with no rule and no surface: nothing was matched", denied)
+	}
+	if !strings.Contains(denied.Reason, "the argument cannot be confirmed") {
+		t.Errorf("DeniedError reason = %q, want the tool's own reason", denied.Reason)
+	}
+	if ran {
+		t.Error("the Handler ran for a call that was refused before any verdict")
+	}
+	spans := rec.all()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans, want exactly one: a refused call is traced like any other", len(spans))
+	}
+	if s := spans[0]; s.Tool != "refusing" || s.Verdict != permissions.VerdictDeny || s.Rule != nil || s.Surface != "" {
+		t.Errorf("recorded span %+v, want a refusing deny with no rule and no surface", s)
+	}
+
+	_, err = tr.Finish(ctx, call, Ask{Tool: "refusing", Surface: "fine", Rule: "refusing(fine)"}, observability.AskOutcome{Approved: true, Latency: time.Second})
+	if err == nil {
+		t.Fatal("Finish ran a call whose surface cannot be rebuilt, want a refusal to check it against the ask")
+	}
+	if errors.As(err, &denied) {
+		t.Errorf("Finish err = %v, want a plain error rather than a denial: nothing was decided", err)
+	}
+	if !strings.Contains(err.Error(), "refused to build a surface") {
+		t.Errorf("Finish err = %q, want it to say the surface could not be built", err)
+	}
+	if ran {
+		t.Error("the Handler ran from Finish for a call whose surface cannot be rebuilt")
+	}
+	if len(rec.all()) != 1 {
+		t.Errorf("Finish recorded a span for a call it could not check against its ask: %d spans, want the one from Dispatch", len(rec.all()))
 	}
 }

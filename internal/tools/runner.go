@@ -24,7 +24,9 @@ const (
 )
 
 // DeniedError reports that a tool call did not run because permissions
-// denied it, or because a person denied it after being asked. It
+// denied it, because a person denied it after being asked, or because the
+// tool refused to build a surface for it (see Tool.SurfaceOrRefuse), in
+// which case no rule was matched and Rule and Surface are both empty. It
 // implements error so the call fails the way any other node failure does:
 // the executor routes it through the node's error route per
 // internal/engine/README.md's dispatch order, rather than the run crashing
@@ -180,6 +182,11 @@ func NewToolRunner(tools *Registry, rules permissions.RuleSet, rec observability
 //     non-nil, and the caller parks on it and hands it to Finish once a
 //     person has decided.
 //
+// A call the tool will not build a surface for (see Tool.SurfaceOrRefuse)
+// reaches none of the three. Nothing is evaluated and nothing runs, a Deny
+// span with no rule is recorded, and the error is a *DeniedError, so the
+// graph routes around it the way it routes around a Deny.
+//
 // The Ask span cannot be recorded here, because there is no answer yet,
 // and recording one with a fabricated AskOutcome would make up data the
 // advisor would treat as real (see observability.Span and engine.Answer).
@@ -193,6 +200,24 @@ func NewToolRunner(tools *Registry, rules permissions.RuleSet, rec observability
 // explicit answer.
 func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *Ask, error) {
 	tool, surface, err := tr.resolve(call)
+	var refused *surfaceRefusal
+	if errors.As(err, &refused) {
+		// The tool would not say which string to match, so no rule was
+		// consulted and no verdict was reached. The span says exactly
+		// that, a deny with no rule and no surface: the caller's
+		// argument is the one string there is, and recording it as the
+		// surface would claim a match was made against it. The reason
+		// goes back on the error to whoever asked.
+		threadID, _ := engine.ThreadID(ctx)
+		if recErr := tr.record(ctx, observability.Span{
+			SessionID: threadID,
+			Tool:      tool.Name,
+			Verdict:   permissions.VerdictDeny,
+		}); recErr != nil {
+			return nil, nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
+		}
+		return nil, nil, &DeniedError{Tool: tool.Name, Reason: refused.err.Error()}
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -260,7 +285,9 @@ func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *
 // to the same Surface. A caller that hands back a different one has lost
 // track of what it was asking about, which is a bug in the caller, and
 // running it would let an approval for one call stand for another. So it
-// fails loudly instead, running nothing and recording nothing.
+// fails loudly instead, running nothing and recording nothing. A surface
+// the tool now refuses to build (see Tool.SurfaceOrRefuse) fails the same
+// way, because the check cannot be made without one.
 //
 // The span and the denial then name the surface out of ask, the one the
 // person was shown, rather than the one just rebuilt. The check above
@@ -490,13 +517,35 @@ func parkedRule(ask Ask) (*permissions.Rule, error) {
 
 // resolve looks call's tool up and builds its Surface. Dispatch and Finish
 // each do this for themselves, since neither may take anything from the
-// other across the wait.
+// other across the wait. A tool that refuses to build one comes back as a
+// *surfaceRefusal.
 func (tr *ToolRunner) resolve(call Call) (Tool, string, error) {
 	tool, ok := tr.Tools.Get(call.Tool)
 	if !ok {
 		return Tool{}, "", fmt.Errorf("tools: no tool registered as %q", call.Tool)
 	}
-	return tool, tool.Surface(call.Args), nil
+	surface, err := tool.surface(call.Args)
+	if err != nil {
+		return tool, "", &surfaceRefusal{tool: tool.Name, err: err}
+	}
+	return tool, surface, nil
+}
+
+// surfaceRefusal is resolve's report that the tool would not build a
+// surface for the call (see Tool.SurfaceOrRefuse). It is its own type
+// rather than a *DeniedError because resolve's two callers do different
+// things with it. Dispatch records the deny it is. Finish propagates it
+// as the error it reads as: a call whose surface cannot be rebuilt cannot
+// be checked against the ask it claims to finish, which is the same loud
+// failure as a call that rebuilds to a different surface, and records
+// nothing for the same reason.
+type surfaceRefusal struct {
+	tool string
+	err  error
+}
+
+func (e *surfaceRefusal) Error() string {
+	return fmt.Sprintf("tools: %s refused to build a surface for the call: %v", e.tool, e.err)
 }
 
 // prepare rebuilds the call a tool node makes from the node and the state

@@ -52,6 +52,19 @@ func TestRegistryRejectsAToolWithNoSurface(t *testing.T) {
 	}
 }
 
+func TestRegistryRejectsAToolWithBothSurfaceForms(t *testing.T) {
+	r := NewRegistry()
+	err := r.Register(Tool{
+		Name:            "two_surfaces",
+		Surface:         func(map[string]any) string { return "" },
+		SurfaceOrRefuse: func(map[string]any) (string, error) { return "", nil },
+		Handler:         func(context.Context, map[string]any) (engine.Writes, error) { return nil, nil },
+	})
+	if err == nil {
+		t.Fatal("want an error registering a tool with both Surface and SurfaceOrRefuse: only one of them can be the string permissions match against")
+	}
+}
+
 func TestRegistryRejectsAToolWithNoHandler(t *testing.T) {
 	r := NewRegistry()
 	err := r.Register(Tool{

@@ -75,6 +75,21 @@ type Tool struct {
 	Timeout time.Duration
 
 	Surface func(args map[string]any) string
+
+	// SurfaceOrRefuse is Surface for a tool that cannot always build the
+	// string truthfully. An error from it refuses the call before
+	// internal/permissions sees it: no rule is consulted, Handler does
+	// not run, the span records a deny with no rule, and the caller gets
+	// a *DeniedError carrying the reason. The surface is the one string
+	// a rule is matched against, so a tool that cannot stand behind one
+	// has to say so rather than offer its best guess, which would be a
+	// string the rule's author never saw (agentworker-lds).
+	// DocumentExtractTool has the case: a name the filesystem will not
+	// confirm.
+	//
+	// A tool sets exactly one of Surface and SurfaceOrRefuse.
+	SurfaceOrRefuse func(args map[string]any) (string, error)
+
 	Handler func(ctx context.Context, args map[string]any) (engine.Writes, error)
 }
 
@@ -87,12 +102,25 @@ func (t Tool) timeout() time.Duration {
 	return t.Timeout
 }
 
+// surface builds t's permission string for args through whichever of
+// Surface and SurfaceOrRefuse it declared, so the dispatcher has one call
+// to make and one refusal to act on.
+func (t Tool) surface(args map[string]any) (string, error) {
+	if t.SurfaceOrRefuse != nil {
+		return t.SurfaceOrRefuse(args)
+	}
+	return t.Surface(args), nil
+}
+
 func (t Tool) validate() error {
 	if t.Name == "" {
 		return fmt.Errorf("tool has no name")
 	}
-	if t.Surface == nil {
+	if t.Surface == nil && t.SurfaceOrRefuse == nil {
 		return fmt.Errorf("tool %q supplies no Surface func: internal/permissions matches against Surface and never inspects arguments, so a tool without one cannot be gated", t.Name)
+	}
+	if t.Surface != nil && t.SurfaceOrRefuse != nil {
+		return fmt.Errorf("tool %q supplies both Surface and SurfaceOrRefuse, and only one of them can be the string internal/permissions matches against", t.Name)
 	}
 	if t.Handler == nil {
 		return fmt.Errorf("tool %q has no Handler", t.Name)
