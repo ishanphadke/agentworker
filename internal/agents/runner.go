@@ -50,6 +50,14 @@ type Runner struct {
 	// model is told about and the rules its calls are judged by cannot
 	// come apart.
 	Tools *tools.ToolRunner
+
+	// Transcripts is the directory each thread's transcript is appended
+	// into, as <Transcripts>/<thread>.jsonl with one models.Message per
+	// line, written as the loop adds it rather than when the run ends, so
+	// a process that dies mid-loop leaves what it had on disk (see
+	// transcribe). Empty keeps none, which is what a registry built to
+	// describe nodes rather than run them wants.
+	Transcripts string
 }
 
 var (
@@ -124,12 +132,18 @@ func (e *BudgetError) Error() string {
 // side effects a person already lived through. They round-trip through
 // JSON like everything else here, which costs the same numeric precision
 // engine.Answer.Writes already costs (agentworker-2bq).
+//
+// Transcribed is how many of Conversation's messages the thread's
+// transcript file already holds. It travels so the process that resumes
+// appends only what the parking process had not, rather than the whole
+// conversation again (see Runner.Transcripts).
 type Park struct {
 	Conversation []models.Message  `json:"conversation"`
 	Pending      []models.ToolCall `json:"pending"`
 	Ask          tools.Ask         `json:"ask"`
 	Spent        int               `json:"spent"`
 	Writes       engine.Writes     `json:"writes,omitempty"`
+	Transcribed  int               `json:"transcribed"`
 }
 
 // Run implements engine.Runner. It starts the conversation from the
@@ -233,6 +247,12 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 	budget := n.Agent.Budget.Tokens
 
 	for {
+		// What the entry owes the transcript goes down before anything is
+		// paid for: the prompt on Run's first turn, and on Resume the
+		// result of the call the person answered.
+		if err := r.transcribe(ctx, n, &p); err != nil {
+			return engine.Result{}, err
+		}
 		if p.Spent >= budget {
 			return engine.Result{}, &BudgetError{Node: n.ID, Budget: budget, Spent: p.Spent}
 		}
@@ -264,6 +284,9 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 		}
 		p.Spent += spent(turn.Usage)
 		p.Conversation = append(p.Conversation, turn.Assistant())
+		if err := r.transcribe(ctx, n, &p); err != nil {
+			return engine.Result{}, err
+		}
 
 		if len(turn.ToolCalls) == 0 {
 			// The model asked for nothing, which is the only way it has
@@ -306,6 +329,9 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 			if err := p.reportRefusal(call, err); err != nil {
 				return false, fmt.Errorf("agents: node %q: %w", n.ID, err)
 			}
+			if err := r.transcribe(ctx, n, p); err != nil {
+				return false, err
+			}
 			p.Pending = p.Pending[1:]
 			continue
 		}
@@ -314,6 +340,12 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 			return true, nil
 		}
 		p.record(call, writes)
+		// Each result reaches the transcript before the next call runs,
+		// so a park or a death mid-turn leaves the results the turn
+		// already had.
+		if err := r.transcribe(ctx, n, p); err != nil {
+			return false, err
+		}
 		p.Pending = p.Pending[1:]
 	}
 	return false, nil
