@@ -119,11 +119,12 @@ var documentTypes = []string{".markdown", ".md", ".text", ".txt"}
 // '/' (agentworker-iom) and "document_extract(contracts/*)" would match
 // a surface reading "contracts/../../etc/shadow". No such surface can
 // be built, because documentSurface resolves the path before reporting
-// it and an escape can only ever come back absolute. The handler then
-// repeats the resolution from the raw argument and refuses again before
-// opening anything, the same division memory.UpdateMemoryTool uses,
-// where the store's validation rather than the surface is the integrity
-// boundary.
+// it and an escape can only ever come back absolute. A name the
+// filesystem will not confirm has no surface at all, and the call is
+// refused before a rule sees it. The handler then repeats the resolution
+// from the raw argument and refuses again before opening anything, the
+// same division memory.UpdateMemoryTool uses, where the store's
+// validation rather than the surface is the integrity boundary.
 func DocumentExtractTool(root string) Tool {
 	return Tool{
 		Name:        "document_extract",
@@ -138,7 +139,7 @@ func DocumentExtractTool(root string) Tool {
 			},
 			"required": []any{"document"},
 		},
-		Surface: func(args map[string]any) string {
+		SurfaceOrRefuse: func(args map[string]any) (string, error) {
 			path, _ := args["document"].(string)
 			return documentSurface(root, path)
 		},
@@ -158,7 +159,9 @@ func DocumentExtractTool(root string) Tool {
 
 // documentSurface builds the string a rule matches and a person reads
 // on an ask: the document's path relative to root when it lands inside,
-// and the absolute path it really resolves to when it does not.
+// and the absolute path it really resolves to when it does not. It
+// returns an error instead when there is no string it can stand behind,
+// which refuses the call before a rule sees it (Tool.SurfaceOrRefuse).
 //
 // Inside the root it is the filesystem's own spelling of that path, for
 // the reason documentCanonical gives. A name no file answers to has no
@@ -166,14 +169,14 @@ func DocumentExtractTool(root string) Tool {
 // read will name in the refusal that follows.
 //
 // A name the filesystem would not confirm, because a directory on the
-// way could not be listed, falls back the same way, and that is a known
-// defect rather than a choice (agentworker-lds). Tool.Surface returns a
-// string and nothing else, so there is no way from here to refuse the
-// call before permissions see it. What this file can hold is that
-// readDocument refuses the same name, so no bytes come back under a
-// spelling nothing confirmed. The span still records whatever verdict
-// the fallback spelling reached, which is the half of that bead only
-// the chokepoint can close.
+// way could not be listed or an entry could not be checked, is refused
+// here, naming that component. The only string to fall back on would be
+// the caller's own spelling, and a rule matched against that is matched
+// against nothing anyone checked: one that happens to fit it would allow
+// a read its author never saw, and a scoped deny would be walked past by
+// the spelling it does not fit (agentworker-lds). readDocument refuses
+// the same name again on its own account, so no bytes come back under
+// it whatever reached the handler.
 //
 // The second form is what keeps the first honest. Reporting an escaping
 // path as written would leave ".." sitting in a string rules match
@@ -181,25 +184,35 @@ func DocumentExtractTool(root string) Tool {
 // happily spans a "notes/../../etc/shadow". Resolved, an escape can only
 // ever surface as an absolute path, which no rule scoped inside the root
 // matches. The handler refuses it either way.
-func documentSurface(root, path string) string {
+func documentSurface(root, path string) (string, error) {
 	if path == "" {
-		return ""
+		return "", nil
 	}
 	if root == "" {
 		// Nothing to resolve against, so the surface reports what was
 		// asked for. An unrooted tool reads nothing regardless.
-		return filepath.ToSlash(filepath.Clean(path))
+		return filepath.ToSlash(filepath.Clean(path)), nil
 	}
 	if rel, ok := documentRel(root, path); ok {
-		if canonical, err := documentCanonical(root, rel); err == nil && canonical != "" {
-			return canonical
+		canonical, err := documentCanonical(root, rel)
+		if err != nil {
+			// Links are settled first, as readDocument settles them, so
+			// a link os.Root would not look through reports as a link
+			// rather than as its "path escapes from parent".
+			if err := checkNoSymlink(root, rel); err != nil {
+				return "", err
+			}
+			return "", fmt.Errorf("document_extract refuses %s: %v, so the name cannot be confirmed against the filesystem, and no rule is matched against a spelling it did not confirm", rel, err)
 		}
-		return rel
+		if canonical != "" {
+			return canonical, nil
+		}
+		return rel, nil
 	}
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(root, path)
 	}
-	return filepath.ToSlash(filepath.Clean(path))
+	return filepath.ToSlash(filepath.Clean(path)), nil
 }
 
 // documentRel resolves path against root and returns it as a cleaned,
@@ -402,10 +415,9 @@ func readDocument(root, path string) (string, error) {
 		return "", err
 	}
 	// An unconfirmed name is refused here, before anything is opened.
-	// The surface fell back to the caller's spelling for it (see
-	// documentSurface), so whatever verdict let this call through was
-	// reached on a string nothing checked, and the read is what holds
-	// the line.
+	// The surface refuses the same name first (see documentSurface), so
+	// this is reached when the tree changed between the two, or by a
+	// caller that never dispatched. The read holds the line either way.
 	if unconfirmed != nil {
 		return "", fmt.Errorf("document_extract refuses %s: %v, so the name cannot be confirmed against the filesystem, and nothing is read under a spelling it did not confirm", rel, unconfirmed)
 	}
