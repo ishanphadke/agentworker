@@ -260,6 +260,43 @@ func TestSQLiteRecorderPersistsAbandonedApprovalNodeWithNoTool(t *testing.T) {
 	}
 }
 
+// The answered half of the same human review node: a person decided,
+// so Ask is set, and there was still never a tool call, a Surface, or a
+// permissions.Decision behind it.
+func TestSQLiteRecorderPersistsAnsweredApprovalNodeWithNoTool(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+
+	if _, err := r.Record(ctx, Span{
+		SessionID: "s1",
+		Verdict:   permissions.VerdictAsk,
+		Ask:       &AskOutcome{Approved: true, Latency: 36 * time.Hour},
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	var tool, surface string
+	var abandoned int
+	var approved, latencyNS, waitedNS sql.NullInt64
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT tool, surface, abandoned, ask_approved, ask_latency_ns, waited_ns FROM tool_spans WHERE session_id = 's1' AND seq = 0`,
+	).Scan(&tool, &surface, &abandoned, &approved, &latencyNS, &waitedNS); err != nil {
+		t.Fatalf("reading back answered approval node: %v", err)
+	}
+	if tool != "" || surface != "" {
+		t.Errorf("tool = %q, surface = %q, want both empty: no tool call happened", tool, surface)
+	}
+	if abandoned != 0 || waitedNS.Valid {
+		t.Errorf("abandoned = %d, waited_ns = %v, want an answered ask to carry neither", abandoned, waitedNS)
+	}
+	if !approved.Valid || approved.Int64 != 1 {
+		t.Errorf("ask_approved = %v, want 1", approved)
+	}
+	if !latencyNS.Valid || time.Duration(latencyNS.Int64) != 36*time.Hour {
+		t.Errorf("ask_latency_ns = %v, want 36h", latencyNS)
+	}
+}
+
 // preAbandonedSchema is the table as it shipped before Abandoned and
 // Waited existed, kept verbatim so the migration is tested against the
 // thing that is actually on disk rather than against a re-creation of the

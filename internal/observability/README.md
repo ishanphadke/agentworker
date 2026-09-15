@@ -34,6 +34,12 @@ This is a hard requirement, not a nice-to-have. The permission advisor (#7) is e
 
 `Span` (`span.go`) carries exactly these fields, and dispatch takes `Rule` straight from `Decision.Rule` rather than re-deriving it. `Recorder.Record` assigns `Seq` and, if unset, `Time`, so a dispatch caller never invents either. `SQLiteRecorder` (`sqlite.go`) is the local-first implementation, one `tool_spans` table, `Rule` stored as `Rule.String()`. For an `ask` verdict, `Record` is meant to be called once resolution is known — the span's `Ask` field is required exactly when `Verdict` is `VerdictAsk` — so dispatch calls it after a parked call's checkpoint resumes with a human answer, not at the moment the question is raised.
 
+## Human review approvals live in `tool_spans`
+
+An authored `human` node is an `ask` with no tool call behind it: no `permissions.Decision`, no `Surface`, and no `Tool` to name. It is recorded here anyway, as a `Span` with `VerdictAsk`, empty `Tool` and `Surface`, and either the person's `Ask` (they decided) or `Abandoned` and `Waited` (nobody did in time). The reason is the one this README opens with: "what did the agent try next after being denied" is reconstructed from one sequence per session, and a person's decision on a human node is the same shape of event as their decision on a parked tool call, approved or not and how long it took. A second table would need a second sequence and a join to put the two back in order.
+
+`Validate` waives the tool-name requirement for every `ask`, answered or abandoned, rather than for the abandoned half only. An `ask` is about either a tool call or a human node, and a human node has no tool and never will. The waiver stays tied to `Tool`: an empty `Tool` with a non-empty `Surface` is still rejected, since a surface is the string `Evaluate` matched against and there is no such string where nothing was evaluated.
+
 ## Two producers
 
 Spans come from two places, and a reader tracing one back needs to know which:

@@ -82,8 +82,17 @@ func TestSpanValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "unanswered, un-abandoned ask still requires a tool name",
-			span:    Span{SessionID: "s1", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true}},
+			name: "well formed answered ask with no tool call, an authored human review node a person decided",
+			span: Span{SessionID: "s1", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Hour}},
+		},
+		{
+			name:    "answered ask with a surface but no tool name",
+			span:    Span{SessionID: "s1", Surface: "rm -rf /", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Hour}},
+			wantErr: true,
+		},
+		{
+			name:    "ask with no tool name and no answer either way",
+			span:    Span{SessionID: "s1", Verdict: permissions.VerdictAsk},
 			wantErr: true,
 		},
 		{

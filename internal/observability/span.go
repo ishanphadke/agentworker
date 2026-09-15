@@ -54,8 +54,10 @@ type Span struct {
 	// Tool and Surface identify the call. Surface is the exact string
 	// permissions.Evaluate matched patterns against, kept here because a
 	// rule's Pattern alone does not show what it matched against. Both
-	// are empty for an abandoned ask that was never about a tool call in
-	// the first place: see Abandoned.
+	// are empty for an ask that was never about a tool call in the first
+	// place: an authored human review node, whether a person answered it
+	// (Ask is set) or nobody did (Abandoned is set). README.md records
+	// why those live in this table at all.
 	Tool    string
 	Surface string
 
@@ -184,11 +186,12 @@ func (s Span) Validate() error {
 		return errors.New("observability: allowed call records no outcome")
 	}
 
-	// An abandoned ask skips the usual tool-name requirement, since the
-	// authored-human-review-node half of ExpireApprovals's two cases was
-	// never about a tool call at all: there is no Tool to require.
-	abandonedAsk := s.Verdict == permissions.VerdictAsk && s.Abandoned
-	if s.Tool == "" && !abandonedAsk {
+	// An ask skips the usual tool-name requirement, answered or abandoned.
+	// An ask is always about either a tool call or an authored human
+	// review node, and a human node has no tool and never will, so there
+	// is no Tool to require. Every other verdict comes from
+	// permissions.Evaluate, which is only ever asked about a tool call.
+	if s.Tool == "" && s.Verdict != permissions.VerdictAsk {
 		return errors.New("observability: span has no tool name")
 	}
 	// The waiver covers the case where there was no tool call, so it covers
