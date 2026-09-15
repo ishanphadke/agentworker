@@ -20,9 +20,9 @@ import (
 
 const samplesRoot = "testdata/workflows"
 
-// dirResolver resolves a subgraph source relative to the workflows root,
-// which is how a real installation would resolve one relative to the
-// agents directory.
+// dirResolver resolves a subgraph source relative to the directory of the
+// definition that names it, which is how cmd/agentworker resolves one on
+// disk and what keeps a definition and its subgraphs movable as a unit.
 type dirResolver struct{ root string }
 
 func (d dirResolver) Resolve(source string) (*Graph, error) {
@@ -49,8 +49,6 @@ func samplePaths(t *testing.T, dir string) []string {
 }
 
 func TestValidSamplesLoad(t *testing.T) {
-	resolver := dirResolver{root: samplesRoot}
-
 	for _, path := range samplePaths(t, "valid") {
 		t.Run(filepath.Base(path), func(t *testing.T) {
 			data, err := os.ReadFile(path)
@@ -58,7 +56,7 @@ func TestValidSamplesLoad(t *testing.T) {
 				t.Fatalf("reading: %v", err)
 			}
 
-			g, err := Load(data, resolver)
+			g, err := Load(data, dirResolver{root: filepath.Dir(path)})
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
@@ -84,8 +82,6 @@ func TestValidSamplesLoad(t *testing.T) {
 // depends on Go's map iteration order would be a graph that runs
 // differently on different days.
 func TestValidSamplesLoadDeterministically(t *testing.T) {
-	resolver := dirResolver{root: samplesRoot}
-
 	for _, path := range samplePaths(t, "valid") {
 		t.Run(filepath.Base(path), func(t *testing.T) {
 			data, err := os.ReadFile(path)
@@ -93,12 +89,12 @@ func TestValidSamplesLoadDeterministically(t *testing.T) {
 				t.Fatalf("reading: %v", err)
 			}
 
-			first, err := Load(data, resolver)
+			first, err := Load(data, dirResolver{root: filepath.Dir(path)})
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
 			for i := 0; i < 5; i++ {
-				again, err := Load(data, resolver)
+				again, err := Load(data, dirResolver{root: filepath.Dir(path)})
 				if err != nil {
 					t.Fatalf("Load: %v", err)
 				}
@@ -121,8 +117,6 @@ func TestValidSamplesLoadDeterministically(t *testing.T) {
 // Every sample should exercise something. A set where nine of ten are
 // straight chains would not be worth running.
 func TestValidSamplesCoverEveryNodeKind(t *testing.T) {
-	resolver := dirResolver{root: samplesRoot}
-
 	seen := map[NodeKind]int{}
 	var (
 		withFanOut    int
@@ -150,7 +144,7 @@ func TestValidSamplesCoverEveryNodeKind(t *testing.T) {
 			}
 		}
 
-		g, err := Load(data, resolver)
+		g, err := Load(data, dirResolver{root: filepath.Dir(path)})
 		if err != nil {
 			t.Fatalf("loading %s: %v", path, err)
 		}
@@ -217,8 +211,6 @@ func TestValidSamplesCoverEveryNodeKind(t *testing.T) {
 // the model call already paid for. Loading is what catches that now, and
 // this is what notices if it stops.
 func TestValidSamplesDeclareTheirModelIO(t *testing.T) {
-	resolver := dirResolver{root: samplesRoot}
-
 	var checked int
 	for _, path := range samplePaths(t, "valid") {
 		t.Run(filepath.Base(path), func(t *testing.T) {
@@ -226,7 +218,7 @@ func TestValidSamplesDeclareTheirModelIO(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reading: %v", err)
 			}
-			g, err := Load(data, resolver)
+			g, err := Load(data, dirResolver{root: filepath.Dir(path)})
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
@@ -291,8 +283,6 @@ func TestValidSamplesDeclareTheirModelIO(t *testing.T) {
 // and a corpus holding no outputs: {} at all would let that check drift
 // back to reading a length without anything noticing.
 func TestValidSamplesOfferAnEnumForEveryRoute(t *testing.T) {
-	resolver := dirResolver{root: samplesRoot}
-
 	var routing, routeOnly int
 	for _, path := range samplePaths(t, "valid") {
 		t.Run(filepath.Base(path), func(t *testing.T) {
@@ -300,7 +290,7 @@ func TestValidSamplesOfferAnEnumForEveryRoute(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reading: %v", err)
 			}
-			g, err := Load(data, resolver)
+			g, err := Load(data, dirResolver{root: filepath.Dir(path)})
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
@@ -338,15 +328,13 @@ func TestValidSamplesOfferAnEnumForEveryRoute(t *testing.T) {
 // A sample nobody can run is not much of a sample. Driving each one with
 // stub nodes proves the graphs are connected, not merely well formed.
 func TestValidSamplesReachATerminalState(t *testing.T) {
-	resolver := dirResolver{root: samplesRoot}
-
 	for _, path := range samplePaths(t, "valid") {
 		t.Run(filepath.Base(path), func(t *testing.T) {
 			data, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatalf("reading: %v", err)
 			}
-			g, err := Load(data, resolver)
+			g, err := Load(data, dirResolver{root: filepath.Dir(path)})
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
@@ -450,7 +438,6 @@ var invalidSampleErrors = map[string]string{
 }
 
 func TestInvalidSamplesAreRejected(t *testing.T) {
-	resolver := dirResolver{root: samplesRoot}
 	paths := samplePaths(t, "invalid")
 
 	if len(paths) != len(invalidSampleErrors) {
@@ -471,7 +458,7 @@ func TestInvalidSamplesAreRejected(t *testing.T) {
 				t.Fatalf("reading: %v", err)
 			}
 
-			_, err = Load(data, resolver)
+			_, err = Load(data, dirResolver{root: filepath.Dir(path)})
 			if err == nil {
 				t.Fatal("this sample is supposed to be rejected and loaded cleanly")
 			}
@@ -485,8 +472,6 @@ func TestInvalidSamplesAreRejected(t *testing.T) {
 // The message a user sees has to name the thing they got wrong, or the
 // sample set is testing that we fail rather than that we explain.
 func TestInvalidSamplesNameWhatIsWrong(t *testing.T) {
-	resolver := dirResolver{root: samplesRoot}
-
 	offenders := map[string][]string{
 		"entry-not-a-node.yaml":      {"kickoff"},
 		"parallel-agents.yaml":       {"research_market", "research_tech"},
@@ -499,11 +484,12 @@ func TestInvalidSamplesNameWhatIsWrong(t *testing.T) {
 
 	for name, wants := range offenders {
 		t.Run(name, func(t *testing.T) {
-			data, err := os.ReadFile(filepath.Join(samplesRoot, "invalid", name))
+			path := filepath.Join(samplesRoot, "invalid", name)
+			data, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatalf("reading: %v", err)
 			}
-			_, err = Load(data, resolver)
+			_, err = Load(data, dirResolver{root: filepath.Dir(path)})
 			if err == nil {
 				t.Fatal("expected a rejection")
 			}

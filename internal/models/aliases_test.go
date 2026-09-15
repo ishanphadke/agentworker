@@ -153,11 +153,11 @@ func TestEmbedSendsTheAliasTargetAndReportsIt(t *testing.T) {
 // is kept because a refusal for some other reason must still not be read
 // as an alias failure.
 func TestShippedSamplesResolveTheirAliasesThroughATable(t *testing.T) {
-	root, err := filepath.Abs("../engine/testdata/workflows")
+	root, err := filepath.Abs("../engine/testdata/workflows/valid")
 	if err != nil {
 		t.Fatalf("resolving the sample root: %v", err)
 	}
-	paths, err := filepath.Glob(filepath.Join(root, "valid", "*.yaml"))
+	paths, err := filepath.Glob(filepath.Join(root, "*.yaml"))
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("globbing the samples: %v (%d found)", err, len(paths))
 	}

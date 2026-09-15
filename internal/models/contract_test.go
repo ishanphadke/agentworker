@@ -151,7 +151,7 @@ func TestRunnerDeclaresAModelNodesContract(t *testing.T) {
 }
 
 // samplesResolver mirrors the sample tests in internal/engine: a subgraph
-// source resolves relative to the workflows root, and parses without
+// source resolves relative to the definition that names it, and parses without
 // standalone validation, since a chainable subgraph declares exit routes
 // it has no edges for.
 type samplesResolver struct{ root string }
@@ -186,7 +186,7 @@ func TestValidSamplesModelContractsAreClean(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reading: %v", err)
 			}
-			g, err := engine.Load(data, samplesResolver{root: root})
+			g, err := engine.Load(data, samplesResolver{root: filepath.Dir(path)})
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}

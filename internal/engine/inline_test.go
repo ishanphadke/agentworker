@@ -1072,3 +1072,218 @@ func channelNames(g *Graph) []string {
 	}
 	return out
 }
+
+// forkedSub leaves by two exits at once. Both left and right route onward
+// under done and neither has an edge, so a parent chaining past it hangs
+// its onward edge on both, and a parent joining on it has two arrivals to
+// wait for.
+const forkedSub = `
+version: v1
+name: forked
+entry: split
+state:
+  notes: { type: array, reducer: append }
+nodes:
+  split: { kind: function, fn: split, routes: [go] }
+  left: { kind: function, fn: l, routes: [done] }
+  right: { kind: function, fn: r, routes: [done] }
+edges:
+  split:
+    go: [left, right]
+`
+
+// parentJoiningOnSub forks into a subgraph and a plain node and meets them
+// again at a wait-mode join that names the subgraph node itself, which is
+// the only id the author has for it.
+const parentJoiningOnSub = `
+version: v1
+name: parent
+entry: start
+state:
+  transcript: { type: array, reducer: append }
+nodes:
+  start: { kind: function, fn: start, routes: [go] }
+  work:
+    kind: subgraph
+    source: forked.yaml
+    outputs: { notes: transcript }
+    routes: [done]
+  other: { kind: function, fn: o, routes: [done] }
+  meet:
+    kind: function
+    fn: m
+    join: [work, other]
+edges:
+  start:
+    go: [work, other]
+  work:
+    done: meet
+  other:
+    done: meet
+`
+
+// A wait list in the parent that names a subgraph node waits on that
+// subgraph's exits: the nodes the parent's onward edge was hung on, since
+// those are what arrive. Before this the node was gone by the time
+// validation ran and the load failed with
+//
+//	node "meet" joins on "work", which is not a node
+//
+// so a parent could not rendezvous on a subgraph completing, and a
+// subgraph is the unit of reuse (agentworker-b59).
+func TestInlineRewritesAParentJoinOnASubgraph(t *testing.T) {
+	g, err := Load([]byte(parentJoiningOnSub), mapResolver{"forked.yaml": forkedSub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	n, ok := g.Node("meet")
+	if !ok || n.Join == nil {
+		t.Fatal("meet lost its join")
+	}
+	want := []string{"work.left", "work.right", "other"}
+	if !sameStringSet(want, n.Join.Wait) {
+		t.Errorf("meet joins on %v, want every exit of the subgraph plus the plain node: %v", n.Join.Wait, want)
+	}
+}
+
+// Under wait mode the subgraph has arrived when all of its exits have.
+// The fork inside it and the plain branch beside it settle at different
+// super-steps, and meet must run once, after every one of them wrote.
+func TestInlineExecutesAParentJoinOnASubgraph(t *testing.T) {
+	g, err := Load([]byte(parentJoiningOnSub), mapResolver{"forked.yaml": forkedSub})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		metRuns int
+		seenAt  int
+	)
+	runner := RunnerFunc(func(_ context.Context, n *Node, s *State) (Result, error) {
+		switch n.ID {
+		case "work.left", "work.right", "other":
+			return Result{Route: "done", Writes: Writes{"transcript": n.ID}}, nil
+		case "meet":
+			mu.Lock()
+			defer mu.Unlock()
+			metRuns++
+			v, _ := s.Get("transcript")
+			items, _ := v.([]any)
+			seenAt = len(items)
+			return Result{}, nil
+		}
+		return Result{Route: "go"}, nil
+	})
+
+	ex := &Executor{Graph: g, Runner: runner, Checkpointer: NewMemoryCheckpointer()}
+	if _, err := ex.Run(context.Background(), "join-on-a-subgraph"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if metRuns != 1 {
+		t.Fatalf("meet ran %d times, want exactly 1", metRuns)
+	}
+	if seenAt != 3 {
+		t.Errorf("meet ran with %d of 3 arrivals written, so it did not wait for every exit", seenAt)
+	}
+}
+
+// The rewrite happens where the subgraph node lives, so a join inside a
+// subgraph that waits on a nested subgraph is rewritten there and then
+// namespaced with everything else when the outer graph pastes it.
+func TestInlineRewritesAJoinOnANestedSubgraph(t *testing.T) {
+	const inner = `
+version: v1
+name: inner
+entry: leaf
+nodes:
+  leaf: { kind: function, fn: work, routes: [done] }
+`
+	const middle = `
+version: v1
+name: middle
+entry: start
+nodes:
+  start: { kind: function, fn: start, routes: [go] }
+  wrap: { kind: subgraph, source: inner.yaml, routes: [done] }
+  other: { kind: function, fn: o, routes: [done] }
+  meet: { kind: function, fn: m, join: [wrap, other] }
+edges:
+  start:
+    go: [wrap, other]
+  wrap:
+    done: meet
+  other:
+    done: meet
+`
+	const outer = `
+version: v1
+name: outer
+entry: nest
+nodes:
+  nest: { kind: subgraph, source: middle.yaml }
+`
+	g, err := Load([]byte(outer), mapResolver{"inner.yaml": inner, "middle.yaml": middle})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	n, ok := g.Node("nest.meet")
+	if !ok || n.Join == nil {
+		t.Fatal("nest.meet lost its join")
+	}
+	want := []string{"nest.wrap.leaf", "nest.other"}
+	if !sameStringSet(want, n.Join.Wait) {
+		t.Errorf("nest.meet joins on %v, want %v", n.Join.Wait, want)
+	}
+}
+
+// A subgraph nothing leaves has no exit to wait on. Dropping the entry
+// would leave the join waiting on whatever else it named as though the
+// author had never mentioned the subgraph, and validation would pass
+// that, since other is then exactly meet's direct predecessors. The load
+// refuses instead and says why.
+func TestInlineRejectsAJoinOnASubgraphNothingLeaves(t *testing.T) {
+	const terminal = `
+version: v1
+name: finisher
+entry: last
+nodes:
+  last: { kind: tool, tool: notify }
+`
+	const parent = `
+version: v1
+name: parent
+entry: start
+nodes:
+  start: { kind: function, fn: start, routes: [go] }
+  work: { kind: subgraph, source: finisher.yaml }
+  other: { kind: function, fn: o, routes: [done] }
+  meet: { kind: function, fn: m, join: [work, other] }
+edges:
+  start:
+    go: [work, other]
+  other:
+    done: meet
+`
+	_, err := Load([]byte(parent), mapResolver{"finisher.yaml": terminal})
+	if err == nil {
+		t.Fatal("a join on a subgraph with no onward edge should be rejected")
+	}
+	if !strings.Contains(err.Error(), "nothing leaves") {
+		t.Errorf("error should say the subgraph has no exit, got: %v", err)
+	}
+}
+
+// The rewrite lands on a copy. The parent's Join is the caller's, and a
+// caller that inlines a parsed graph twice, which Load's callers are free
+// to do, must not find its second load waiting on ids from the first.
+func TestInlineDoesNotRewriteTheCallersJoin(t *testing.T) {
+	g := mustParse(t, parentJoiningOnSub)
+	if _, err := Inline(g, mapResolver{"forked.yaml": forkedSub}); err != nil {
+		t.Fatalf("Inline: %v", err)
+	}
+	n, _ := g.Node("meet")
+	if want := []string{"work", "other"}; !sameStringSet(want, n.Join.Wait) {
+		t.Errorf("the caller's meet now joins on %v, want it left as written: %v", n.Join.Wait, want)
+	}
+}
