@@ -182,6 +182,75 @@ func TestUpRefusesANonLoopbackAddressWithoutTheFlag(t *testing.T) {
 	}
 }
 
+// A home other users of the machine can write to is refused before
+// anything is bound or written. The token's whole argument is that only
+// this user can put a file there, and in a directory others can write
+// to they can replace it with a token they know, whatever mode the
+// daemon wrote it with. MkdirAll leaves a directory that is already
+// there as it found it, so the mode is checked and not only set.
+func TestUpRefusesAHomeOtherUsersCanWriteTo(t *testing.T) {
+	home := t.TempDir()
+	writeSchedule(t, home, "schedules: []\n")
+	if err := os.Chmod(home, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(home, 0o700) })
+
+	var stdout, stderr bytes.Buffer
+	code := serveDaemon(context.Background(), upOptions{home: home, addr: "127.0.0.1:0"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{home, "0777", "writable by other users", "chmod 700 " + home} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, tokenName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a refused home wrote the token file (stat err = %v)", err)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("a refused home wrote to stdout:\n%s", stdout.String())
+	}
+
+	// The same home at 0700 is the one that is accepted, so the test
+	// pins the mode and not the path.
+	if err := os.Chmod(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, _, _ := startUp(t, home)
+	d.stop()
+}
+
+// A token file that is a symbolic link is refused by the daemon, not
+// just by the function: a link others could plant points it at a token
+// they chose, and the mode check would land on the target.
+func TestUpRefusesASymlinkedTokenFile(t *testing.T) {
+	home := t.TempDir()
+	writeSchedule(t, home, "schedules: []\n")
+	planted := filepath.Join(t.TempDir(), "planted")
+	if err := os.WriteFile(planted, []byte("sneaky-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(planted, filepath.Join(home, tokenName)); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := serveDaemon(context.Background(), upOptions{home: home, addr: "127.0.0.1:0"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"symbolic link", planted} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+		}
+	}
+	if strings.Contains(stdout.String(), "listening on") {
+		t.Errorf("the daemon served under the planted token:\n%s", stdout.String())
+	}
+}
+
 // The token is written beside models.yaml, 0600, on the first start and
 // read back on the next; the scheduler runs in the process; the API
 // answers with the token and refuses without it; and a stop ends it

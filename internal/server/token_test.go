@@ -74,3 +74,65 @@ func TestLoadOrCreateTokenRefusesAnEmptyFile(t *testing.T) {
 		t.Fatalf("an empty token file was not refused as empty: %v", err)
 	}
 }
+
+// A symbolic link where the token belongs is refused, not followed. The
+// link's target is 0600 and holds a token of the attacker's choosing,
+// which is the whole attack: the mode the daemon checks would be the
+// target's, so it would pass, and the daemon would serve a secret
+// somebody else already knows. The refusal names the link and the
+// target.
+func TestLoadOrCreateTokenRefusesASymlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "api-token")
+	target := filepath.Join(dir, "planted")
+	if err := os.WriteFile(target, []byte("sneaky-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := LoadOrCreateToken(path)
+	if err == nil {
+		t.Fatalf("a symlinked token file was followed and served %q", got)
+	}
+	if got != "" {
+		t.Errorf("the refusal still returned a token %q", got)
+	}
+	for _, want := range []string{path, target, "symbolic link"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal does not say %q: %v", want, err)
+		}
+	}
+}
+
+// A link pointing at nothing is refused as a link rather than read
+// through as a missing file and replaced: what is at the end of it is
+// not this process's to create, and createToken's O_EXCL, which caught
+// this before, says nothing about why.
+func TestLoadOrCreateTokenRefusesADanglingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "api-token")
+	target := filepath.Join(dir, "not-there")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateToken(path); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Fatalf("a dangling symlink was not refused as a link: %v", err)
+	}
+	if _, err := os.Lstat(target); err == nil {
+		t.Error("the refusal wrote a token through the link")
+	}
+}
+
+// Anything that is not a regular file is refused rather than read: a
+// directory here is a mistake, and a fifo would hang the read.
+func TestLoadOrCreateTokenRefusesWhatIsNotARegularFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "api-token")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreateToken(path); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("a directory in the token's place was not refused as one: %v", err)
+	}
+}

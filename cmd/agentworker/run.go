@@ -702,10 +702,23 @@ func homeDir(dir string) (string, error) {
 	return filepath.Join(h, homeName), nil
 }
 
-// openHome returns homeDir, creating it if it is not there.
+// openHome returns homeDir, creating it if it is not there and refusing
+// one other users of the machine can write to.
 //
 // 0o700 because checkpoints hold whatever passed through the run's
 // channels, which is the user's data and nobody else's business.
+//
+// The mode is checked and not only set, because MkdirAll leaves a
+// directory that is already there exactly as it found it, so a home that
+// is 0777 stays 0777 and nothing says so. Writable by others is the one
+// that has to be refused: every file under the home is trusted for being
+// there, and in a directory they can write to, others choose what is
+// there. They can replace api-token with a token they know, a thread's
+// grants file with rules the next resume layers in, or schedule.yaml
+// with a job of their own, whatever mode this process wrote those files
+// with. Readable by others is left alone, since the files that hold
+// anything private carry their own modes and a 0755 home is a thing
+// people have.
 func openHome(dir string) (string, error) {
 	dir, err := homeDir(dir)
 	if err != nil {
@@ -713,6 +726,13 @@ func openHome(dir string) (string, error) {
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("creating %s: %w", dir, err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", dir, err)
+	}
+	if mode := info.Mode().Perm(); mode&0o022 != 0 {
+		return "", fmt.Errorf("%s is mode %04o, writable by other users of this machine, and what they can write into it is what this process reads back as yours: the API token, a thread's grants, the schedule. Run \"chmod 700 %s\"", dir, mode, dir)
 	}
 	return dir, nil
 }
