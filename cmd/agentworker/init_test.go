@@ -59,14 +59,26 @@ func TestInitCreatesTheHomeDirectoryAndStarters(t *testing.T) {
 
 	rulesPath := filepath.Join(home, rulesName)
 	modelsPath := filepath.Join(home, modelsName)
+	mcpPath := filepath.Join(home, mcpName)
 	agentPath := filepath.Join(home, agentsDirName, starterAgentName)
-	for _, p := range []string{rulesPath, modelsPath, agentPath} {
+	for _, p := range []string{rulesPath, modelsPath, mcpPath, agentPath} {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("init did not create %s: %v", p, err)
 		}
 		if !strings.Contains(stdout, "wrote "+p) {
 			t.Errorf("stdout does not say it wrote %s:\n%s", p, stdout)
 		}
+	}
+
+	// The starter mcp.yaml is a valid, empty configuration: a wholly
+	// commented file reads back through the same path a run takes as no
+	// servers, so a machine that mounts nothing needs no edit.
+	cfg, err := readMCP(home)
+	if err != nil {
+		t.Errorf("the starter mcp.yaml does not read back: %v", err)
+	}
+	if len(cfg.Servers) != 0 {
+		t.Errorf("the starter mcp.yaml names servers %v, want none", cfg.Servers)
 	}
 
 	f, err := readRules(home, "")
@@ -129,7 +141,7 @@ func TestInitLeavesExistingFilesAlone(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("second init: exit code = %d, want 0\nstderr:\n%s", code, stderr)
 	}
-	for _, p := range []string{rulesPath, modelsPath, filepath.Join(home, agentsDirName, starterAgentName)} {
+	for _, p := range []string{rulesPath, modelsPath, filepath.Join(home, mcpName), filepath.Join(home, agentsDirName, starterAgentName)} {
 		if !strings.Contains(stdout, "kept "+p) {
 			t.Errorf("second init does not say it kept %s:\n%s", p, stdout)
 		}

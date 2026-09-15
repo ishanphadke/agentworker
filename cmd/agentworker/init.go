@@ -74,6 +74,38 @@ ask:
 allow:
 `
 
+// starterMCP is the mcp.yaml a fresh home gets: a wholly commented
+// template, so it reads back through mcp.ReadConfig as the no-servers
+// default and a machine that mounts nothing needs no edit. It is its own
+// file rather than a section of models.yaml, which the rpn design first
+// imagined, because models.yaml is parsed strictly into an aliases-only
+// shape and an mcp: key beside the aliases would be rejected. The
+// comment explains what a server entry is and how a rule matches a
+// mounted tool, since that is the one thing about MCP rules that is not
+// the builtin case.
+const starterMCP = `# MCP servers this machine mounts. "agent run", "agent resume" and
+# "agent validate" read this file; each entry names a stdio server the
+# run starts and asks for its tools, which then dispatch through the same
+# permission and span chokepoint as the builtins. Which servers a machine
+# runs is deployment, not workflow, so this lives here beside models.yaml
+# and never in a portable agent definition. No servers is the default,
+# which is why every line below is a comment.
+#
+#mcp:
+#  docs:
+#    command: npx
+#    args: ["-y", "@modelcontextprotocol/server-filesystem", "/srv/docs"]
+#
+# A rule for a mounted tool matches the call's whole argument object as
+# canonical JSON, so an exact object names one call:
+#   allow:
+#     - docs_read({"path":"/srv/docs/intro.md"})
+# and denying by one argument's value takes a wildcard, since the surface
+# is the whole object:
+#   deny:
+#     - docs_read(*"path":"/etc/*)
+`
+
 // modelsHeader opens every models.yaml init writes. What follows it
 // depends on whether anything was probed: see starterModels.
 const modelsHeader = `# Model aliases: the names definitions use (model: smart) mapped to the
@@ -174,6 +206,10 @@ func initHome(o initOptions, stdout, stderr io.Writer) int {
 	// and may well name fast by hand.
 	if wrote {
 		sayWhenFastIsUnnamed(picks, modelsPath, stderr)
+	}
+
+	if _, code := writeStarterReporting(filepath.Join(home, mcpName), []byte(starterMCP), stdout, stderr); code != 0 {
+		return code
 	}
 
 	fmt.Fprintln(stdout, "try the starter agent:")
