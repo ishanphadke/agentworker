@@ -714,3 +714,55 @@ func TestACancelledContextEndsAStream(t *testing.T) {
 func TestAStreamingRunnerIsStillAnEngineRunner(t *testing.T) {
 	var _ engine.Runner = &Runner{Stream: func(string) {}}
 }
+
+// A server that fails part-way sends its reason and stops. It does not
+// send [DONE] afterwards, because there is nothing left to close, so the
+// reason has to survive a stream that ends without one: the alternative
+// is that the common failure is reported as a missing sentinel and the
+// reason the server gave is thrown away.
+func TestAnErrorChunkIsReportedWithoutTheDoneSentinel(t *testing.T) {
+	const body = `{"error":{"message":"the model is overloaded","type":"server_error"}}`
+	whole := &Runner{BaseURL: wholeServer(t, body).URL}
+	_, wholeErr := whole.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+
+	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		writeChunks(w, body)
+		// No [DONE]. The server has failed, so it closes the body.
+	})
+	streamed := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	_, streamErr := streamed.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+
+	if wholeErr == nil || streamErr == nil {
+		t.Fatalf("an error was not reported: whole %v, streamed %v", wholeErr, streamErr)
+	}
+	if wholeErr.Error() != streamErr.Error() {
+		t.Errorf("the two transports report the same failure differently:\n whole    %v\n streamed %v", wholeErr, streamErr)
+	}
+}
+
+// Text that arrived before the failure is still not an answer, and the
+// failure is still what the caller is told, exactly as it is when the
+// same answer arrives whole.
+func TestTextBeforeAnErrorChunkIsNotAnAnswer(t *testing.T) {
+	srv := sseServerFunc(t, func(w http.ResponseWriter, r *http.Request) {
+		writeChunks(w,
+			`{"choices":[{"delta":{"content":"Here is the "}}]}`,
+			`{"error":{"message":"the model is overloaded","type":"server_error"}}`,
+		)
+	})
+	var seen []string
+	r := &Runner{BaseURL: srv.URL, Stream: func(text string) { seen = append(seen, text) }}
+	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	if err == nil {
+		t.Fatalf("a failed stream came back as an answer: %+v", c)
+	}
+	if !strings.Contains(err.Error(), "the model is overloaded") {
+		t.Errorf("err = %v, want the reason the server gave", err)
+	}
+	if strings.Contains(err.Error(), "Here is the ") {
+		t.Errorf("the failure carries the partial answer back to the caller: %v", err)
+	}
+	if len(seen) != 1 {
+		t.Errorf("the consumer saw %q, want the one fragment that arrived before the failure", seen)
+	}
+}

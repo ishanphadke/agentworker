@@ -45,6 +45,11 @@ const sseData = "data:"
 // as though the model had finished saying it. Every server this package
 // speaks to sends it, so insisting costs nothing and buys the one thing
 // a caller cannot recover on its own.
+//
+// A stream that carried an error chunk is the exception, and it is the
+// ordinary case rather than a corner of one: a server that has failed
+// says so and closes the body, because there is no answer left to
+// close. See readStream.
 const sseDone = "[DONE]"
 
 // readStream reads an SSE body into the envelope a whole response would
@@ -58,6 +63,11 @@ const sseDone = "[DONE]"
 // limit bounds the body the way readCapped bounds a whole one, counted
 // across the stream rather than per chunk: an endless stream is the same
 // unbounded allocation an endless body is, arriving more slowly.
+//
+// A stream must end with sseDone to be an answer, and the one exception
+// is a stream that carried an error chunk: that reason is what a caller
+// is owed, and requiring the sentinel after it would report the missing
+// sentinel in place of what the server actually said.
 func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, error) {
 	var (
 		acc  streamAccumulator
@@ -92,9 +102,16 @@ func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, e
 			return chatResponse{}, err
 		}
 	}
-	if !done {
+	if !done && acc.failure == nil {
 		return chatResponse{}, errors.New("the stream ended without the " + sseDone + " that closes one, so what arrived is part of an answer rather than an answer")
 	}
+	// A stream that carried an error is finished whether or not it was
+	// closed: the server said why it stopped, and that reason is the
+	// answer to give. Insisting on the sentinel here would discard it
+	// and report the missing sentinel instead, which is a worse account
+	// of the same failure and not the one the whole-response path gives.
+	// The envelope carries the error and content() and reply() report
+	// it, which is where a failed body is read either way.
 	return acc.response(), nil
 }
 
