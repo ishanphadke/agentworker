@@ -26,6 +26,8 @@ func TestCronNext(t *testing.T) {
 		{"strictly after: on the minute", "0 7 * * *", at(7, 0), at(7, 0).AddDate(0, 0, 1)},
 		{"strictly after: seconds into the minute", "0 7 * * *", at(7, 0).Add(30 * time.Second), at(7, 0).AddDate(0, 0, 1)},
 		{"every fifteen minutes", "*/15 * * * *", at(9, 7), at(9, 15)},
+		{"every minute", "* * * * *", at(9, 0), at(9, 1)},
+		{"every minute, seconds into it", "* * * * *", at(9, 0).Add(30 * time.Second), at(9, 1)},
 		{"a list", "0 9,17 * * *", at(9, 0), at(17, 0)},
 		{"a range", "30 9-11 * * *", at(10, 31), at(11, 30)},
 		{"a stepped range", "0 8-18/5 * * *", at(13, 1), at(18, 0)},
@@ -480,5 +482,43 @@ func TestCronNextReachesTheLeapDayAfterACenturyYear(t *testing.T) {
 		if got := nextWithin(t, c, from); !got.Equal(want) {
 			t.Errorf("Next(%v) = %v, want %v", from, got, want)
 		}
+	}
+}
+
+// A minute field that begins with * is enough on its own to put an
+// expression on the running clock, with its hour fixed: "*/30 2 * * *"
+// is not a time of day but every half hour the clock shows in the two
+// o'clock hour. Through New York's clock set forward on 2026-03-08 that
+// hour is never shown, so the job is not owed a firing that night and
+// fires next at two on the ninth, where a time of day would have fired at
+// three. Through the clock set back on 2026-11-01 the one o'clock hour is
+// shown twice, and "*/30 1 * * *" fires four times, where a time of day
+// fires twice.
+func TestCronAMinuteFieldThatBeginsWithAStarIsReadOffTheRunningClock(t *testing.T) {
+	ny := zone(t, "America/New_York")
+	day := func(month time.Month, day, hour, minute int) time.Time {
+		return time.Date(2026, month, day, hour, minute, 0, 0, ny)
+	}
+	checkNext(t, "*/30 2 * * *", day(time.March, 8, 1, 59), day(time.March, 9, 2, 0))
+	checkNext(t, "*/30 2 * * *", day(time.March, 8, 1, 30), day(time.March, 9, 2, 0))
+
+	tests := []struct {
+		name         string
+		expr         string
+		after, until time.Time
+		want         int
+	}{
+		{"skipped hour, not owed", "*/30 2 * * *", day(time.March, 8, 0, 0), day(time.March, 9, 0, 0), 0},
+		{"the hour after the skip, its own", "*/30 3 * * *", day(time.March, 8, 0, 0), day(time.March, 9, 0, 0), 2},
+		{"repeated hour, both showings", "*/30 1 * * *", day(time.November, 1, 0, 0), day(time.November, 2, 0, 0), 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := mustCron(t, tt.expr)
+			fired := firings(t, c, tt.after, tt.until)
+			if len(fired) != tt.want {
+				t.Errorf("%s fired %d times between %s and %s, want %d: %v", c, len(fired), tt.after.Format("Jan 2 15:04 MST"), tt.until.Format("Jan 2 15:04 MST"), tt.want, fired)
+			}
+		})
 	}
 }
