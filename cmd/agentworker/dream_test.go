@@ -753,3 +753,86 @@ func TestRunDreamingAdvisesEachHiddenToolAgainstItsOwnSurface(t *testing.T) {
 		})
 	}
 }
+
+// A misspelled memory_group used to be created on the spot, because
+// every run's store open ensures its group exists, and then dreamed
+// over successfully every night while the group the operator meant was
+// never touched. The pass consolidates what a group already knows and
+// creates nothing, so a group the store does not hold is refused,
+// naming the ones it does. A group that exists and holds nothing is a
+// legitimate dream that does nothing, and the report says how much
+// there was so that it does not read as work done.
+func TestRunDreamingRefusesAGroupTheStoreDoesNotHold(t *testing.T) {
+	t.Run("a group nothing created", func(t *testing.T) {
+		home, dir := t.TempDir(), t.TempDir()
+		seedDream(t, dir, "notes")
+		model := &scriptedModel{}
+
+		var stdout, stderr bytes.Buffer
+		code := runDreaming(context.Background(), runOptions{home: home, modelURL: model.start(t), memoryDir: dir, memoryGroup: "notez"}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		}
+		for _, want := range []string{`memory group "notez" does not exist`, "this store holds notes"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+			}
+		}
+		if got := len(model.requests()); got != 0 {
+			t.Errorf("the model was called %d times, want none", got)
+		}
+
+		// And the refusal created nothing, so the next night refuses
+		// again rather than consolidating an empty group forever.
+		store, err := memory.Open(context.Background(), dir, memory.Options{})
+		if err != nil {
+			t.Fatalf("reopening the memory store: %v", err)
+		}
+		defer store.Close()
+		groups, err := store.Groups(context.Background())
+		if err != nil {
+			t.Fatalf("Groups: %v", err)
+		}
+		if len(groups) != 1 || groups[0] != "notes" {
+			t.Errorf("the store holds %v, want only the group that was there", groups)
+		}
+	})
+
+	t.Run("a group that exists and is empty", func(t *testing.T) {
+		home, dir := t.TempDir(), t.TempDir()
+		ctx := context.Background()
+		store, err := memory.Open(ctx, dir, memory.Options{})
+		if err != nil {
+			t.Fatalf("opening the memory store: %v", err)
+		}
+		if err := store.CreateGroup(ctx, "notes"); err != nil {
+			t.Fatalf("CreateGroup: %v", err)
+		}
+		store.Close()
+		model := &scriptedModel{replies: []string{textReply("Nothing to consolidate.", 90, 10)}}
+
+		var stdout, stderr bytes.Buffer
+		code := runDreaming(ctx, runOptions{home: home, modelURL: model.start(t), memoryDir: dir, memoryGroup: "notes"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		}
+		if want := "the group holds 0 records to consolidate"; !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout does not say %q:\n%s", want, stdout.String())
+		}
+	})
+
+	t.Run("a group with records says how many", func(t *testing.T) {
+		home, dir := t.TempDir(), t.TempDir()
+		ids := seedDream(t, dir, "notes")
+		model := &scriptedModel{replies: dreamReplies(ids)}
+
+		var stdout, stderr bytes.Buffer
+		code := runDreaming(context.Background(), runOptions{home: home, modelURL: model.start(t), memoryDir: dir, memoryGroup: "notes"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr.String())
+		}
+		if want := "the group holds 3 records to consolidate"; !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout does not say %q:\n%s", want, stdout.String())
+		}
+	})
+}

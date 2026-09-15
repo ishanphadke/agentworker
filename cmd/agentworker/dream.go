@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
@@ -143,12 +144,20 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 
 	expireStaleApprovals(ctx, checkpoints, g, stderr)
 
-	mem, err := openMemory(ctx, o)
+	// Opened without creating the group, unlike every other run: see
+	// openMemoryStore and requireGroup.
+	mem, err := openMemoryStore(ctx, o, false)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	defer mem.Close()
+
+	records, err := requireGroup(ctx, mem, o.memoryGroup)
+	if err != nil {
+		fmt.Fprintf(stderr, "dreaming: %v\n", err)
+		return 1
+	}
 
 	embed, err := recordEmbedder(ctx, o.modelURL, aliases, mem)
 	if err != nil {
@@ -185,9 +194,55 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 	}
 
 	fmt.Fprintf(stdout, "running %q over memory group %q as thread %s\n", g.Name, o.memoryGroup, threadID)
+	fmt.Fprintf(stdout, "the group holds %s to consolidate\n", plural(records, "record"))
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
 	return driveUnattended(ctx, e, mem, threadID, stdout, stderr)
+}
+
+// requireGroup refuses a dream over a group the store does not hold, and
+// reports how much there is to consolidate when it does.
+//
+// The refusal is the half of this that matters. CreateGroup is
+// idempotent and self-serve, which is right for a run that means to
+// write into the group it names and wrong for a pass over what a group
+// already holds: a misspelled memory_group became an empty group, was
+// consolidated successfully every night, and the group the operator
+// meant was never touched. The startup check on the block validates the
+// name's shape and cannot do this one, because the store takes an
+// exclusive lock on its directory and the daemon deliberately never
+// holds it: every job that uses memory opens the store for its own
+// duration. So the refusal lands on the first firing instead, where the
+// scheduler reports it as the job failing, rather than never.
+//
+// The count is the other half. A group that exists and holds nothing is
+// a legitimate dream that does nothing, and saying so is what keeps it
+// from reading as work done.
+func requireGroup(ctx context.Context, mem *memory.Store, group string) (int, error) {
+	groups, err := mem.Groups(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !slices.Contains(groups, group) {
+		if len(groups) == 0 {
+			return 0, fmt.Errorf("memory group %q does not exist, and this store holds no groups at all: the pass consolidates what a group already knows and creates nothing", group)
+		}
+		return 0, fmt.Errorf("memory group %q does not exist, and the pass consolidates what a group already knows rather than creating one: this store holds %s", group, strings.Join(groups, ", "))
+	}
+	_, records, err := mem.Snapshot(ctx, group)
+	if err != nil {
+		return 0, err
+	}
+	return records, nil
+}
+
+// plural renders a count with its noun, for a report that reads as a
+// sentence either way.
+func plural(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
 }
 
 // askedCalls names the calls the pass itself makes that rules would stop

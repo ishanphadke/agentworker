@@ -586,12 +586,27 @@ func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model 
 // memory must not pay either. CreateGroup is idempotent, which makes the
 // group flag self-serve: naming a group is what creates it.
 func openMemory(ctx context.Context, o runOptions) (*memory.Store, error) {
+	return openMemoryStore(ctx, o, true)
+}
+
+// openMemoryStore is openMemory with the group creation made a choice.
+//
+// Creating is what a run wants. The user named the group they mean to
+// write into, CreateGroup is idempotent, and a first run into a new
+// group is the ordinary way one begins. It is not what a pass over what
+// a group already holds wants: there, self-serve creation turns a
+// misspelled group into an empty one that is consolidated successfully
+// every night and never says so. See runDreaming, which passes false.
+func openMemoryStore(ctx context.Context, o runOptions, create bool) (*memory.Store, error) {
 	if o.memoryDir == "" {
 		return nil, nil
 	}
 	s, err := memory.Open(ctx, o.memoryDir, memory.Options{})
 	if err != nil {
 		return nil, fmt.Errorf("opening the memory store: %w", err)
+	}
+	if !create {
+		return s, nil
 	}
 	if err := s.CreateGroup(ctx, o.memoryGroup); err != nil {
 		s.Close()

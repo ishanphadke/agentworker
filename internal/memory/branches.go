@@ -50,11 +50,39 @@ func (s *Store) CreateGroup(ctx context.Context, group string) error {
 		if exists {
 			return nil
 		}
-		if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH(?, 'main')", group); err != nil {
+		if _, err := conn.ExecContext(ctx, "CALL DOLT_BRANCH(?, ?)", group, defaultBranch); err != nil {
 			return fmt.Errorf("creating group %s: %w", group, err)
 		}
 		return nil
 	})
+}
+
+// Groups names the memory groups the store holds, in branch order:
+// every branch except the default one the schema lives on and the run
+// branches forked off the groups. It is what a caller that must not
+// create a group needs, since CreateGroup is idempotent and self-serve
+// and so cannot tell a caller that the name it was given is new. A pass
+// over what a group already holds is exactly that caller: creating the
+// group would turn a misspelling into an empty group consolidated
+// successfully every night.
+func (s *Store) Groups(ctx context.Context) ([]string, error) {
+	var names []string
+	err := s.withDB(ctx, func(conn *sql.Conn) error {
+		var err error
+		names, err = queryStrings(ctx, conn, "SELECT name FROM dolt_branches ORDER BY name")
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing memory groups: %w", err)
+	}
+	groups := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == defaultBranch || strings.HasPrefix(name, "runs/") {
+			continue
+		}
+		groups = append(groups, name)
+	}
+	return groups, nil
 }
 
 // Fork creates the run branch for thread off group's current head and
