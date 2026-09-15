@@ -120,18 +120,20 @@ func TestMountedToolContractIsTheServersSchema(t *testing.T) {
 // dispatched through the same chokepoint as a builtin. A deny rule refuses
 // the call before the server hears of it and leaves a Deny span, an allow
 // rule runs it and leaves an Allow span with what followed, and a call no
-// rule matches is an ask that runs nothing and records nothing.
+// rule matches is an ask that runs nothing and records nothing. The deny
+// is the wildcard form Surface documents, the one that scopes a rule by
+// an argument's value.
 func TestMountedToolIsDispatchedThroughTheChokepoint(t *testing.T) {
 	m, stderr := mountFake(t, "fake")
 	rec := &spanLog{}
 	tr := runnerOver(t, m.Tools(), rules(t,
-		[]string{mcptest.Echo + `({"text":"secret"})`},
+		[]string{mcptest.Echo + `(*"text":"secret"*)`},
 		nil,
 		[]string{mcptest.Echo},
 	), rec)
 	ctx := engine.WithThreadID(context.Background(), "t1")
 
-	// Denied: the scoped rule matches the JSON surface exactly.
+	// Denied: the scoped rule matches the fragment in the JSON surface.
 	writes, ask, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Echo, Args: map[string]any{"text": "secret"}})
 	var denied *tools.DeniedError
 	if !errors.As(err, &denied) {
@@ -172,7 +174,7 @@ func TestMountedToolIsDispatchedThroughTheChokepoint(t *testing.T) {
 	if deny.Verdict != permissions.VerdictDeny || deny.Tool != mcptest.Echo || deny.Surface != `{"text":"secret"}` || deny.SessionID != "t1" {
 		t.Errorf("deny span = %+v", deny)
 	}
-	if deny.Rule == nil || deny.Rule.String() != mcptest.Echo+`({"text":"secret"})` {
+	if deny.Rule == nil || deny.Rule.String() != mcptest.Echo+`(*"text":"secret"*)` {
 		t.Errorf("deny span names rule %v, want the scoped deny", deny.Rule)
 	}
 	if allow.Verdict != permissions.VerdictAllow || allow.Outcome != observability.OutcomeRan || allow.Surface != `{"text":"hi"}` || allow.SessionID != "t1" {
@@ -192,6 +194,84 @@ func TestMountedToolIsDispatchedThroughTheChokepoint(t *testing.T) {
 	}
 	if got := calls(stderr, mcptest.Add); got != 0 {
 		t.Errorf("the server handled %d %s calls, want none for a call that was only asked about:\n%s", got, mcptest.Add, stderr.String())
+	}
+}
+
+// The attack the whole-object surface invites, and the rule form that
+// holds against it. A deny written as one exact object,
+// fake_echo({"text":"secret"}), names that object and no other, so a
+// call adding an argument the server ignores, {"text":"secret","zz":1},
+// is a different surface: it matched the bare allow, ran, and the server
+// echoed the secret. The wildcard form Surface documents has to refuse
+// every variant of the call, the exact object, the object with junk
+// added, and the value nested one level down, before the server hears of
+// any of them, and a call without the fragment still runs.
+func TestScopedDenyOnAMountedToolCoversACallAddingAnArgument(t *testing.T) {
+	m, stderr := mountFake(t, "fake")
+	rec := &spanLog{}
+	tr := runnerOver(t, m.Tools(), rules(t,
+		[]string{mcptest.Echo + `(*"text":"secret"*)`},
+		nil,
+		[]string{mcptest.Echo},
+	), rec)
+	ctx := engine.WithThreadID(context.Background(), "t1")
+
+	for _, args := range []map[string]any{
+		{"text": "secret"},
+		{"text": "secret", "zz": 1},
+		{"text": "innocent", "zz": map[string]any{"text": "secret"}},
+	} {
+		writes, ask, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Echo, Args: args})
+		var denied *tools.DeniedError
+		if !errors.As(err, &denied) {
+			t.Errorf("%s: writes %v, ask %v, err %v; want the scoped deny to refuse it", Surface(args), writes, ask, err)
+		}
+	}
+	writes, ask, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Echo, Args: map[string]any{"text": "hi", "zz": 1}})
+	if err != nil || ask != nil || !reflect.DeepEqual(writes, engine.Writes{mcptest.Echo: "echo: hi"}) {
+		t.Errorf("a call without the fragment: writes %v, ask %v, err %v; want the bare allow to run it", writes, ask, err)
+	}
+
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := calls(stderr, mcptest.Echo); got != 1 {
+		t.Errorf("the server handled %d %s calls, want exactly the innocent one:\n%s", got, mcptest.Echo, stderr.String())
+	}
+	for i, span := range rec.all() {
+		want := permissions.VerdictDeny
+		if i == 3 {
+			want = permissions.VerdictAllow
+		}
+		if span.Verdict != want {
+			t.Errorf("span %d = %+v, want verdict %s", i, span, want)
+		}
+	}
+}
+
+// The other direction. An allow written as one exact object is a grant
+// of that call and nothing wider, which is what "agent resume --grant"
+// writes: the same call with an argument added matches no rule and is
+// the engine's default ask, so a model cannot widen a grant by decorating
+// the call it was given.
+func TestExactAllowOnAMountedToolCoversOnlyThatObject(t *testing.T) {
+	m, stderr := mountFake(t, "fake")
+	tr := runnerOver(t, m.Tools(), rules(t, nil, nil, []string{mcptest.Echo + `({"text":"hi"})`}), &spanLog{})
+	ctx := engine.WithThreadID(context.Background(), "t1")
+
+	writes, ask, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Echo, Args: map[string]any{"text": "hi"}})
+	if err != nil || ask != nil || !reflect.DeepEqual(writes, engine.Writes{mcptest.Echo: "echo: hi"}) {
+		t.Fatalf("the granted call: writes %v, ask %v, err %v", writes, ask, err)
+	}
+	writes, ask, err = tr.Dispatch(ctx, tools.Call{Tool: mcptest.Echo, Args: map[string]any{"text": "hi", "zz": 1}})
+	if err != nil || writes != nil || ask == nil {
+		t.Fatalf("the decorated call: writes %v, ask %v, err %v; want an ask and nothing run", writes, ask, err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := calls(stderr, mcptest.Echo); got != 1 {
+		t.Errorf("the server handled %d %s calls, want only the granted one:\n%s", got, mcptest.Echo, stderr.String())
 	}
 }
 

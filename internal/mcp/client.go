@@ -221,14 +221,36 @@ func adapt(session *sdk.ClientSession, server string, t *sdk.Tool) tools.Tool {
 // Surface renders a call's arguments as the string permission patterns
 // match against: the arguments object as canonical JSON, keys sorted and
 // no whitespace, so {"url":"https://x"} is one call and a rule reads
-// fetch({"url":"https://docs.example.com/*"}).
+// fetch({"url":"https://docs.example.com/intro"}).
 //
 // The whole object rather than one designated argument, because nobody
 // here designated one: a builtin's author picks the argument a pattern
-// should see, and a remote tool arrives with only its schema. JSON is
-// unambiguous where a key=value rendering is not. A value holding "b=1"
-// cannot pose as a second argument, since it arrives quoted. No arguments
-// is "{}", so a scoped rule can still name that case.
+// should see, and a remote tool arrives with only its schema. Reading a
+// primary argument off that schema was considered and rejected, since
+// the choice would flip when the server changed its schema, and a rule
+// written over the old surface would then silently stop matching, which
+// is fail-open on the server's say-so. JSON is unambiguous where a
+// key=value rendering is not. A value holding "b=1" cannot pose as a
+// second argument, since it arrives quoted. No arguments is "{}", so a
+// scoped rule can still name that case.
+//
+// What that means for a rule, given that a pattern is an anchored match
+// over the whole string (internal/permissions/match.go):
+//
+//   - A pattern with no wildcard names one exact argument object and no
+//     other. A call adding any argument, {"text":"secret","zz":1}, is a
+//     different object. That is the right shape for an allow of one exact
+//     call, which is what "agent resume --grant" writes, and the wrong
+//     shape for a deny meant to cover an argument's value.
+//   - To deny by one argument, wrap the fragment in wildcards:
+//     fake_echo(*"text":"secret"*). It refuses every call whose surface
+//     carries the fragment anywhere, including inside a nested value,
+//     which for a deny is the safe direction.
+//   - The same wildcard form as an allow is the unsafe direction for the
+//     same reason: a nested value in some other argument satisfies it. An
+//     allow scoped to a value is at most a prefix anchored at the opening
+//     brace, fetch({"url":"https://docs.example.com/*), and that holds
+//     only while the gated key sorts first.
 //
 // A value that will not encode, which state read back from a checkpoint
 // never produces, renders as a bracketed note rather than nothing. The
