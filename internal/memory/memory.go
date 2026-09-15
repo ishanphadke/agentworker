@@ -65,8 +65,11 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -244,8 +247,33 @@ func (w *holderWatch) Reset() {
 }
 
 // heldBy is the error an opener gets for a store a live process holds.
+// It names the holder twice: by the command the file recorded, and by
+// what the pid is running now. The two differ when the pid was recycled,
+// since a holder that died without removing its file leaves a pid some
+// unrelated process may carry today, and signal 0 cannot tell that
+// process from the holder. So the first remedy is to check, and to
+// remove the file when the pid is not agentworker's; stopping the
+// process comes only once it is known to be the holder.
 func heldBy(dir string, h holder, holderPath string) error {
-	return fmt.Errorf("memory store %s is held by %s (pid %d), which keeps the directory's lock for its lifetime, so this process cannot open it: stop that process or point at another store; if it has already crashed, remove %s", dir, h.Command, h.PID, holderPath)
+	return fmt.Errorf("memory store %s is held by %s (pid %d, now running %s), which keeps the directory's lock for its lifetime, so this process cannot open it. Check with \"ps -p %d\" that pid %d is still that agentworker: if it is not, the pid was recycled and %s is stale, so remove the file and retry; if it is, stop that process or point at another store", dir, h.Command, h.PID, commandOf(h.PID), h.PID, h.PID, holderPath)
+}
+
+// commandOf names what pid is running now, as ps reports it, or
+// "unknown" where there is no ps to ask or it cannot say. It is asked
+// only for an error message, and bounded so a ps that hangs cannot hold
+// an open that has already failed.
+func commandOf(pid int) string {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return "unknown"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
+	name := strings.TrimSpace(string(out))
+	if err != nil || name == "" {
+		return "unknown"
+	}
+	return name
 }
 
 // foreignLiveHolder reads the holder file and reports the holder when it

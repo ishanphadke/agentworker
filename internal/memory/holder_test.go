@@ -274,3 +274,43 @@ func TestOpenNamesAHolderThatAppearsDuringTheBackoff(t *testing.T) {
 		t.Errorf("B took %s to name A, want well under the 30s MaxElapsedTime: the retry that saw the file should have been the last", got.elapsed)
 	}
 }
+
+// A holder file names a pid, and pids are recycled: a "memory serve"
+// that died without removing its file leaves a pid that a later,
+// unrelated process may now carry. Signal 0 says that pid is alive, and
+// the message used to say the store "is held by agentworker memory serve
+// (pid 1)" and to stop that process, which for pid 1 is launchd. The
+// message now names, beside the recorded command, what the pid is
+// running today as ps reports it, and puts first the remedy for the
+// recycled case: check with ps, and if it is not agentworker, remove the
+// file. Stopping the process is the remedy only once it is known to be
+// the holder.
+func TestOpenNamesThePidsActualCommandAndTheStaleRemedyFirst(t *testing.T) {
+	dir := t.TempDir()
+	const recorded = "agentworker memory serve --memory-dir /srv/mem"
+	if err := os.WriteFile(filepath.Join(dir, holderName), []byte(`{"pid":1,"command":"`+recorded+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := exec.Command("ps", "-o", "comm=", "-p", "1").Output()
+	if err != nil || strings.TrimSpace(string(actual)) == "" {
+		t.Skipf("ps cannot name pid 1 here: %v", err)
+	}
+
+	_, err = Open(context.Background(), dir, Options{})
+	if err == nil {
+		t.Fatal("open succeeded against a holder file naming a live pid")
+	}
+	msg := err.Error()
+	for _, want := range []string{recorded, "(pid 1", strings.TrimSpace(string(actual))} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("err = %v, want it to say %q", err, want)
+		}
+	}
+	remove, stop := strings.Index(msg, "remove"), strings.Index(msg, "stop")
+	if remove < 0 || stop < 0 || remove > stop {
+		t.Errorf("err = %v, want the remove-the-file remedy for a recycled pid before the stop-the-process one", err)
+	}
+	if !strings.Contains(msg, "ps") {
+		t.Errorf("err = %v, want it to say to verify with ps", err)
+	}
+}
