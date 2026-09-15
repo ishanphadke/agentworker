@@ -311,6 +311,16 @@ func TestAStreamCutMidWayFailsTheNodeAndWritesNothing(t *testing.T) {
 	if strings.Contains(err.Error(), "risk_level") {
 		t.Errorf("the error carries the partial answer back to the caller: %v", err)
 	}
+	// The transport failure, not the missing sentinel. A connection that
+	// died and a server that closed cleanly without saying it had
+	// finished both fail the node, and a person reading the failure
+	// wants to be told which one happened.
+	if !strings.Contains(err.Error(), "unexpected EOF") {
+		t.Errorf("err = %v, want the read failure that cut the stream", err)
+	}
+	if strings.Contains(err.Error(), sseDone) {
+		t.Errorf("a cut connection was reported as a stream that merely forgot %s: %v", sseDone, err)
+	}
 }
 
 // A stream that stops cleanly without [DONE] fails too. It is
