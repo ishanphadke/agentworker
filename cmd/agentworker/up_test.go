@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -182,6 +183,160 @@ func TestUpRefusesANonLoopbackAddressWithoutTheFlag(t *testing.T) {
 	}
 }
 
+// refusedDaemon runs "up" over o and returns its exit code and output,
+// for a test whose point is that it refuses. The context is bounded, so
+// a daemon that is not refused fails the test where it was expected to
+// refuse rather than serving until the whole run times out.
+func refusedDaemon(t *testing.T, o upOptions) (code int, stdout, stderr string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var out, errs syncBuffer
+	code = serveDaemon(ctx, o, &out, &errs)
+	if ctx.Err() != nil {
+		t.Fatalf("up stayed up for 30s, want it refused\nstdout:\n%s\nstderr:\n%s", out.String(), errs.String())
+	}
+	return code, out.String(), errs.String()
+}
+
+// startUpProcess re-execs this binary as a real second "agentworker up"
+// over home and waits until it says where it listens. A separate
+// process is the whole point: the holder file skips this pid, since a
+// second handle inside one process is the previous-handle-mid-close
+// case it is not about. It is interrupted and reaped when the test
+// ends.
+func startUpProcess(t *testing.T, home string) (*exec.Cmd, func()) {
+	t.Helper()
+	outPath := filepath.Join(t.TempDir(), "up.stdout")
+	outFile, err := os.Create(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], cliSubprocessArg, "up", "--home", home, "--addr", "127.0.0.1:0")
+	cmd.Stdout = outFile
+	cmd.Stderr = outFile
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		cmd.Process.Signal(os.Interrupt)
+		cmd.Wait()
+	}
+	t.Cleanup(func() {
+		stop()
+		cmd.Process.Kill()
+		cmd.Wait()
+		outFile.Close()
+	})
+
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		out, _ := os.ReadFile(outPath)
+		if strings.Contains(string(out), "listening on") {
+			return cmd, stop
+		}
+		if cmd.ProcessState != nil {
+			t.Fatalf("the first daemon exited before it listened:\n%s", out)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the first daemon did not listen in time:\n%s", out)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// readDaemonHolder reads the holder file the daemon leaves in the home.
+func readDaemonHolder(t *testing.T, home string) (pid int, command string, ok bool) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(home, daemonHolderName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, "", false
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h struct {
+		PID     int    `json:"pid"`
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(data, &h); err != nil {
+		t.Fatalf("the holder file is not the holder's JSON: %v\n%s", err, data)
+	}
+	return h.PID, h.Command, true
+}
+
+// One daemon per home, across a real process boundary. Two of them are
+// not two clients of one machine: each runs the same schedule.yaml
+// against the same schedule-state.json, each housekeeps the same
+// stores, and each serves the same token on whatever address it was
+// given, so only a default-port collision was stopping the common case.
+// The second is refused naming the first by pid and command, and the
+// home is free again once the first stops.
+func TestTwoDaemonsCannotShareOneHome(t *testing.T) {
+	home := t.TempDir()
+	writeSchedule(t, home, "schedules: []\n")
+	first, stopFirst := startUpProcess(t, home)
+
+	pid, command, ok := readDaemonHolder(t, home)
+	if !ok || pid != first.Process.Pid {
+		t.Fatalf("holder = %d %q, want the first daemon's pid %d", pid, command, first.Process.Pid)
+	}
+
+	code, stdout, stderr := refusedDaemon(t, upOptions{home: home, addr: "127.0.0.1:0"})
+	if code != 1 {
+		t.Fatalf("a second daemon over the same home exited %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	for _, want := range []string{"home " + home + " is held by", fmt.Sprintf("pid %d", first.Process.Pid), daemonHolderName} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("the refusal does not say %q:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stdout, "listening on") {
+		t.Errorf("the second daemon served anyway:\n%s", stdout)
+	}
+	if got, _, _ := readDaemonHolder(t, home); got != first.Process.Pid {
+		t.Errorf("the refused daemon took the holder file: pid %d", got)
+	}
+
+	// A clean stop gives the home back, so the next daemon starts.
+	stopFirst()
+	if _, _, ok := readDaemonHolder(t, home); ok {
+		t.Error("the first daemon left its holder file behind")
+	}
+	d, _, _ := startUp(t, home)
+	if pid, _, ok := readDaemonHolder(t, home); !ok || pid != os.Getpid() {
+		t.Errorf("holder = %d, want this process %d", pid, os.Getpid())
+	}
+	d.stop()
+	if _, _, ok := readDaemonHolder(t, home); ok {
+		t.Error("a stopped daemon left its holder file behind")
+	}
+}
+
+// A holder naming a process that is gone is a crash, not a lock: the
+// daemon that left it is not running the schedule or serving anything,
+// so the next start takes the home rather than refusing on a dead pid.
+func TestUpHealsAHolderLeftByADeadDaemon(t *testing.T) {
+	home := t.TempDir()
+	writeSchedule(t, home, "schedules: []\n")
+	// A pid no process has: the os allocates them well below this.
+	stale := []byte(`{"pid":2147480000,"command":"agentworker up --home ` + home + `"}`)
+	if err := os.WriteFile(filepath.Join(home, daemonHolderName), stale, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d, _, _ := startUp(t, home)
+	if pid, _, ok := readDaemonHolder(t, home); !ok || pid != os.Getpid() {
+		t.Errorf("holder = %d, want the stale one replaced by this process %d", pid, os.Getpid())
+	}
+	d.stop()
+}
+
 // A home other users of the machine can write to is refused before
 // anything is bound or written. The token's whole argument is that only
 // this user can put a file there, and in a directory others can write
@@ -196,21 +351,20 @@ func TestUpRefusesAHomeOtherUsersCanWriteTo(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(home, 0o700) })
 
-	var stdout, stderr bytes.Buffer
-	code := serveDaemon(context.Background(), upOptions{home: home, addr: "127.0.0.1:0"}, &stdout, &stderr)
+	code, stdout, stderr := refusedDaemon(t, upOptions{home: home, addr: "127.0.0.1:0"})
 	if code != 1 {
-		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
 	for _, want := range []string{home, "0777", "writable by other users", "chmod 700 " + home} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr)
 		}
 	}
 	if _, err := os.Stat(filepath.Join(home, tokenName)); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a refused home wrote the token file (stat err = %v)", err)
 	}
-	if stdout.Len() != 0 {
-		t.Errorf("a refused home wrote to stdout:\n%s", stdout.String())
+	if stdout != "" {
+		t.Errorf("a refused home wrote to stdout:\n%s", stdout)
 	}
 
 	// The same home at 0700 is the one that is accepted, so the test
@@ -236,18 +390,17 @@ func TestUpRefusesASymlinkedTokenFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var stdout, stderr bytes.Buffer
-	code := serveDaemon(context.Background(), upOptions{home: home, addr: "127.0.0.1:0"}, &stdout, &stderr)
+	code, stdout, stderr := refusedDaemon(t, upOptions{home: home, addr: "127.0.0.1:0"})
 	if code != 1 {
-		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
 	for _, want := range []string{"symbolic link", planted} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr)
 		}
 	}
-	if strings.Contains(stdout.String(), "listening on") {
-		t.Errorf("the daemon served under the planted token:\n%s", stdout.String())
+	if strings.Contains(stdout, "listening on") {
+		t.Errorf("the daemon served under the planted token:\n%s", stdout)
 	}
 }
 

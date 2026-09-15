@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/memory"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/scheduler"
 	"github.com/ishanphadke/agentworker/internal/server"
@@ -25,6 +26,15 @@ import (
 // directory that is theirs and nobody else's (see server.LoadOrCreateToken
 // for why loopback alone does not settle who is calling).
 const tokenName = "api-token"
+
+// daemonHolderName is the file under the home naming the "up" process
+// that holds it, so a second one over the same home is refused instead
+// of running beside the first. It is not the memory store's ".holder",
+// even though it is the same mechanism and the same file format,
+// because the two are different claims over what may be the same
+// directory: that one describes the Dolt lock a store takes, and this
+// one describes the daemon.
+const daemonHolderName = ".daemon"
 
 // defaultAddr is where "up" listens when --addr names nothing: loopback,
 // for the reason server.Listen gives, on a port nothing else is likely
@@ -90,20 +100,39 @@ func runUp(args []string, stdout, stderr io.Writer) int {
 // them. There is no function here that runs a graph, answers a thread or
 // reads a store on its own terms.
 //
-// The order of what it refuses is the order of what it costs. The
-// address is checked first, since a refusal there writes nothing; the
-// token is read or created next; the stores open last. The scheduler
-// starts after the listener is bound rather than before, because
-// "schedule run" ticks until stopped and could not report a bind refusal
-// that came after it, so a schedule it refuses ends a daemon that has
-// already said where it listens: the exit code is the scheduler's and
-// its reason is on stderr.
+// The order of what it refuses is the order of what it costs, and the
+// two refusals that write nothing come first. The home is taken before
+// anything else, since a home another daemon holds is a refusal
+// whatever address this one was given. The address is checked next,
+// the token is read or created after that, and the stores open last.
+// The scheduler starts after the listener is bound rather than before,
+// because "schedule run" ticks until stopped and could not report a
+// bind refusal that came after it, so a schedule it refuses ends a
+// daemon that has already said where it listens: the exit code is the
+// scheduler's and its reason is on stderr.
 func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int {
 	home, err := openHome(o.home)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+
+	// One daemon per home. Two of them are not two clients of one
+	// machine. Each runs the same schedule.yaml against the same
+	// schedule-state.json, so a job fires twice or neither daemon
+	// records that it did. Each housekeeps the same stores. Each
+	// serves the same token, so which one a request reaches is no more
+	// than the port it was sent to. Only a default-port collision stops
+	// the common case, and --addr is there to be given. The holder file
+	// is the memory store's own, which is where this is already solved:
+	// a live foreign holder is refused naming it, a dead one is stale
+	// and overwritten, and a clean stop removes it.
+	unhold, err := memory.Hold("home", home, daemonHolderName)
+	if err != nil {
+		fmt.Fprintf(stderr, "up: %v\n", err)
+		return 1
+	}
+	defer unhold()
 
 	ln, err := server.Listen(o.addr, o.allowRemote)
 	if err != nil {

@@ -165,7 +165,7 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 	// exists, or it names a dead process or this same one, nothing here
 	// changes and the open proceeds exactly as before.
 	if h, ok := foreignLiveHolder(holderPath); ok {
-		return nil, heldBy(abs, h, holderPath)
+		return nil, heldBy("memory store", abs, h, holderPath)
 	}
 
 	dsn := fmt.Sprintf("file://%s?commitname=%s&commitemail=%s",
@@ -190,10 +190,10 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 		// retry could look and the holder is there now: either way the
 		// loser names the winner rather than the driver's lock message.
 		if watch.held {
-			return nil, heldBy(abs, watch.seen, holderPath)
+			return nil, heldBy("memory store", abs, watch.seen, holderPath)
 		}
 		if h, ok := foreignLiveHolder(holderPath); ok {
-			return nil, heldBy(abs, h, holderPath)
+			return nil, heldBy("memory store", abs, h, holderPath)
 		}
 		return nil, fmt.Errorf("opening %s: %w", abs, err)
 	}
@@ -213,6 +213,44 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 		s.holderPath = holderPath
 	}
 	return s, nil
+}
+
+// Hold takes the advisory lock on dir for this process and returns the
+// release that gives it back. It is the holder file on its own, without
+// a Dolt database under it, for a caller that has its own reason to want
+// one process at a time over a directory.
+//
+// The daemon is that caller. One "agentworker up" per home is the same
+// claim a Store makes over its directory and for the same reasons: two
+// daemons over one home each run the machine's schedule.yaml against
+// one schedule-state.json, each housekeep the same stores, and each
+// serve the same token, and nothing but a port collision stops them.
+//
+// what is the word the refusal uses for dir ("home"), and name is
+// the holder file inside it. A store and a daemon over the same
+// directory hold different files, since they are different claims: the
+// store's file describes the Dolt directory lock, which a daemon does
+// not take, and the daemon's describes the daemon.
+//
+// A holder naming a process that is gone is stale rather than a lock,
+// as it is for a Store: the crash that left it took the claim with it,
+// so it is overwritten. A holder that cannot be written is not a
+// failure to hold, also as it is for a Store, since the file makes the
+// next process's refusal fast and clear and is not itself the lock: the
+// release is then a no-op.
+func Hold(what, dir, name string) (release func(), err error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolving %s: %w", dir, err)
+	}
+	path := filepath.Join(abs, name)
+	if h, ok := foreignLiveHolder(path); ok {
+		return nil, heldBy(what, abs, h, path)
+	}
+	if err := writeHolder(path); err != nil {
+		return func() {}, nil
+	}
+	return func() { os.Remove(path) }, nil
 }
 
 // holderWatch is the backoff Open hands the driver, wrapped so that every
@@ -246,7 +284,10 @@ func (w *holderWatch) Reset() {
 	w.BackOff.Reset()
 }
 
-// heldBy is the error an opener gets for a store a live process holds.
+// heldBy is the error an opener gets for a directory a live process
+// holds. what names the thing being held, since the same file guards a
+// memory store's Dolt lock and the daemon's home.
+//
 // It names the holder twice: by the command the file recorded, and by
 // what the pid is running now. The two differ when the pid was recycled,
 // since a holder that died without removing its file leaves a pid some
@@ -254,8 +295,8 @@ func (w *holderWatch) Reset() {
 // process from the holder. So the first remedy is to check, and to
 // remove the file when the pid is not agentworker's; stopping the
 // process comes only once it is known to be the holder.
-func heldBy(dir string, h holder, holderPath string) error {
-	return fmt.Errorf("memory store %s is held by %s (pid %d, now running %s), which keeps the directory's lock for its lifetime, so this process cannot open it. Check with \"ps -p %d\" that pid %d is still that agentworker: if it is not, the pid was recycled and %s is stale, so remove the file and retry; if it is, stop that process or point at another store", dir, h.Command, h.PID, commandOf(h.PID), h.PID, h.PID, holderPath)
+func heldBy(what, dir string, h holder, holderPath string) error {
+	return fmt.Errorf("%s %s is held by %s (pid %d, now running %s), which keeps it for its lifetime, so this process cannot take it. Check with \"ps -p %d\" that pid %d is still that agentworker: if it is not, the pid was recycled and %s is stale, so remove the file and retry; if it is, stop that process or point at another %s", what, dir, h.Command, h.PID, commandOf(h.PID), h.PID, h.PID, holderPath, what)
 }
 
 // commandOf names what pid is running now, as ps reports it, or
