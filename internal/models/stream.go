@@ -172,6 +172,11 @@ func streamPayload(line string) (string, bool) {
 // empty on the chunk that carries usage alone.
 type chatChunk struct {
 	Choices []struct {
+		// Index says which of the choices asked for this one is. A
+		// server sending one choice may leave it off, and zero is the
+		// only choice there is, so the absent field and the first
+		// choice are rightly the same value here.
+		Index int `json:"index"`
 		Delta struct {
 			Content   string             `json:"content"`
 			Refusal   string             `json:"refusal"`
@@ -232,11 +237,19 @@ func (a *streamAccumulator) add(payload string, onDelta DeltaFunc) error {
 		// empty answer.
 		return nil
 	}
+	// The first choice and no other, because that is the one a whole
+	// response is read from. The choice says which it is, and a chunk
+	// carrying another one is not part of this answer: nothing here
+	// sends "n", so no caller asked for a second, and folding one in
+	// would give a streamed answer text a whole one of the same body
+	// does not have.
+	choice := chunk.Choices[0]
+	if choice.Index != 0 {
+		return nil
+	}
 	a.sawChoice = true
 
-	// The first choice and no other, because that is the one a whole
-	// response is read from.
-	delta := chunk.Choices[0].Delta
+	delta := choice.Delta
 	a.refusal.WriteString(delta.Refusal)
 	if delta.Content != "" {
 		a.content.WriteString(delta.Content)

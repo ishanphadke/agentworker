@@ -887,3 +887,57 @@ func TestAnEmptyBodyAnsweringAStreamedRequestIsDiagnosedAsOne(t *testing.T) {
 		t.Errorf("a body that was never a stream was reported as one that forgot %s: %v", sseDone, err)
 	}
 }
+
+// With more than one choice asked for, a whole response is read as its
+// first choice and the rest are ignored. A stream has to be read the
+// same way: the choice carries its own index, and a chunk belonging to
+// another choice is not part of this answer.
+//
+// The package sends no "n", so nothing here asks for this. It is the
+// two transports agreeing on the same body that is load-bearing, and a
+// server volunteering a second choice must not make them disagree.
+func TestASecondChoiceIsNotFoldedIntoTheFirst(t *testing.T) {
+	const whole = `{"choices":[` +
+		`{"index":0,"message":{"content":"first answer"}},` +
+		`{"index":1,"message":{"content":"second answer"}}` +
+		`]}`
+	w := &Runner{BaseURL: wholeServer(t, whole).URL}
+	wholeGot, err := w.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	if err != nil {
+		t.Fatalf("the whole response failed: %v", err)
+	}
+
+	var deltas []string
+	srv := sseServer(t,
+		`{"choices":[{"index":0,"delta":{"content":"first "}}]}`,
+		`{"choices":[{"index":1,"delta":{"content":"second "}}]}`,
+		`{"choices":[{"index":0,"delta":{"content":"answer"}}]}`,
+		`{"choices":[{"index":1,"delta":{"content":"answer"}}]}`,
+	)
+	s := &Runner{BaseURL: srv.URL, Stream: func(text string) { deltas = append(deltas, text) }}
+	streamGot, err := s.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	if err != nil {
+		t.Fatalf("the streamed response failed: %v", err)
+	}
+
+	if streamGot.content != wholeGot.content {
+		t.Errorf("content differs:\n whole    %q\n streamed %q", wholeGot.content, streamGot.content)
+	}
+	if want := []string{"first ", "answer"}; !reflect.DeepEqual(deltas, want) {
+		t.Errorf("deltas = %q, want only the first choice's %q", deltas, want)
+	}
+}
+
+// A server sending one choice and leaving the index off is sending the
+// only choice there is, which is choice zero.
+func TestAChunkWithNoChoiceIndexIsTheOnlyChoice(t *testing.T) {
+	srv := sseServer(t, `{"choices":[{"delta":{"content":"ok"}}]}`)
+	r := &Runner{BaseURL: srv.URL, Stream: func(string) {}}
+	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if c.content != "ok" {
+		t.Errorf("content = %q, want ok", c.content)
+	}
+}
