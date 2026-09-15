@@ -1,6 +1,8 @@
 package server
 
 import (
+	"errors"
+	"net"
 	"strings"
 	"testing"
 )
@@ -70,5 +72,87 @@ func TestListenSkipsTheCheckWithTheFlag(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "listening on 192.0.2.1:0") {
 		t.Errorf("the failure is not the listener's: %v", err)
+	}
+}
+
+// fakeAddr is a real listener reporting an address it is not on, which
+// is what a hosts file or an NSS module pointing "localhost" at a LAN
+// address produces: the name passes the string check and the socket is
+// somewhere else.
+type fakeAddr struct {
+	net.Listener
+	addr net.Addr
+}
+
+func (f fakeAddr) Addr() net.Addr { return f.addr }
+
+// The string the caller passed is not the address that got bound. Only
+// what the socket says settles it, so the check reads the listener, and
+// a socket that is not on loopback is closed rather than served.
+func TestListenRefusesASocketThatIsNotLoopbackWhateverTheNameResolvedTo(t *testing.T) {
+	lan := &net.TCPAddr{IP: net.ParseIP("192.168.1.5"), Port: 7317}
+	var bound net.Listener
+	ln, err := listen("localhost:0", false, func(network, address string) (net.Listener, error) {
+		real, err := net.Listen(network, "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		bound = real
+		return fakeAddr{Listener: real, addr: lan}, nil
+	})
+	if err == nil {
+		ln.Close()
+		t.Fatal(`"localhost" resolving to a LAN address was served`)
+	}
+	for _, want := range []string{"192.168.1.5:7317", "localhost:0", "--allow-remote"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal does not say %q: %v", want, err)
+		}
+	}
+	if bound == nil {
+		t.Fatal("nothing was bound, so the test did not reach the check")
+	}
+	if _, err := bound.Accept(); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("the refused socket was left open: Accept returned %v", err)
+	}
+
+	// With the flag the socket is not second-guessed either, since the
+	// flag is the caller saying they mean it.
+	ln, err = listen("localhost:0", true, func(network, address string) (net.Listener, error) {
+		real, err := net.Listen(network, "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		return fakeAddr{Listener: real, addr: lan}, nil
+	})
+	if err != nil {
+		t.Fatalf("the flag did not skip the check on the bound address: %v", err)
+	}
+	ln.Close()
+}
+
+// What Loopback answers, which is what both the check and the daemon's
+// decision about naming the token file rest on.
+func TestLoopback(t *testing.T) {
+	yes := []net.Addr{
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1},
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 1},
+		&net.TCPAddr{IP: net.ParseIP("::1"), Port: 1},
+	}
+	for _, a := range yes {
+		if !Loopback(a) {
+			t.Errorf("Loopback(%s) = false", a)
+		}
+	}
+	no := []net.Addr{
+		&net.TCPAddr{IP: net.IPv4zero, Port: 1},
+		&net.TCPAddr{IP: net.IPv6unspecified, Port: 1},
+		&net.TCPAddr{IP: net.ParseIP("192.168.1.5"), Port: 1},
+		&net.UnixAddr{Name: "/tmp/s", Net: "unix"},
+	}
+	for _, a := range no {
+		if Loopback(a) {
+			t.Errorf("Loopback(%s) = true", a)
+		}
 	}
 }

@@ -63,7 +63,12 @@ type Backend struct {
 	Schedule func() (*scheduler.Config, string, error)
 
 	// TokenPath is where the bearer token lives, named in a refusal so
-	// the person at the machine can find it.
+	// the person at the machine can find it. Empty leaves it out of the
+	// refusal, which is what the daemon does when it is not bound to
+	// loopback: on this machine the path is a hint to someone who could
+	// read it from "ps" anyway, and off it the path is the OS user's
+	// name and the layout of their home, handed to a stranger who has
+	// not authenticated.
 	TokenPath string
 }
 
@@ -254,10 +259,20 @@ func New(b Backend, token string) (http.Handler, error) {
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !h.authorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="agentworker"`)
-		writeError(w, http.StatusUnauthorized, fmt.Sprintf("missing or wrong bearer token: the daemon's is in %s", h.b.TokenPath))
+		writeError(w, http.StatusUnauthorized, h.refusal())
 		return
 	}
 	h.mux.ServeHTTP(w, r)
+}
+
+// refusal is what a request without the token is told: where the token
+// is when the Backend named it, and nothing more than that it was wrong
+// when it did not.
+func (h *handler) refusal() string {
+	if h.b.TokenPath == "" {
+		return "missing or wrong bearer token"
+	}
+	return fmt.Sprintf("missing or wrong bearer token: the daemon's is in %s", h.b.TokenPath)
 }
 
 // authorized reports whether r carries the token, compared in constant

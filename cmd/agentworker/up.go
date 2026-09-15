@@ -151,7 +151,17 @@ func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	backend, closeStores, err := daemonBackend(ctx, home, o.schedules, tokenPath)
+	// The refusal a request without the token gets names the token file
+	// so the person at the machine can find it. Bound past loopback it
+	// would name it to anyone who can reach the port, which hands an
+	// unauthenticated stranger this user's name and the layout of their
+	// home, so the hint is kept to the case it was written for.
+	hint := tokenPath
+	if !server.Loopback(ln.Addr()) {
+		hint = ""
+	}
+
+	backend, closeStores, err := daemonBackend(ctx, home, o.schedules, hint)
 	if err != nil {
 		fmt.Fprintf(stderr, "up: %v\n", err)
 		return 1
@@ -207,7 +217,9 @@ func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int
 	if code == 0 {
 		code = schedCode
 	}
-	fmt.Fprintln(stdout, "stopped")
+	// No line of its own for the stop. "schedule run" prints "stopped"
+	// when its loop ends, and "up" embeds that command whole, so the
+	// daemon saying it again is the same word twice for one process.
 	return code
 }
 

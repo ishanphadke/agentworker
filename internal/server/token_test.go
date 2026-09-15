@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,21 +44,45 @@ func TestLoadOrCreateTokenWritesItOnceWith0600(t *testing.T) {
 	}
 }
 
-// A token other users can read is refused, naming the file and the mode,
-// rather than served as if it were a secret.
-func TestLoadOrCreateTokenRefusesAWorldReadableFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "api-token")
-	if err := os.WriteFile(path, []byte("abc\n"), 0o644); err != nil {
-		t.Fatal(err)
+// A token anyone but its owner can read is refused, naming the file and
+// the mode, rather than served as if it were a secret. Every bit of the
+// group and other triads counts, not the world-readable one only: a
+// token the group can read is a token the group holds.
+func TestLoadOrCreateTokenRefusesAFileOthersCanRead(t *testing.T) {
+	for _, mode := range []os.FileMode{0o644, 0o640, 0o604, 0o660, 0o606} {
+		path := filepath.Join(t.TempDir(), "api-token")
+		if err := os.WriteFile(path, []byte("abc\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		// WriteFile is subject to the umask, so the file is put right
+		// before it is judged.
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := LoadOrCreateToken(path)
+		if err == nil {
+			t.Errorf("a %04o token file was accepted, serving %q", mode.Perm(), got)
+			continue
+		}
+		for _, want := range []string{path, fmt.Sprintf("%04o", mode.Perm()), "chmod 600"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%04o: error does not say %q: %v", mode.Perm(), want, err)
+			}
+		}
 	}
 
-	_, err := LoadOrCreateToken(path)
-	if err == nil {
-		t.Fatal("a 0644 token file was accepted")
-	}
-	for _, want := range []string{path, "0644", "chmod 600"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error does not say %q: %v", want, err)
+	// 0600 and 0400 are the owner's alone, and are read.
+	for _, mode := range []os.FileMode{0o600, 0o400} {
+		path := filepath.Join(t.TempDir(), "api-token")
+		if err := os.WriteFile(path, []byte("abc\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := LoadOrCreateToken(path); err != nil || got != "abc" {
+			t.Errorf("a %04o token file was refused: %q, %v", mode.Perm(), got, err)
 		}
 	}
 }
@@ -134,5 +159,29 @@ func TestLoadOrCreateTokenRefusesWhatIsNotARegularFile(t *testing.T) {
 	}
 	if _, err := LoadOrCreateToken(path); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("a directory in the token's place was not refused as one: %v", err)
+	}
+}
+
+// createToken will not write over a file that is already there. It is
+// reached when the path did not exist a moment earlier, so what it
+// guards is the moment between: two daemons starting together over one
+// home must not each generate a token and serve a different one, and
+// the one that loses must not silently truncate the winner's.
+func TestCreateTokenWillNotReplaceAFileThatAppeared(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "api-token")
+	if err := os.WriteFile(path, []byte("the-other-daemons-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := createToken(path)
+	if err == nil {
+		t.Fatalf("createToken wrote over a file that was already there, returning %q", got)
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if strings.TrimSpace(string(data)) != "the-other-daemons-token" {
+		t.Errorf("the file holds %q, want the token that was there untouched", data)
 	}
 }

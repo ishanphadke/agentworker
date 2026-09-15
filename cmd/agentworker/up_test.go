@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -104,10 +105,17 @@ var listening = regexp.MustCompile(`listening on (http://[^,]+), token in (.+)\n
 // and waits for it to say where it listens.
 func startUp(t *testing.T, home string) (*upDaemon, api, string) {
 	t.Helper()
+	return startUpWith(t, upOptions{home: home, addr: "127.0.0.1:0"})
+}
+
+// startUpWith is startUp over the options given, for a test whose point
+// is one of them.
+func startUpWith(t *testing.T, o upOptions) (*upDaemon, api, string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &upDaemon{t: t, cancel: cancel, done: make(chan int, 1)}
 	go func() {
-		d.done <- serveDaemon(ctx, upOptions{home: home, addr: "127.0.0.1:0"}, &d.out, &d.errs)
+		d.done <- serveDaemon(ctx, o, &d.out, &d.errs)
 	}()
 
 	deadline := time.Now().Add(30 * time.Second)
@@ -454,6 +462,12 @@ func TestUpWritesTheTokenAndRunsTheSchedulerInProcess(t *testing.T) {
 			t.Errorf("stdout does not say %q, so the scheduler did not run in the process:\n%s", want, stdout)
 		}
 	}
+	// One process, one word for its end. "schedule run" prints it when
+	// its loop ends and "up" embeds that command whole, so a line of
+	// the daemon's own would be the second.
+	if n := strings.Count(stdout, "stopped"); n != 1 {
+		t.Errorf("stdout says \"stopped\" %d times, want once:\n%s", n, stdout)
+	}
 
 	d2, client2, _ := startUp(t, home)
 	defer d2.stop()
@@ -561,6 +575,48 @@ func TestUpStopsARunInFlightOverTheAPI(t *testing.T) {
 	}
 	if !strings.Contains(rep.Stderr, "ended cancelled") {
 		t.Errorf("the report does not say the run was cancelled:\nstdout:\n%s\nstderr:\n%s", rep.Stdout, rep.Stderr)
+	}
+}
+
+// Bound past loopback, the 401 does not name the token file. On this
+// machine the path is a hint to a person who could read it out of "ps"
+// anyway, and off it the same line hands an unauthenticated stranger
+// the OS user's name and the layout of their home. Nothing else about
+// the refusal changes.
+func TestUpKeepsTheTokenPathOutOfARemoteRefusal(t *testing.T) {
+	home := t.TempDir()
+	writeSchedule(t, home, "schedules: []\n")
+
+	// Every interface, since a test cannot make "localhost" resolve
+	// somewhere else and this is the other way to a socket that is not
+	// on loopback. A machine that will not allow it skips.
+	probe, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Skipf("this machine will not bind 0.0.0.0, so a non-loopback daemon cannot be started: %v", err)
+	}
+	probe.Close()
+
+	d, client, tokenPath := startUpWith(t, upOptions{home: home, addr: "0.0.0.0:0", allowRemote: true})
+	defer d.stop()
+
+	anon := client
+	anon.token = ""
+	status, body := anon.call("GET", "/schedule", "")
+	if status != http.StatusUnauthorized {
+		t.Fatalf("status %d, want 401\n%s", status, body)
+	}
+	if !strings.Contains(body, "missing or wrong bearer token") {
+		t.Errorf("the refusal does not say what was wrong:\n%s", body)
+	}
+	for _, leak := range []string{tokenPath, home, tokenName} {
+		if strings.Contains(body, leak) {
+			t.Errorf("a refusal off loopback leaks %q:\n%s", leak, body)
+		}
+	}
+	// The token still works, so what changed is the hint and not the
+	// auth.
+	if status, body := client.call("GET", "/schedule", ""); status != http.StatusOK {
+		t.Errorf("with the token: status %d, want 200\n%s", status, body)
 	}
 }
 

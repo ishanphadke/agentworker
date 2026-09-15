@@ -693,3 +693,35 @@ func jsonString(s string) string {
 	}
 	return string(b)
 }
+
+// A Backend that names no token file gets a refusal that names none.
+// That is what the daemon hands it when it is bound past loopback,
+// where the path would tell an unauthenticated stranger the OS user's
+// name and the layout of their home.
+func TestARefusalNamesNoPathWhenTheBackendGivesNone(t *testing.T) {
+	c := &calls{}
+	b := stubBackend(c)
+	b.TokenPath = ""
+	h, err := New(b, testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	status, body := call(t, ts, "GET", "/schedule", "", "")
+	if status != http.StatusUnauthorized {
+		t.Fatalf("status %d, want 401\n%s", status, body)
+	}
+	if !strings.Contains(body, "missing or wrong bearer token") {
+		t.Errorf("the refusal does not say what was wrong:\n%s", body)
+	}
+	for _, leak := range []string{"/home/", "api-token", "the daemon's is in"} {
+		if strings.Contains(body, leak) {
+			t.Errorf("the refusal leaks %q:\n%s", leak, body)
+		}
+	}
+	if seen := c.list(); len(seen) != 0 {
+		t.Errorf("an unauthenticated request reached the backend: %v", seen)
+	}
+}
