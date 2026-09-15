@@ -55,9 +55,7 @@ type SpanStore interface {
 // makes for itself. A thread abandoned this pass is stamped with this
 // pass's time, so it cannot be past its lifetime yet whichever order the
 // two ran in; expiry comes second because it is the sweep that cannot be
-// taken back. Then the span store expires spans older than SpanTTL. Each
-// of those is skipped when its lifetime is zero, which is how a lifetime
-// says never.
+// taken back.
 //
 // Then Memory discards the memory run branches no thread in the store
 // claims. A run branch is deleted by the completion that merges or
@@ -69,6 +67,10 @@ type SpanStore interface {
 // here deleted a checkpoint, so a thread emptied by this pass's own
 // expiry still claims its branch and that branch waits for the next
 // pass rather than going with the run it belonged to.
+//
+// Last, the span store expires spans older than SpanTTL. Each of the
+// age-based sweeps is skipped when its lifetime is zero, which is how a
+// lifetime says never.
 //
 // A sweep that fails is reported and the rest still run, since each is
 // worth doing on its own, and the run reports all of them together at
