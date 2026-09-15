@@ -137,6 +137,12 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 		}
 		definitions = append(definitions, s.Definition)
 	}
+	if cfg.Dreaming != nil {
+		if err := checkRuntimePaths(scheduler.Schedule{Options: cfg.Dreaming.Options}); err != nil {
+			fmt.Fprintf(stderr, "dreaming: %v\n", err)
+			return 1
+		}
+	}
 
 	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
 	if err != nil {
@@ -164,6 +170,12 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 	jobs := []scheduler.Job{housekeeping.Job()}
 	for _, s := range cfg.Schedules {
 		jobs = append(jobs, scheduler.Job{Name: s.Name, Trigger: s.Trigger, Run: scheduledRun(home, s, stdout, stderr)})
+	}
+	// Dreaming goes last in line, so a dream due at the same moment as a
+	// schedule consolidates what that run left rather than running ahead
+	// of it.
+	if cfg.Dreaming != nil {
+		jobs = append(jobs, cfg.Dreaming.Job(dreamingRun(home, stdout, stderr)))
 	}
 
 	fmt.Fprintf(stdout, "scheduling %d jobs from %s\n", len(jobs), path)
