@@ -24,16 +24,27 @@ import (
 // retention already assumes when it keeps the last checkpoint of a
 // successful run so the thread can still be continued or forked.
 //
-// The copy is verbatim apart from its thread id, its timestamp and its
-// retry budget, so a fork of a parked thread is parked too, on the same
-// node, carrying the same ParkPayload and ParkSurface. That is not a
-// courtesy. A Runner is required to keep nothing about a call in flight
-// in memory, so the payload on the checkpoint is the only thing that can
-// finish that call (see Runner and Answer.Payload), and a fork that
-// dropped it would be an ask Pending lists and Approve cannot resolve.
-// From there the two threads are separate questions, since checkStale
-// keys an answer by ThreadID and Seq and the store numbers the fork from
-// its own thread.
+// The copy is verbatim apart from its thread id, its retry budget and,
+// unless it is parked, its timestamp, so a fork of a parked thread is
+// parked too, on the same node, carrying the same ParkPayload and
+// ParkSurface. That is not a courtesy. A Runner is required to keep
+// nothing about a call in flight in memory, so the payload on the
+// checkpoint is the only thing that can finish that call (see Runner and
+// Answer.Payload), and a fork that dropped it would be an ask Pending
+// lists and Approve cannot resolve. From there the two threads are
+// separate questions, since checkStale keys an answer by ThreadID and Seq
+// and the store numbers the fork from its own thread.
+//
+// That holds for a question still open, which is a park that is the
+// thread's latest checkpoint, and for no other park. One the thread has
+// moved past was ruled on, and a fork of it would put the same question,
+// payload and all, back in the inbox under a thread carrying no record of
+// the ruling. branchPoint refuses it and says why. The fork of an open
+// question keeps the source's timestamp where a fork of a running step
+// takes a fresh one: it is the same question asked of a second thread, so
+// it is as old as the source and expires with it, and a fork that reset
+// the clock would be a way to defer any ask for as long as someone kept
+// forking it.
 //
 // A fork of a terminal checkpoint is terminal too. Next is empty on one,
 // and neither the checkpoint nor the graph says which node a finished run
@@ -71,6 +82,12 @@ func (e *Executor) Fork(ctx context.Context, threadID string, at int, into strin
 	// rather than the one being read. It reads the store and then writes
 	// without a transaction across the two, so it catches the mistake a
 	// person makes and not one two writers make at the same microsecond.
+	// The outcome of losing that race is worse here than in Start. Forks
+	// racing into one destination can each pass the check and each write,
+	// and the thread then holds checkpoints copied from several branch
+	// points, which List, BuildReport and Retain read as one run's history.
+	// Start's race yields two first steps of one run. This one yields a
+	// history no run took.
 	switch _, err := e.Checkpointer.Latest(ctx, into); {
 	case err == nil:
 		return nil, fmt.Errorf("%w: %q", ErrThreadExists, into)
@@ -90,10 +107,13 @@ func (e *Executor) Fork(ctx context.Context, threadID string, at int, into strin
 	out.Attempts = map[string]int{}
 	// Cleared so the store stamps when the fork was taken. A store only
 	// fills this in when it is unset, so carrying the source's time would
-	// date the new thread's first step to whenever the step it copied ran,
-	// and a forked park would reach the inbox already older than its
-	// expiry (see ExpireApprovals and Pending).
-	out.CreatedAt = time.Time{}
+	// date the new thread's first step to whenever the step it copied ran.
+	// A park is the exception and keeps its stamp, for the reason above:
+	// ExpireApprovals and Pending count an ask's age from this field, and
+	// the fork is the same ask.
+	if from.Status != StatusAwaitingApproval {
+		out.CreatedAt = time.Time{}
+	}
 	return e.save(ctx, out)
 }
 
@@ -118,6 +138,19 @@ func (e *Executor) Fork(ctx context.Context, threadID string, at int, into strin
 // Fork gives. Rewinding to a step that is not the thread's newest is the
 // ordinary case, and rewinding to the newest is allowed and writes a copy
 // of it.
+//
+// A parked step is refused, newest or not. The new head is dated when it
+// is written, so a rewind onto the thread's own open ask would restart
+// that ask's expiry and, since checkStale keys an answer by Seq, refuse
+// the answer the person already holds a link for, and nothing would stop
+// either being done again the next day. A rewind onto a park the thread
+// has moved past, or onto the abandoned checkpoint the sweep wrote after
+// one, would put a question the approval machinery has ruled on back in
+// the inbox under a fresh clock, which branchPoint refuses for a fork too.
+// Rewinding past the ask to a step before it stays allowed: the run asks
+// again when it gets there, as a new question with a new clock and a new
+// link. The remedy for the open ask is the one checkDefinition gives: have
+// it answered or abandoned first, then rewind.
 //
 // The retry budget comes with it, where a fork's starts over. A rewind
 // stays in the thread: the steps it leaves behind are kept, BuildReport
@@ -144,6 +177,12 @@ func (e *Executor) Rewind(ctx context.Context, threadID string, at int) (*Checkp
 	if err != nil {
 		return nil, err
 	}
+	// branchPoint has already refused a park the thread moved past, so the
+	// one that reaches here is the open ask, and the reason is above.
+	if from.Status == StatusAwaitingApproval {
+		return nil, fmt.Errorf("cannot rewind thread %q onto checkpoint %d, the question it is parked on now: the new head would be dated today, deferring the ask's expiry and refusing the answer the person holds a link for, with nothing to stop it being done again. Have the question answered or abandoned first, or rewind to a step before it and let the run ask again",
+			threadID, at)
+	}
 
 	out := from.Clone()
 	// Cleared for the reason Fork clears it, and for park's: the new head
@@ -154,7 +193,8 @@ func (e *Executor) Rewind(ctx context.Context, threadID string, at int) (*Checkp
 }
 
 // branchPoint reads the checkpoint a fork or a rewind carries on from, and
-// refuses one a different definition wrote.
+// refuses one a different definition wrote, or one holding a question the
+// approval machinery has already ruled on.
 //
 // Both land on a stored checkpoint and then run it, which is the hazard
 // checkDefinition guards on the approval path. The nodes come from the
@@ -168,6 +208,20 @@ func (e *Executor) Rewind(ctx context.Context, threadID string, at int) (*Checkp
 //
 // The remedy is the remedy checkDefinition names. Run the branch under the
 // definition that wrote the checkpoint, or start a new run under this one.
+//
+// A question that has been ruled on is refused for the same shape of
+// reason. An abandoned checkpoint holds an ask the sweep gave up on, and a
+// parked checkpoint the thread has moved past holds one that was answered,
+// abandoned or withdrawn by whatever came after it. checkStale is the one
+// thing that keeps a question from being answered twice, and it is scoped
+// to a thread and a Seq, so a branch from either would land the same
+// question, payload and all, where checkStale has never heard of it and
+// nothing records the ruling: a second authorization of a call already
+// made, an authorization of one that was denied, or a fresh clock on an
+// ask nobody answered in time. The one park a branch may start from is
+// the thread's latest, where the question is still open, and Fork and
+// Rewind each say what they do with it. The remedy for the rest is to
+// pick a step before the ask, from which the run asks again on its own.
 func (e *Executor) branchPoint(ctx context.Context, threadID string, at int, act string) (*Checkpoint, error) {
 	c, err := e.Checkpointer.Get(ctx, threadID, at)
 	if err != nil {
@@ -198,6 +252,20 @@ func (e *Executor) branchPoint(ctx context.Context, threadID string, at int, act
 	if ofAnotherGraph(c, e.Graph.Fingerprint()) {
 		return nil, fmt.Errorf("cannot %s thread %q at checkpoint %d, which graph %q wrote under a definition other than the one in hand: continuing it here would run it against nodes the run was never given, so run it under the definition that wrote it or start a new run under this one",
 			act, threadID, at, c.GraphName)
+	}
+	switch c.Status {
+	case StatusApprovalAbandoned:
+		return nil, fmt.Errorf("cannot %s thread %q at checkpoint %d: the question it is parked on was abandoned, and branching from it would put that question back in the inbox under a fresh clock. Pick a step before the ask and let the run ask again",
+			act, threadID, at)
+	case StatusAwaitingApproval:
+		head, err := e.Checkpointer.Latest(ctx, threadID)
+		if err != nil {
+			return nil, err
+		}
+		if head.Seq != c.Seq {
+			return nil, fmt.Errorf("cannot %s thread %q at checkpoint %d: it is parked on a question the thread has since moved past, to checkpoint %d, so that question is no longer open, and branching from it would ask it again with no record of how it was decided. Pick a step before the ask and let the run ask again",
+				act, threadID, at, head.Seq)
+		}
 	}
 	return c, nil
 }
