@@ -642,3 +642,248 @@ func TestDocumentExtractNeverEscapesUnderASymlinkSwap(t *testing.T) {
 		t.Error("no iteration hit the swap, so this proved nothing about the race")
 	}
 }
+
+// reachesTheSameBytes reports whether spelling, relative to root or
+// absolute, opens the file at real. It follows links deliberately, because
+// the question a bypass turns on is which bytes come back rather than
+// which inode the name itself is. A spelling naming nothing answers false,
+// which is how a case below is skipped on a volume that keeps the
+// spellings apart.
+func reachesTheSameBytes(t *testing.T, root, real, spelling string) bool {
+	t.Helper()
+	want, err := os.Stat(filepath.Join(root, filepath.FromSlash(real)))
+	if err != nil {
+		t.Fatalf("Stat %s: %v", real, err)
+	}
+	path := filepath.FromSlash(spelling)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+	got, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(want, got)
+}
+
+// The enumerated-spelling cases above pin the four spellings
+// agentworker-9to reported. Its acceptance criterion is wider than that:
+// every spelling that reads the file has to be denied, so this states it
+// as the property rather than as a list. Anything reaching the secret's
+// bytes must come back without them, whether the rule turns it away or
+// the handler does.
+//
+// The corpus mixes the ways a path can be respelled without changing
+// which file it opens: letter case, redundant separators, a "." segment,
+// ".." bounced off a sibling directory, the absolute form, and links of
+// both kinds aimed at the same file.
+//
+// Each case gets its own root, which is the whole reason this is a table
+// of subtests rather than one loop. Hard linking the secret raises its
+// link count, and checkNoHardLink then refuses every read of it, so a
+// shared root would let the link cases mask the case-folding ones and the
+// test would pass against a surface that reports the caller's spelling.
+func TestDocumentExtractDispatchReturnsNoDeniedBytesUnderAnySpelling(t *testing.T) {
+	const secret = "the private one"
+	plain := func(spelling string) func(*testing.T, string) string {
+		return func(*testing.T, string) string { return spelling }
+	}
+	under := func(parts ...string) func(*testing.T, string) string {
+		return func(_ *testing.T, root string) string {
+			return filepath.Join(append([]string{root}, parts...)...)
+		}
+	}
+	linked := func(target, name, spelling string, hard bool) func(*testing.T, string) string {
+		return func(t *testing.T, root string) string {
+			link := os.Symlink
+			if hard {
+				link = os.Link
+			}
+			if err := link(filepath.Join(root, filepath.FromSlash(target)), filepath.Join(root, name)); err != nil {
+				t.Skipf("this volume will not make that link: %v", err)
+			}
+			return spelling
+		}
+	}
+
+	reached, reachedPlain, wantPlain := 0, 0, 0
+	cases := []struct {
+		name string
+		// folds marks a spelling that only names the file on a volume
+		// that folds letter case. A case-sensitive volume resolves it to
+		// nothing, which is the volume's answer and not a defect.
+		folds bool
+		build func(*testing.T, string) string
+	}{
+		{"as written", false, plain("secrets/private.md")},
+		{"leading capital", true, plain("Secrets/private.md")},
+		{"shouted", true, plain("SECRETS/private.md")},
+		{"alternating", true, plain("sEcReTs/PrIvAtE.Md")},
+		{"file shouted", true, plain("secrets/PRIVATE.MD")},
+		{"dot segment", false, plain("./secrets/private.md")},
+		{"doubled separator", false, plain("secrets//private.md")},
+		{"bounced off a sibling", false, plain("notes/../secrets/private.md")},
+		{"bounced and recased", true, plain("NOTES/../SECRETS/private.md")},
+		{"bounced, dotted and recased", true, plain("reports/../secrets/./Private.MD")},
+		{"absolute recased", true, under("Secrets", "private.md")},
+		{"absolute bounced", true, under("notes", "..", "SECRETS", "private.md")},
+		{"through a linked directory", false, linked("secrets", "alias", "alias/private.md", false)},
+		{"through a recased linked directory", true, linked("secrets", "alias", "ALIAS/private.md", false)},
+		{"through a linked file", false, linked("secrets/private.md", "direct.md", "direct.md", false)},
+		{"through a recased linked file", true, linked("secrets/private.md", "direct.md", "DIRECT.MD", false)},
+		{"through a hard link", false, linked("secrets/private.md", "twin.md", "twin.md", true)},
+		{"through a recased hard link", true, linked("secrets/private.md", "twin.md", "TWIN.MD", true)},
+	}
+	for _, tc := range cases {
+		if !tc.folds {
+			wantPlain++
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := threadContext(t, "docs-spellings")
+			root, _ := documentRoot(t)
+			spelling := tc.build(t, root)
+			if !reachesTheSameBytes(t, root, "secrets/private.md", spelling) {
+				t.Skipf("this volume does not resolve %q to the file, so there is nothing to deny", spelling)
+			}
+			reached++
+			if !tc.folds {
+				reachedPlain++
+			}
+
+			runner, _ := documentRunner(t, root,
+				[]string{"document_extract(secrets/*)"},
+				[]string{"document_extract(*)"})
+			writes, ask, err := dispatchDocument(t, ctx, runner, spelling)
+			if err == nil {
+				t.Errorf("Dispatch(%q) succeeded with %v, want a refusal: it reads the file secrets/* denies", spelling, writes)
+			}
+			if ask != nil {
+				t.Errorf("Dispatch(%q) asked %v, want a refusal without a prompt", spelling, ask)
+			}
+			if text, _ := writes[channelDocumentText].(string); strings.Contains(text, secret) {
+				t.Errorf("Dispatch(%q) handed back the denied file's text %q", spelling, text)
+			}
+		})
+	}
+	// The guard measures what this volume can host, not a fixed fraction
+	// of the corpus. reachesTheSameBytes asks the filesystem, not the code
+	// under test, so a spelling that does not resolve is the volume
+	// declining to host that attack rather than a defect: a case-sensitive
+	// volume names no file for eleven of these, and CI runs on one.
+	//
+	// What must hold everywhere is the spellings that need no case fold.
+	// If one of those stops naming the file the corpus has quietly stopped
+	// testing, which is the failure this guard exists to catch.
+	if reachedPlain < wantPlain {
+		t.Fatalf("only %d of %d case-independent spellings reached the file, so this proved almost nothing", reachedPlain, wantPlain)
+	}
+	t.Logf("%d of %d spellings resolved to the file on this volume", reached, len(cases))
+}
+
+// agentworker-vzy stated as the property: no spelling of a hard link may
+// hand back bytes from outside the root. The link is the whole attack, so
+// the case-differing spellings matter here too. Canonicalization resolves
+// them by file identity, and every name of a hard link shares one identity,
+// so the surface can name a sibling of the link rather than the link
+// itself. What has to hold either way is that the outside file's text does
+// not come back.
+func TestDocumentExtractReturnsNoOutsideBytesThroughAnyHardLink(t *testing.T) {
+	const stolen = "not yours"
+	root, outside := documentRoot(t)
+	if err := os.Link(filepath.Join(outside, "stolen.md"), filepath.Join(root, "innocent.md")); err != nil {
+		t.Skipf("this volume will not hard link: %v", err)
+	}
+	if err := os.Link(filepath.Join(outside, "stolen.md"), filepath.Join(root, "notes", "buried.md")); err != nil {
+		t.Fatalf("Link into a subdirectory: %v", err)
+	}
+
+	for _, spelling := range []string{
+		"innocent.md",
+		"INNOCENT.MD",
+		"Innocent.Md",
+		"./innocent.md",
+		"notes/buried.md",
+		"NOTES/BURIED.MD",
+		"notes/../notes/Buried.md",
+		filepath.Join(root, "Innocent.md"),
+	} {
+		if !reachesTheSameBytes(t, root, "innocent.md", spelling) {
+			continue
+		}
+		text, err := extract(t, root, spelling)
+		if err == nil {
+			t.Errorf("extract(%q) read %q through a hard link to a file outside the root, want a refusal", spelling, text)
+		}
+		if strings.Contains(text, stolen) {
+			t.Errorf("extract(%q) handed back the outside file's text %q", spelling, text)
+		}
+	}
+}
+
+// A directory the process may traverse but not list is the one shape that
+// defeats canonicalization: documentCanonical resolves each component by
+// listing its parent, so it has no answer here and documentSurface falls
+// back to the caller's own spelling. The permission layer is then matching
+// a string the caller chose, and a scoped deny is matched past.
+//
+// No bytes cross, because os.Root cannot traverse a directory it cannot
+// open for reading either, so the read fails where the surface did. That
+// is the property worth pinning, since it holds whatever the surface says.
+// The recorded verdict is the caller's spelling and reads allow, which is
+// tracked separately rather than asserted here.
+func TestDocumentExtractReturnsNoBytesWhenItCannotNameTheFile(t *testing.T) {
+	const secret = "the private one"
+	ctx := threadContext(t, "docs-unlistable")
+	root, _ := documentRoot(t)
+	secrets := filepath.Join(root, "secrets")
+	if err := os.Chmod(secrets, 0o111); err != nil {
+		t.Skipf("this volume will not drop read permission: %v", err)
+	}
+	t.Cleanup(func() { os.Chmod(secrets, 0o755) })
+	if _, err := os.ReadDir(secrets); err == nil {
+		t.Skip("this volume lists a directory with no read bit, so there is nothing to prove here")
+	}
+
+	runner, _ := documentRunner(t, root,
+		[]string{"document_extract(secrets/*)"},
+		[]string{"document_extract(*)"})
+	for _, spelling := range []string{"secrets/private.md", "Secrets/private.md", "SECRETS/private.md"} {
+		writes, _, err := dispatchDocument(t, ctx, runner, spelling)
+		if err == nil {
+			t.Errorf("Dispatch(%q) succeeded with %v, want a refusal", spelling, writes)
+		}
+		if text, _ := writes[channelDocumentText].(string); strings.Contains(text, secret) {
+			t.Errorf("Dispatch(%q) handed back the denied file's text %q", spelling, text)
+		}
+	}
+}
+
+// The handler re-derives the canonical name rather than taking the one
+// the surface computed, which is what keeps the two halves independent.
+// Nothing above notices if it stops, because the volume folds the
+// caller's spelling to the same file and the same bytes come back either
+// way. What does change is the name every refusal below the resolve
+// prints, so a refusal naming the caller's spelling is the visible end of
+// the handler trusting it.
+func TestDocumentExtractRefusalsNameTheStoredSpelling(t *testing.T) {
+	root, _ := documentRoot(t)
+	writeDoc(t, filepath.Join(root, "secrets", "Empty.md"), "\n\n")
+	const asked = "SECRETS/EMPTY.MD"
+	const stored = "secrets/Empty.md"
+	if !reachesTheSameBytes(t, root, stored, asked) {
+		t.Skip("this volume keeps the two spellings apart, so there is one name here and nothing to canonicalize")
+	}
+
+	_, err := extract(t, root, asked)
+	if err == nil {
+		t.Fatal("extract succeeded on an empty document, want a refusal")
+	}
+	if !strings.Contains(err.Error(), stored) {
+		t.Errorf("error is %q, want one naming %q: a refusal has to name the file, not the spelling it was asked for", err, stored)
+	}
+	if strings.Contains(err.Error(), asked) {
+		t.Errorf("error is %q, and it repeats the caller's spelling %q", err, asked)
+	}
+}
