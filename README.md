@@ -14,7 +14,7 @@ internal/tools/           Native tool registry and permission-gated dispatch for
 internal/permissions/     Rules engine gating every tool call (deny -> ask -> allow)
 internal/memory/          Cross-run memory on embedded Dolt: groups, run branches, blocks, archival records, memory tools
 internal/observability/   Tool-call span recording to SQLite (trace tree and OTLP export: planned)
-internal/scheduler/       Persistent cron scheduling for standing agent jobs (README only, no code yet)
+internal/scheduler/       Cron and interval scheduling for standing agent jobs, and the engine's housekeeping (v1: `schedule run`)
 internal/server/          HTTP API, SSE streaming, approval dashboard (README only, no code yet)
 agents/                   User-space agent definitions (YAML)
 ```

@@ -1,7 +1,7 @@
 // Command agentworker is the CLI entrypoint described in cmd/agentworker/README.md.
 //
-// "init", "agent validate", "agent run", "agent list" and "agent resume"
-// are implemented. Every other command prints a clear "not implemented
+// "init", "agent validate", "agent run", "agent list", "agent resume" and
+// "schedule run" are implemented. Every other command prints a clear "not implemented
 // yet" message instead of pretending to work.
 //
 // Exit codes are shared across the subcommands: 0 succeeded, 1 the command
@@ -32,6 +32,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runAgent(args[1:], stdout, stderr)
 	case "init":
 		return runInit(args[1:], stdout, stderr)
+	case "schedule":
+		return runSchedule(args[1:], stdout, stderr)
 	case "chat", "up":
 		fmt.Fprintf(stderr, "agentworker %s: not implemented yet\n", args[0])
 		return 1
@@ -75,6 +77,7 @@ Commands:
   agent list <definition>            show the threads waiting for a person
   agent resume <def> <thread> <route>  answer a parked thread and continue it
   init                               create ~/.agentworker with starter configuration
+  schedule run                       run housekeeping and the machine's schedule.yaml until interrupted
   chat                               not implemented yet
   up                                 not implemented yet
 `)

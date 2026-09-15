@@ -47,6 +47,12 @@ const rulesName = "permissions.yaml"
 // directory when --models names none.
 const modelsName = "models.yaml"
 
+// spansName is the span database under the home directory. It is named
+// here for "schedule run", which opens the store its housekeeping expires
+// spans from; the commands that record spans still spell the file out
+// where they open it.
+const spansName = "spans.db"
+
 // transcriptsDir is the directory under the home that holds one
 // transcript per thread, <thread>.jsonl, appended by the agent loop as it
 // goes (see agents.Runner.Transcripts).
