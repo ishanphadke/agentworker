@@ -157,16 +157,16 @@ func (s *Scheduler) start() error {
 		last, ok := remembered[j.Name]
 		if !ok {
 			s.due[j.Name] = j.Trigger.First(now)
-			s.logf(now, "job %s: %s, first due %s", j.Name, j.Trigger, s.due[j.Name].Format(time.RFC3339))
+			s.logf(now, "job %s: %s, first due %s", j.Name, j.Trigger, dueText(s.due[j.Name]))
 			continue
 		}
 		s.lastRun[j.Name] = last
 		s.due[j.Name] = j.Trigger.Next(last)
-		if !s.due[j.Name].After(now) {
-			s.logf(now, "job %s: %s, last ran %s and was due %s, so it runs once now", j.Name, j.Trigger, last.Format(time.RFC3339), s.due[j.Name].Format(time.RFC3339))
+		if due := s.due[j.Name]; !due.IsZero() && !due.After(now) {
+			s.logf(now, "job %s: %s, last ran %s and was due %s, so it runs once now", j.Name, j.Trigger, last.Format(time.RFC3339), due.Format(time.RFC3339))
 			continue
 		}
-		s.logf(now, "job %s: %s, last ran %s, next due %s", j.Name, j.Trigger, last.Format(time.RFC3339), s.due[j.Name].Format(time.RFC3339))
+		s.logf(now, "job %s: %s, last ran %s, next due %s", j.Name, j.Trigger, last.Format(time.RFC3339), dueText(s.due[j.Name]))
 	}
 	return nil
 }
@@ -183,10 +183,15 @@ func (s *Scheduler) start() error {
 // started, so one interrupt ends the process rather than every job that
 // was due behind the one it reached. A job not started stays due, and a
 // restart runs it.
+//
+// A job whose trigger names no next firing has the zero time as its due
+// time, and the zero time is never rather than long past: the job is
+// idle, said once in the log when the firing that led nowhere was
+// recorded, and not due on every tick with a wait of nothing between.
 func (s *Scheduler) tick(ctx context.Context) time.Time {
 	now := s.now()
 	for _, j := range s.Jobs {
-		if s.due[j.Name].After(now) {
+		if due := s.due[j.Name]; due.IsZero() || due.After(now) {
 			continue
 		}
 		if ctx.Err() != nil {
@@ -204,27 +209,41 @@ func (s *Scheduler) tick(ctx context.Context) time.Time {
 		if err := j.Run(ctx); err != nil {
 			s.logf(s.now(), "job %s: failed: %v", j.Name, err)
 		} else {
-			s.logf(s.now(), "job %s: done, next due %s", j.Name, s.due[j.Name].Format(time.RFC3339))
+			s.logf(s.now(), "job %s: done, next due %s", j.Name, dueText(s.due[j.Name]))
 		}
 	}
 
 	var next time.Time
 	for _, j := range s.Jobs {
-		if d := s.due[j.Name]; next.IsZero() || d.Before(next) {
+		if d := s.due[j.Name]; !d.IsZero() && (next.IsZero() || d.Before(next)) {
 			next = d
 		}
 	}
 	return next
 }
 
+// dueText renders a due time for the log, where the zero time is never:
+// the trigger named no next firing, which a cron expression does when no
+// date it names lies within the years Cron.Next searches, and the job is
+// idle.
+func dueText(due time.Time) string {
+	if due.IsZero() {
+		return "never: its trigger names no next firing, so it is idle"
+	}
+	return due.Format(time.RFC3339)
+}
+
 // wait sleeps until next, until a stretch of WakeEvery has passed, or
-// until ctx ends, whichever is first. Waking early is harmless: the loop
-// ticks, finds nothing due, and waits again, which is what lets it read
-// the clock a machine slept through.
+// until ctx ends, whichever is first. A zero next is nothing due ever,
+// and sleeps the stretch. Waking early is harmless: the loop ticks, finds
+// nothing due, and waits again, which is what lets it read the clock a
+// machine slept through.
 func (s *Scheduler) wait(ctx context.Context, next time.Time) error {
-	d := next.Sub(s.now())
-	if bound := s.wakeEvery(); d > bound {
-		d = bound
+	d := s.wakeEvery()
+	if !next.IsZero() {
+		if until := next.Sub(s.now()); until < d {
+			d = until
+		}
 	}
 	if d < 0 {
 		d = 0

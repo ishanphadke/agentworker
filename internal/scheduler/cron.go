@@ -175,13 +175,17 @@ func rangeSet(lo, hi, step int) fieldSet {
 // rather than at t's own reading, since from inside the first pass of a
 // repeated hour the readings already shown are shown again after t.
 //
-// An expression that matches no date in the five years after t, such as
-// the thirty-first of February, returns the zero time, which
-// ParseSchedule refuses before such a job is ever scheduled.
+// An expression that matches no date in the nine years after t returns
+// the zero time. Nine because the twenty-ninth of February comes round
+// after eight when the century year between is not a leap year; the
+// thirty-first of February never comes, which ParseSchedule refuses
+// before such a job is scheduled, and a job whose next firing is out of
+// reach all the same, such as a leap day on a Sunday, the Scheduler
+// leaves idle.
 func (c Cron) Next(t time.Time) time.Time {
 	loc := t.Location()
 	wall := walkFrom(t)
-	limit := wall.AddDate(5, 0, 0)
+	limit := wall.AddDate(9, 0, 0)
 	var best time.Time
 	for wall.Before(limit) {
 		switch {

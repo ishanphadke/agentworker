@@ -616,3 +616,80 @@ func TestAnIntervalJobDueDuringASleepRunsOnWake(t *testing.T) {
 		t.Errorf("next due = %v, want an hour after the wake %v", next, want)
 	}
 }
+
+// A job whose trigger names no next firing is left idle, not fired on
+// every tick. Cron.Next answers the zero time when no date it names lies
+// within the years it searches, and the zero time is not after any now:
+// a job that reached it was due on every tick and its wait was nothing,
+// a hot loop. The twenty-ninth of February, 0 0 29 2 *, fired on
+// 2096-02-29 is the case: the next is 2104-02-29, eight years on, which
+// a search of five years did not reach. It runs once and is next due in
+// 2104.
+func TestAJobForTheLeapDayFiredIn2096IsDueIn2104(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	writeState(t, state, map[string]time.Time{"leap": time.Date(2092, time.February, 29, 0, 0, 0, 0, time.UTC)})
+	c := &clock{t: time.Date(2096, time.February, 29, 0, 0, 0, 0, time.UTC)}
+	job := &counting{}
+	s := &Scheduler{
+		Jobs:      []Job{{Name: "leap", Trigger: mustCron(t, "0 0 29 2 *"), Run: job.run}},
+		StatePath: state,
+		Now:       c.now,
+	}
+	mustStart(t, s)
+	var next time.Time
+	for i := 0; i < 5; i++ {
+		next = s.tick(context.Background())
+		c.t = c.t.Add(time.Minute)
+	}
+	if job.runs != 1 {
+		t.Errorf("five ticks from 2096-02-29 ran the job %d times, want 1", job.runs)
+	}
+	if want := time.Date(2104, time.February, 29, 0, 0, 0, 0, time.UTC); !next.Equal(want) {
+		t.Errorf("next due = %v, want %v", next, want)
+	}
+}
+
+// And a trigger that names no next firing at all: the twenty-ninth of
+// February on a Sunday, 0 0 29 2 */7, falls on 2088-02-29 and next on
+// 2128-02-29, forty years on, beyond any search. The job fired in 2088
+// runs once, is logged idle once, is not due again, and with nothing due
+// ever the wait is a full stretch rather than nothing.
+func TestAJobWhoseTriggerNamesNoNextFiringIsLeftIdle(t *testing.T) {
+	c := &clock{t: time.Date(2088, time.February, 28, 23, 59, 0, 0, time.UTC)}
+	job := &counting{}
+	var log bytes.Buffer
+	s := &Scheduler{
+		Jobs: []Job{{Name: "leap sunday", Trigger: mustCron(t, "0 0 29 2 */7"), Run: job.run}},
+		Now:  c.now,
+		Log:  &log,
+		wake: 30 * time.Millisecond,
+	}
+	mustStart(t, s)
+	if next := s.tick(context.Background()); !next.Equal(time.Date(2088, time.February, 29, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("next due before the firing = %v, want 2088-02-29", next)
+	}
+
+	c.t = time.Date(2088, time.February, 29, 0, 0, 0, 0, time.UTC)
+	var next time.Time
+	for i := 0; i < 5; i++ {
+		next = s.tick(context.Background())
+		c.t = c.t.Add(time.Minute)
+	}
+	if job.runs != 1 {
+		t.Errorf("five ticks from 2088-02-29 ran the job %d times, want 1: nothing is due after it", job.runs)
+	}
+	if !next.IsZero() {
+		t.Errorf("next due = %v, want the zero time: nothing is due ever", next)
+	}
+	if n := strings.Count(log.String(), "idle"); n != 1 {
+		t.Errorf("the log says idle %d times, want once:\n%s", n, log.String())
+	}
+
+	began := time.Now()
+	if err := s.wait(context.Background(), next); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if slept := time.Since(began); slept < 30*time.Millisecond {
+		t.Errorf("with nothing due ever, wait returned after %v, want the full stretch of 30ms", slept)
+	}
+}

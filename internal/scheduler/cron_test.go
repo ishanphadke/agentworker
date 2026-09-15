@@ -464,3 +464,21 @@ func TestCronQuarterHoursAreFifteenMinutesApartAllYear(t *testing.T) {
 		})
 	}
 }
+
+// The twenty-ninth of February comes round after eight years when the
+// century year between is not a leap year: from 2096 the next is 2104.
+// A search of five years from the firing found nothing and answered the
+// zero time, which read as a date that never comes.
+func TestCronNextReachesTheLeapDayAfterACenturyYear(t *testing.T) {
+	c := mustCron(t, "0 0 29 2 *")
+	want := time.Date(2104, time.February, 29, 0, 0, 0, 0, time.UTC)
+	for _, from := range []time.Time{
+		time.Date(2096, time.February, 29, 0, 0, 0, 0, time.UTC),
+		time.Date(2096, time.March, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2100, time.March, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		if got := nextWithin(t, c, from); !got.Equal(want) {
+			t.Errorf("Next(%v) = %v, want %v", from, got, want)
+		}
+	}
+}
