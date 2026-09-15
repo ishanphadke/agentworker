@@ -34,8 +34,8 @@ import (
 
 // Backend is what the daemon serves: the CLI's own functions, each handed
 // in by cmd/agentworker over the stores the daemon holds open. Every
-// field is required; New refuses a Backend with one missing, since an
-// endpoint with nothing behind it would answer with a guess.
+// field but Events is required; New refuses a Backend with one missing,
+// since an endpoint with nothing behind it would answer with a guess.
 type Backend struct {
 	// Inbox is engine.Pending under the given definition, composed the
 	// way "agent list" composes it.
@@ -61,6 +61,24 @@ type Backend struct {
 	// Schedule is the machine's schedule as the scheduler read it, with
 	// the path it was read from.
 	Schedule func() (*scheduler.Config, string, error)
+
+	// Events subscribes to what a running thread is doing, and is the
+	// one field that may be nil: a daemon built without an event source
+	// refuses the stream endpoint rather than holding a connection open
+	// that will never carry anything. Every other endpoint answers out
+	// of a store or a command, and a missing one could be guessed at; a
+	// live stream cannot be.
+	//
+	// The channel carries the thread's events in the order they
+	// happened and is closed when the run ends. ctx is the request's,
+	// so the subscription ends when the client goes away, and a
+	// publisher must not block on a reader that has left.
+	//
+	// It is a subscription rather than a lookup because a thread that
+	// has not started yet is a thread worth subscribing to: POST /runs
+	// holds its connection for the whole run, so watching from the
+	// first token means subscribing before the run is asked for.
+	Events func(ctx context.Context, thread string) (<-chan Event, error)
 
 	// TokenPath is where the bearer token lives, named in a refusal so
 	// the person at the machine can find it. Empty leaves it out of the
@@ -247,6 +265,7 @@ func New(b Backend, token string) (http.Handler, error) {
 	h := &handler{b: b, token: []byte(token), mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /inbox", h.inbox)
 	h.mux.HandleFunc("GET /threads/{thread}/spans", h.spans)
+	h.mux.HandleFunc("GET /threads/{thread}/stream", h.stream)
 	h.mux.HandleFunc("POST /threads/{thread}/resume", h.resume)
 	h.mux.HandleFunc("POST /runs", h.run)
 	h.mux.HandleFunc("GET /validate", h.validate)
