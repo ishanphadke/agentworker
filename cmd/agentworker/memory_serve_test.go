@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -256,4 +258,102 @@ func TestMemoryServeRefusesAMissingNamedRulesFile(t *testing.T) {
 	if !strings.Contains(errs.String(), missing) {
 		t.Errorf("stderr does not name the missing rules file:\n%s", errs.String())
 	}
+}
+
+// startServeHolder re-execs this binary as a real "memory serve" holding
+// memDir's lock, and waits until it has taken the lock. It is a separate
+// process on purpose: the fast-fail is for a foreign holder, and an
+// in-process open would share this pid and fall to the ordinary backoff.
+// Its stdin is kept open so the server does not read EOF and exit, and it
+// is killed when the test ends.
+func startServeHolder(t *testing.T, memDir string) *exec.Cmd {
+	t.Helper()
+	home := t.TempDir()
+	errPath := filepath.Join(t.TempDir(), "holder.stderr")
+	errFile, err := os.Create(errPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], cliSubprocessArg, "memory", "serve", "--home", home, "--memory-dir", memDir)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = errFile
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stdin.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+		errFile.Close()
+	})
+
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		out, _ := os.ReadFile(errPath)
+		if strings.Contains(string(out), "serving memory store "+memDir) {
+			return cmd
+		}
+		if ended := cmd.ProcessState; ended != nil {
+			t.Fatalf("the holder exited before it took the lock:\n%s", out)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the holder did not take the lock in time:\n%s", out)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Both directions of 68c's acceptance, each across a real process
+// boundary against a live "memory serve" holding the store: an "agent
+// run" that finds the store locked, and a second "memory serve" that
+// does. Each fails fast, naming the holder by pid and command, rather
+// than backing off for the holder's whole lifetime and reporting Dolt's
+// generic message, which was 19.8s in one direction and 27.5s in the
+// other before the holder file existed.
+func TestOpeningAServedStoreFailsFastNamingTheHolder(t *testing.T) {
+	memDir := t.TempDir()
+	seedMemory(t, memDir, "notes")
+	holder := startServeHolder(t, memDir)
+	holderPID := fmt.Sprintf("pid %d", holder.Process.Pid)
+
+	t.Run("agent run finds it locked", func(t *testing.T) {
+		home := t.TempDir()
+		path := write(t, "shout.yaml", shoutDef)
+		start := time.Now()
+		code, stdout, stderr := runCLI(t, home,
+			"--memory-dir", memDir, "--memory-group", "notes",
+			"--allow", "uppercase", "--set", `parts=["x"]`, "--thread", "run-vs-serve", path)
+		elapsed := time.Since(start)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "opening the memory store") || !strings.Contains(stderr, "is held by") || !strings.Contains(stderr, holderPID) {
+			t.Errorf("stderr does not name the holder:\n%s", stderr)
+		}
+		if elapsed > 15*time.Second {
+			t.Errorf("agent run took %s to find the store locked, want fast", elapsed)
+		}
+	})
+
+	t.Run("memory serve finds it locked", func(t *testing.T) {
+		home := t.TempDir()
+		start := time.Now()
+		var out, errs bytes.Buffer
+		serverIn, clientOut := io.Pipe()
+		defer clientOut.Close()
+		code := serveMemory(context.Background(), memoryServeOptions{home: home, memoryDir: memDir}, serverIn, &out, &errs)
+		elapsed := time.Since(start)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1\nstderr:\n%s", code, errs.String())
+		}
+		if !strings.Contains(errs.String(), "opening the memory store") || !strings.Contains(errs.String(), "is held by") || !strings.Contains(errs.String(), holderPID) {
+			t.Errorf("stderr does not name the holder:\n%s", errs.String())
+		}
+		if elapsed > 15*time.Second {
+			t.Errorf("memory serve took %s to find the store locked, want fast", elapsed)
+		}
+	})
 }

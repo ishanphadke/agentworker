@@ -23,8 +23,19 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == mcptest.Arg {
 		mcptest.Main(os.Args[2:])
 	}
+	// A test that needs a real second process running this CLI (a
+	// "memory serve" that holds a store's lock while another process
+	// tries to open it) re-execs this binary with cliSubprocessArg and
+	// the CLI arguments after it, so the child is the CLI proper.
+	if len(os.Args) > 1 && os.Args[1] == cliSubprocessArg {
+		os.Exit(run(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	os.Exit(m.Run())
 }
+
+// cliSubprocessArg turns this test binary into the CLI when it leads the
+// arguments: the rest are run as "agentworker <args>".
+const cliSubprocessArg = "cli-subprocess"
 
 // writeFakeMCP puts an mcp.yaml in home naming this test binary as the one
 // server, the way an operator names a server on their machine.

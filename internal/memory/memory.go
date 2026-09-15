@@ -60,11 +60,15 @@ package memory
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -77,6 +81,23 @@ const DefaultBlockLimit = 2000
 
 // dbName is the single Dolt database a store manages inside its directory.
 const dbName = "memory"
+
+// holderName is the file a Store writes into its directory naming the
+// process that holds the directory's exclusive lock, so the next opener
+// can name the holder and fail fast instead of backing off for the whole
+// MaxElapsedTime when the lock is held by a live process for its
+// lifetime (a "memory serve", or a run mid-flight). It is advisory: the
+// Dolt lock is the real one, and a stale file is ignored.
+const holderName = ".holder"
+
+// holder is what holderName records: the pid and command line of the
+// process that took the lock. The command names the holder to a person
+// (a "memory serve" versus an "agent run"); the pid says whether it is
+// still alive.
+type holder struct {
+	PID     int    `json:"pid"`
+	Command string `json:"command"`
+}
 
 // Options configure a Store. The zero value is usable.
 type Options struct {
@@ -104,6 +125,12 @@ type Store struct {
 	sem  chan struct{}
 	db   *sql.DB
 	opts Options
+
+	// holderPath is <dir>/.holder, the advisory file this handle wrote
+	// when it took the lock and removes when it closes. Empty when the
+	// file could not be written, so Close does not remove one it did not
+	// place.
+	holderPath string
 }
 
 // Open opens or creates the memory store in dir. If another handle still
@@ -125,6 +152,19 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolving %s: %w", dir, err)
 	}
+	holderPath := filepath.Join(abs, holderName)
+
+	// A live holder is named before the driver's backoff runs, not after,
+	// which is the whole point: the backoff exists for a previous handle
+	// mid-close, seconds at most, and a store held for a process's
+	// lifetime would otherwise be waited on for the full MaxElapsedTime
+	// only to fail with Dolt's generic message. When no holder file
+	// exists, or it names a dead process or this same one, nothing here
+	// changes and the open proceeds exactly as before.
+	if h, ok := readHolder(holderPath); ok && h.PID != os.Getpid() && processAlive(h.PID) {
+		return nil, fmt.Errorf("memory store %s is held by %s (pid %d), which keeps the directory's lock for its lifetime, so this process cannot open it: stop that process or point at another store; if it has already crashed, remove %s", abs, h.Command, h.PID, holderPath)
+	}
+
 	dsn := fmt.Sprintf("file://%s?commitname=%s&commitemail=%s",
 		abs, url.QueryEscape(opts.CommitName), url.QueryEscape(opts.CommitEmail))
 	cfg, err := embedded.ParseDSN(dsn)
@@ -150,7 +190,55 @@ func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// The lock is held now, so name this handle as the holder for the
+	// next opener. It is written after init rather than before the open,
+	// so it appears only once there is a lock to describe, and a failure
+	// to write it is not a failure to open: the file only makes the next
+	// opener's error faster and clearer, and its absence falls back to
+	// the backoff that was there before.
+	if err := writeHolder(holderPath); err == nil {
+		s.holderPath = holderPath
+	}
 	return s, nil
+}
+
+// writeHolder records this process as the directory's lock holder.
+func writeHolder(path string) error {
+	data, err := json.Marshal(holder{PID: os.Getpid(), Command: strings.Join(os.Args, " ")})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o600)
+}
+
+// readHolder reads the holder file, reporting false when it is absent or
+// unreadable. A malformed file, which a crash mid-write can leave, reads
+// as no holder rather than as an error: the Dolt lock is the real
+// authority, and this file only decides how quickly a doomed open gives
+// up.
+func readHolder(path string) (holder, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return holder{}, false
+	}
+	var h holder
+	if err := json.Unmarshal(data, &h); err != nil || h.PID <= 0 {
+		return holder{}, false
+	}
+	return h, true
+}
+
+// processAlive reports whether pid names a process this machine still
+// runs. Signal 0 delivers nothing but performs the existence and
+// permission checks: nil means alive, EPERM means alive but owned by
+// another user, and anything else (ESRCH) means gone.
+func processAlive(pid int) bool {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	err = p.Signal(syscall.Signal(0))
+	return err == nil || errors.Is(err, syscall.EPERM)
 }
 
 // init creates the database and schema if missing and commits them on the
@@ -206,6 +294,14 @@ func (s *Store) init(ctx context.Context) error {
 func (s *Store) Close() error {
 	s.sem <- struct{}{}
 	defer func() { <-s.sem }()
+	// The holder file is removed before the lock frees, so a fast opener
+	// that beats the OS to the freed lock does not read a stale file and
+	// name a process that has just let go. A remove that fails leaves an
+	// advisory file whose pid is about to die, which the next opener
+	// treats as stale anyway.
+	if s.holderPath != "" {
+		os.Remove(s.holderPath)
+	}
 	return s.db.Close()
 }
 
