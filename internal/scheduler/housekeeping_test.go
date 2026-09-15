@@ -345,3 +345,23 @@ func TestHousekeepingJob(t *testing.T) {
 		t.Errorf("Job = %+v", j)
 	}
 }
+
+// The lifetime's boundary: a failure exactly CheckpointTTL old has
+// reached the age at which looking is over and goes, and one a second
+// younger stays. ExpireFailures and this package both say "or older",
+// and this holds them to it.
+func TestHousekeepingExpiresAFailureExactlyAtItsLifetime(t *testing.T) {
+	cp := engine.NewMemoryCheckpointer()
+	now := time.Now()
+	save(t, cp, &engine.Checkpoint{ThreadID: "at-the-lifetime", Status: engine.StatusFailed}, now.Add(-engine.DefaultFailureExpiry))
+	save(t, cp, &engine.Checkpoint{ThreadID: "a-second-inside", Status: engine.StatusFailed}, now.Add(-engine.DefaultFailureExpiry+time.Second))
+
+	h := &Housekeeping{Checkpoints: cp, CheckpointTTL: engine.DefaultFailureExpiry, Now: func() time.Time { return now }}
+	if err := h.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	threads, _ := cp.Threads(context.Background())
+	if strings.Join(threads, ",") != "a-second-inside" {
+		t.Errorf("threads after the sweep = %v, want only the failure exactly at its lifetime gone", threads)
+	}
+}

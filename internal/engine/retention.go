@@ -257,7 +257,7 @@ func ExpireApprovals(ctx context.Context, cp Checkpointer, g *Graph, now time.Ti
 }
 
 // ExpireFailures sweeps the threads whose runs failed and deletes every
-// checkpoint of the ones that have sat for longer than ttl, returning the
+// checkpoint of the ones that have sat for ttl or longer, returning the
 // thread ids it emptied.
 //
 // Failure is what keeps a run's checkpoints (see Retain), because failure

@@ -398,3 +398,60 @@ func TestAStopDuringAJobStartsNoMoreJobs(t *testing.T) {
 		t.Errorf("the log does not say why the second job was not started:\n%s", log.String())
 	}
 }
+
+// A job that outruns its interval is not owed the firings its own run
+// covered, and is due again the moment it finishes: the next due time is
+// counted from the firing, before the run, not from when the run
+// returned. An hourly job whose run takes ninety minutes has its next
+// firing half an hour in the past when it returns, so the next tick runs
+// it again, once, and the firing after that is an hour from then.
+func TestAJobThatOutrunsItsIntervalIsDueAgainWhenItFinishes(t *testing.T) {
+	c := &clock{t: at(9, 0)}
+	runs := 0
+	s := &Scheduler{
+		Jobs: []Job{{Name: "hourly", Trigger: Interval{Every: time.Hour}, Run: func(context.Context) error {
+			runs++
+			c.t = c.t.Add(90 * time.Minute)
+			return nil
+		}}},
+		Now: c.now,
+	}
+	mustStart(t, s)
+
+	next := s.tick(context.Background())
+	if runs != 1 {
+		t.Fatalf("the first tick ran the job %d times, want 1", runs)
+	}
+	if want := at(10, 0); !next.Equal(want) {
+		t.Errorf("next due after a run from 09:00 to 10:30 = %v, want %v, an hour after the firing", next, want)
+	}
+
+	next = s.tick(context.Background())
+	if runs != 2 {
+		t.Errorf("the tick at 10:30 ran the job %d times in all, want 2: it was due again at 10:00", runs)
+	}
+	if want := at(11, 30); !next.Equal(want) {
+		t.Errorf("next due after the second run = %v, want %v", next, want)
+	}
+}
+
+// A firing is written to the state file before the job runs, so a run
+// that takes the process down is not fired again on every restart. The
+// job reads the file from inside its run and finds itself already there.
+func TestAFiringIsRememberedBeforeTheJobRuns(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	var seen map[string]time.Time
+	s := &Scheduler{
+		Jobs: []Job{{Name: "crasher", Trigger: Interval{Every: time.Hour}, Run: func(context.Context) error {
+			seen = readState(t, state)
+			return nil
+		}}},
+		StatePath: state,
+		Now:       (&clock{t: at(9, 0)}).now,
+	}
+	mustStart(t, s)
+	s.tick(context.Background())
+	if !seen["crasher"].Equal(at(9, 0)) {
+		t.Errorf("from inside its run the job found the state file holding %v, want its own firing at %v already written", seen, at(9, 0))
+	}
+}

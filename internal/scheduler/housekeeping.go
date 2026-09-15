@@ -40,13 +40,13 @@ type SpanStore interface {
 // its files' contents and a stale graph would leave the edited one's new
 // threads unswept without a word.
 //
-// Then engine.ExpireFailures deletes the checkpoints of failed runs older
-// than CheckpointTTL. A thread abandoned this pass is stamped with this
-// pass's time, so it cannot be past its lifetime yet whichever order the
-// two ran in; expiry comes second because it is the sweep that cannot be
-// taken back. Then the span store expires spans older than SpanTTL. Each
-// of those is skipped when its lifetime is zero, which is how a lifetime
-// says never.
+// Then engine.ExpireFailures deletes the checkpoints of failed runs
+// CheckpointTTL old or older. A thread abandoned this pass is stamped
+// with this pass's time, so it cannot be past its lifetime yet whichever
+// order the two ran in; expiry comes second because it is the sweep that
+// cannot be taken back. Then the span store expires spans older than
+// SpanTTL. Each of those is skipped when its lifetime is zero, which is
+// how a lifetime says never.
 //
 // A sweep that fails is reported and the rest still run, since each is
 // worth doing on its own, and the run reports all of them together at
