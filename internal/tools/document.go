@@ -280,6 +280,16 @@ func documentCanonical(root, rel string) (string, bool) {
 // or normalization, or something neither, all come out right without
 // this package holding an opinion about which.
 //
+// Identity is also what couples this to checkNoHardLink. Every name of
+// a hard link shares one identity, so when want is a recased spelling of
+// one link, the entry found here can be a sibling under the same inode:
+// asked for "TWIN.MD", this can answer "contract.md", and the surface
+// then names a file the caller never mentioned. That is harmless today
+// only because checkNoHardLink refuses any file with more than one name
+// before its bytes are read. Relaxing that refusal reopens this, so it
+// cannot be relaxed without this lookup first learning to prefer the
+// entry whose name folds to want (agentworker-g42).
+//
 // It costs one listing of the containing directory per path component,
 // paid on every dispatch, because the string a rule is matched against
 // has to be the resolved name rather than the asked-for one. A document
@@ -383,22 +393,33 @@ func readDocument(root, path string) (string, error) {
 	if err := checkDocumentType(rel); err != nil {
 		return "", err
 	}
+	return readApproved(dir, rel, info)
+}
 
+// readApproved opens rel under dir and returns its text, refusing unless
+// the file it opens is the one approved describes. The checks in
+// readDocument ran against a name, and this runs against the file that
+// name opened. Anything that came between the two is a different file
+// from the one the mode and link checks passed, so its bytes are not the
+// bytes anything approved.
+//
+// It is its own function so the guard can be driven without a race: a
+// test hands it an approved describing some other file, which is what a
+// swap between the check and the open looks like from here, and the
+// refusal has to follow every time rather than on whichever iteration of
+// a loop happened to lose (agentworker-g42).
+func readApproved(dir *os.Root, rel string, approved fs.FileInfo) (string, error) {
 	f, err := dir.Open(rel)
 	if err != nil {
 		return "", fmt.Errorf("document_extract cannot open %s: %w", rel, documentCause(err))
 	}
 	defer f.Close()
 
-	// The checks above ran against a name, and this ran against the file
-	// they opened. Anything that came between the two is a different file
-	// from the one the mode and link checks passed, so its bytes are not
-	// the bytes anything approved.
 	opened, err := f.Stat()
 	if err != nil {
 		return "", fmt.Errorf("document_extract cannot read %s: %w", rel, documentCause(err))
 	}
-	if !os.SameFile(info, opened) {
+	if !os.SameFile(approved, opened) {
 		return "", fmt.Errorf("document_extract refuses %s: the file it names changed between the check and the open, so what came back would not be what was approved", rel)
 	}
 

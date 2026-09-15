@@ -887,3 +887,50 @@ func TestDocumentExtractRefusalsNameTheStoredSpelling(t *testing.T) {
 		t.Errorf("error is %q, and it repeats the caller's spelling %q", err, asked)
 	}
 }
+
+// The check-to-open guard compares the file the checks passed with the
+// file the open returned, so a swap between the two is refused rather
+// than read under the approved name. The swap is made deterministic
+// here: the approved FileInfo is taken, another file is renamed over the
+// name, and readApproved is handed both. That is exactly what the guard
+// sees when a swap lands in the window, without a loop that has to lose
+// the race to prove anything (agentworker-g42).
+func TestDocumentExtractRefusesAFileSwappedBetweenTheCheckAndTheOpen(t *testing.T) {
+	root, _ := documentRoot(t)
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatalf("OpenRoot: %v", err)
+	}
+	defer dir.Close()
+
+	approved, err := dir.Lstat("contract.md")
+	if err != nil {
+		t.Fatalf("Lstat: %v", err)
+	}
+	writeDoc(t, filepath.Join(root, "other.md"), "the other one\n")
+	if err := os.Rename(filepath.Join(root, "other.md"), filepath.Join(root, "contract.md")); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+
+	text, err := readApproved(dir, "contract.md", approved)
+	if err == nil {
+		t.Fatalf("readApproved read %q from a file swapped in after the check, want a refusal", text)
+	}
+	if !strings.Contains(err.Error(), "changed between the check and the open") {
+		t.Errorf("error is %q, want one saying the file changed between the check and the open", err)
+	}
+
+	// The guard refuses the swap, not the file: checked again as it now
+	// stands, the same name reads.
+	current, err := dir.Lstat("contract.md")
+	if err != nil {
+		t.Fatalf("Lstat after the swap: %v", err)
+	}
+	text, err = readApproved(dir, "contract.md", current)
+	if err != nil {
+		t.Fatalf("readApproved with the current file's own info: %v", err)
+	}
+	if !strings.Contains(text, "the other one") {
+		t.Errorf("readApproved = %q, want the file now under the name", text)
+	}
+}
