@@ -30,6 +30,11 @@ const HousekeepingJob = "housekeeping"
 type Config struct {
 	Schedules []Schedule
 
+	// Dreaming is the built-in memory consolidation job, or nil when the
+	// file has no dreaming block, which is a machine that consolidates
+	// nothing.
+	Dreaming *Dreaming
+
 	// CheckpointTTL is how long a failed run's checkpoints are kept
 	// before housekeeping deletes them (see engine.ExpireFailures), and
 	// zero keeps them forever. It defaults to engine.DefaultFailureExpiry.
@@ -76,6 +81,7 @@ type RunOptions struct {
 // stand for, in the file's own spelling.
 type scheduleFile struct {
 	Housekeeping housekeepingYAML `yaml:"housekeeping"`
+	Dreaming     *dreamingYAML    `yaml:"dreaming"`
 	Schedules    []scheduleYAML   `yaml:"schedules"`
 }
 
@@ -89,6 +95,19 @@ type scheduleYAML struct {
 	Cron        string `yaml:"cron"`
 	Every       string `yaml:"every"`
 	Definition  string `yaml:"definition"`
+	ModelURL    string `yaml:"model_url"`
+	MemoryDir   string `yaml:"memory_dir"`
+	MemoryGroup string `yaml:"memory_group"`
+	Permissions string `yaml:"permissions"`
+	Models      string `yaml:"models"`
+}
+
+// dreamingYAML is the dreaming block on the wire: a schedule's keys less
+// the name, which is the built-in job's, and the definition, which is
+// the pass the build ships.
+type dreamingYAML struct {
+	Cron        string `yaml:"cron"`
+	Every       string `yaml:"every"`
 	ModelURL    string `yaml:"model_url"`
 	MemoryDir   string `yaml:"memory_dir"`
 	MemoryGroup string `yaml:"memory_group"`
@@ -132,6 +151,11 @@ func Parse(data []byte, base string) (*Config, error) {
 	if cfg.SpanTTL, err = parseLifetime(f.Housekeeping.SpanTTL, 0); err != nil {
 		return nil, fmt.Errorf("housekeeping span_ttl: %w", err)
 	}
+	if f.Dreaming != nil {
+		if cfg.Dreaming, err = parseDreaming(*f.Dreaming); err != nil {
+			return nil, fmt.Errorf("dreaming: %w", err)
+		}
+	}
 
 	names := make(map[string]bool, len(f.Schedules))
 	for i, w := range f.Schedules {
@@ -157,33 +181,17 @@ func parseSchedule(w scheduleYAML, base string) (Schedule, error) {
 		return Schedule{}, errors.New("has no name, and the name is how its firings are remembered and reported")
 	case w.Name == HousekeepingJob:
 		return Schedule{}, fmt.Errorf("%q is the built-in housekeeping job's name", w.Name)
+	case w.Name == DreamingJob:
+		return Schedule{}, fmt.Errorf("%q is the built-in dreaming job's name", w.Name)
 	case w.Definition == "":
 		return Schedule{}, errors.New("has no definition to run")
 	case (w.MemoryDir == "") != (w.MemoryGroup == ""):
 		return Schedule{}, errors.New("memory_dir and memory_group configure memory together: give both or neither")
 	}
 
-	var trigger Trigger
-	switch {
-	case w.Cron != "" && w.Every != "":
-		return Schedule{}, errors.New("has both cron and every, and a job fires on one or the other")
-	case w.Cron == "" && w.Every == "":
-		return Schedule{}, errors.New("has neither cron nor every, so nothing says when it runs")
-	case w.Every != "":
-		d, err := parseDuration(w.Every)
-		if err != nil {
-			return Schedule{}, fmt.Errorf("every: %w", err)
-		}
-		trigger = Interval{Every: d}
-	default:
-		c, err := ParseCron(w.Cron)
-		if err != nil {
-			return Schedule{}, err
-		}
-		if c.Next(time.Now()).IsZero() {
-			return Schedule{}, fmt.Errorf("cron %q names a date that never comes", w.Cron)
-		}
-		trigger = c
+	trigger, err := parseTrigger(w.Cron, w.Every)
+	if err != nil {
+		return Schedule{}, err
 	}
 
 	def := w.Definition
@@ -195,6 +203,55 @@ func parseSchedule(w scheduleYAML, base string) (Schedule, error) {
 		Name:       w.Name,
 		Trigger:    trigger,
 		Definition: def,
+		Options: RunOptions{
+			ModelURL:    w.ModelURL,
+			MemoryDir:   w.MemoryDir,
+			MemoryGroup: w.MemoryGroup,
+			Rules:       w.Permissions,
+			Models:      w.Models,
+		},
+	}, nil
+}
+
+// parseTrigger reads a job's trigger from the two keys that can name one,
+// of which exactly one may.
+func parseTrigger(cron, every string) (Trigger, error) {
+	switch {
+	case cron != "" && every != "":
+		return nil, errors.New("has both cron and every, and a job fires on one or the other")
+	case cron == "" && every == "":
+		return nil, errors.New("has neither cron nor every, so nothing says when it runs")
+	case every != "":
+		d, err := parseDuration(every)
+		if err != nil {
+			return nil, fmt.Errorf("every: %w", err)
+		}
+		return Interval{Every: d}, nil
+	}
+	c, err := ParseCron(cron)
+	if err != nil {
+		return nil, err
+	}
+	if c.Next(time.Now()).IsZero() {
+		return nil, fmt.Errorf("cron %q names a date that never comes", cron)
+	}
+	return c, nil
+}
+
+// parseDreaming reads the dreaming block. The memory pair is required
+// rather than paired, as a schedule's is, because a dream with no group
+// has nothing to consolidate: a block that names no store is refused
+// here rather than left to fire and fail every night.
+func parseDreaming(w dreamingYAML) (*Dreaming, error) {
+	if w.MemoryDir == "" || w.MemoryGroup == "" {
+		return nil, errors.New("needs memory_dir and memory_group, which name the group the pass consolidates")
+	}
+	trigger, err := parseTrigger(w.Cron, w.Every)
+	if err != nil {
+		return nil, err
+	}
+	return &Dreaming{
+		Trigger: trigger,
 		Options: RunOptions{
 			ModelURL:    w.ModelURL,
 			MemoryDir:   w.MemoryDir,

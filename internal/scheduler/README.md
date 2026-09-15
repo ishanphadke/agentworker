@@ -19,7 +19,7 @@ The bounded v1 agentworker-4c9 scoped for branch claude-one-shot. `agentworker s
 - **Last firing**: remembered in `schedule-state.json` under the home rather than in the shared SQLite database, the persistence the scoped design allows. A job is recorded the moment it starts, so a run that took the process down is not fired again on every restart.
 - **Misfire**: one policy, run once now if overdue. A job due every hour whose machine slept for five runs once when it wakes. A job due at seven that was missed runs when the scheduler next starts and then at seven tomorrow. A cron job that has never fired waits for its next moment, since nothing was missed before it existed. A wake is noticed within a minute: the scheduler sleeps in stretches no longer than that and reads the clock after each, since a timer armed for the whole gap does not run while the machine sleeps. Per-job catch-up or skip is not a setting yet.
 - **Housekeeping**: `engine.ExpireApprovals` and `engine.Retain` under each scheduled definition, graph-aware by fingerprint, then `engine.ExpireFailures` at `checkpoint_ttl`, which is not: it empties every failed thread in the store that old, whichever graph ran it and whether or not this machine schedules that graph, and without reading the graph's `on_failure` policy, so `keep_all` keeps a failure until `checkpoint_ttl` and only `never` keeps one for good. Then the span store's `Expire` at `span_ttl`. Hourly, and first in line: due at once on a first start, so nothing runs before the store has been swept, and ahead of a schedule due at the same moment. Not ahead of every schedule: on a restart it is due an hour after its last remembered pass, and a schedule overdue in the meantime runs without waiting for it.
-- **Memory consolidation**: not triggered yet (agentworker-vlk).
+- **Memory consolidation**: the `dreaming` block below, run last in line as one more built-in job.
 
 ## schedule.yaml
 
@@ -45,3 +45,19 @@ schedules:
 `name` is how a job's firings are remembered and reported, and `housekeeping` is reserved for the built-in job. Exactly one of `cron` and `every`. Durations are a positive number followed by `s`, `m`, `h` or `d`, the grammar a human node's `expires` takes in a definition. The five runtime keys are `agent run`'s flags, and one left out is that flag unset, as a command line that did not pass it would leave it. `memory_dir` and `memory_group` go together. Everything the file gets wrong is refused when the scheduler starts, not when the job is due, including a definition that does not load and a `permissions`, `models` or `memory_dir` path that is not there.
 
 A relative `definition` is resolved against the schedule file, so the file means the same thing wherever the daemon is started from. A relative `permissions`, `models` or `memory_dir` is not: each is read the way `agent run` reads the flag, relative to the working directory `schedule run` was started in, and a refusal of one that is not there names that directory. Name those three absolutely unless the daemon's working directory is what is meant.
+
+## dreaming
+
+```yaml
+dreaming:
+  cron: "0 3 * * *"   # or every: 1d
+  model_url: http://127.0.0.1:11434/v1
+  memory_dir: /var/lib/agentworker/memory
+  memory_group: notes
+  permissions: /etc/agentworker/permissions.yaml
+  models: /etc/agentworker/models.yaml
+```
+
+The sleep-time memory consolidation pass (internal/memory/README.md's dreaming pass, agentworker-vlk) as the scheduler triggers it. The block is a schedule less its name, which is the built-in job's, `dreaming`, reserved beside `housekeeping`, and its definition, which is the pass this build ships: the same trigger keys and the same five runtime keys, carried to the run in the same `RunOptions` every schedule's are, so a dream is invoked exactly as a scheduled definition is and its invocation is recorded beside its thread in the same shape. `memory_dir` and `memory_group` are required, since together they name the group the pass consolidates, and a block that names no store is refused when the file is read rather than left to fire and fail every night. A `memory_dir` that is not there is refused when the scheduler starts, as a schedule's is. The other three default as they do for any run, and the pass drafts with the `smart` alias, which `models` says the meaning of. No block is no job, which is every `schedule.yaml` written before the block existed.
+
+The job runs last in line, after every schedule due at the same moment, so a dream consolidates what those runs left rather than running ahead of them, and on a first start an `every` block is due at once. Each firing is one run of the pass through the same function `schedule run` runs a definition with: a fresh `dreaming-` thread, the group's bundled own-group rules layered under the machine's `permissions`, every tool call spanned, the run branch merged into the group on success and discarded on failure. A parked dream is the job done and waiting, reported with the `agent resume` line that answers it. A dream that fails, or whose merge conflicts with what the group accumulated meanwhile, is the job failing, reported with the exit code, and the scheduler goes on. A bare `deny` of one of the three memory tools refuses the pass before the model is called, since the loop cannot call what it is never shown, and the refusal names the scoped form that keeps the tool and gates the calls.
