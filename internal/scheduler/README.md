@@ -10,3 +10,36 @@ What lives here:
 - **Job runs are agent runs**: a scheduled execution goes through the same engine, permissions, and tracing as an interactive one. If it hits an `ask` verdict, it parks durably until the human approves from the dashboard.
 
 The scheduler is also the heartbeat for internal work: it triggers sleep-time memory consolidation (internal/memory) during idle windows.
+
+## What this version implements
+
+The bounded v1 agentworker-4c9 scoped for branch claude-one-shot. `agentworker schedule run` is the process: it reads `schedule.yaml` beside `models.yaml` under the home directory, runs the engine's housekeeping as the first job, and then each schedule when it is due, each as an `agent run` of the definition through the same function the CLI uses. One process holds the memory store's lock, and this is that process, so jobs run one at a time.
+
+- **Triggers**: a five-field cron expression (`cron`) or a fixed interval (`every`). One-shot dates are not read yet.
+- **Last firing**: remembered in `schedule-state.json` under the home rather than in the shared SQLite database, the persistence the scoped design allows. A job is recorded the moment it starts, so a run that took the process down is not fired again on every restart.
+- **Misfire**: one policy, run once now if overdue. A job due every hour whose machine slept for five runs once when it wakes. A job due at seven that was missed runs when the scheduler next starts and then at seven tomorrow. A cron job that has never fired waits for its next moment, since nothing was missed before it existed. Per-job catch-up or skip is not a setting yet.
+- **Housekeeping**: `engine.ExpireApprovals` and `engine.Retain` under each scheduled definition, graph-aware by fingerprint, then `engine.ExpireFailures` at `checkpoint_ttl`, then the span store's `Expire` at `span_ttl`. Hourly, before any schedule.
+- **Memory consolidation**: not triggered yet (agentworker-vlk).
+
+## schedule.yaml
+
+```yaml
+housekeeping:
+  checkpoint_ttl: 7d    # a failed run's checkpoints; the default. never keeps them
+  span_ttl: never       # spans; the default, since nothing rolls them up yet
+
+schedules:
+  - name: digest
+    cron: "0 7 * * *"   # minute hour day-of-month month day-of-week
+    definition: agents/digest.yaml   # relative to this file
+    model_url: http://127.0.0.1:11434/v1
+    memory_dir: /var/lib/agentworker/memory
+    memory_group: notes
+    permissions: /etc/agentworker/permissions.yaml
+    models: /etc/agentworker/models.yaml
+  - name: tidy
+    every: 90m
+    definition: /srv/agents/tidy.yaml
+```
+
+`name` is how a job's firings are remembered and reported, and `housekeeping` is reserved for the built-in job. Exactly one of `cron` and `every`. Durations are a positive number followed by `s`, `m`, `h` or `d`, the grammar a human node's `expires` takes in a definition. The five runtime keys are `agent run`'s flags, and one left out is that flag unset, as a command line that did not pass it would leave it. `memory_dir` and `memory_group` go together. Everything the file gets wrong is refused when the scheduler starts, not when the job is due.

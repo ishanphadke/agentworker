@@ -1,0 +1,364 @@
+package scheduler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// clock is a settable time the scheduler reads instead of the wall.
+type clock struct{ t time.Time }
+
+func (c *clock) now() time.Time { return c.t }
+
+// counting is a job body that counts how often it ran.
+type counting struct{ runs int }
+
+func (c *counting) run(context.Context) error {
+	c.runs++
+	return nil
+}
+
+func mustCron(t *testing.T, expr string) Cron {
+	t.Helper()
+	c, err := ParseCron(expr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func mustStart(t *testing.T, s *Scheduler) {
+	t.Helper()
+	if err := s.start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+}
+
+// writeState seeds the file a previous process would have left, so a
+// restart can be tested without one.
+func writeState(t *testing.T, path string, runs map[string]time.Time) {
+	t.Helper()
+	data, err := json.Marshal(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readState(t *testing.T, path string) map[string]time.Time {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading state: %v", err)
+	}
+	var runs map[string]time.Time
+	if err := json.Unmarshal(data, &runs); err != nil {
+		t.Fatalf("state does not parse: %v", err)
+	}
+	return runs
+}
+
+// The acceptance: a due job runs once. An interval job with no history is
+// due at once and runs on the first tick, and does not run again until
+// its interval has passed, however many ticks land in between.
+func TestADueJobRunsOnce(t *testing.T) {
+	c := &clock{t: at(9, 0)}
+	job := &counting{}
+	s := &Scheduler{
+		Jobs: []Job{{Name: "hourly", Trigger: Interval{Every: time.Hour}, Run: job.run}},
+		Now:  c.now,
+	}
+	mustStart(t, s)
+
+	next := s.tick(context.Background())
+	if job.runs != 1 {
+		t.Fatalf("after the first tick the job ran %d times, want 1", job.runs)
+	}
+	if want := at(10, 0); !next.Equal(want) {
+		t.Errorf("next due = %v, want %v", next, want)
+	}
+
+	// The same instant, and then one minute short of due.
+	s.tick(context.Background())
+	c.t = at(9, 59)
+	s.tick(context.Background())
+	if job.runs != 1 {
+		t.Errorf("ticks before the interval passed ran the job %d times, want still 1", job.runs)
+	}
+
+	c.t = at(10, 0)
+	s.tick(context.Background())
+	if job.runs != 2 {
+		t.Errorf("the tick at the interval ran the job %d times in all, want 2", job.runs)
+	}
+}
+
+// The acceptance: an overdue job at startup runs once now. A job due every
+// hour that last ran five hours ago runs once when the scheduler starts,
+// not five times, and its next firing is an hour from now rather than four
+// hours ago.
+func TestAnOverdueIntervalJobRunsOnceAtStartup(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	writeState(t, state, map[string]time.Time{"hourly": at(4, 0)})
+
+	c := &clock{t: at(9, 0)}
+	job := &counting{}
+	var log bytes.Buffer
+	s := &Scheduler{
+		Jobs:      []Job{{Name: "hourly", Trigger: Interval{Every: time.Hour}, Run: job.run}},
+		StatePath: state,
+		Now:       c.now,
+		Log:       &log,
+	}
+	mustStart(t, s)
+	if !strings.Contains(log.String(), "runs once now") {
+		t.Errorf("start did not say the job is overdue:\n%s", log.String())
+	}
+
+	next := s.tick(context.Background())
+	if job.runs != 1 {
+		t.Fatalf("the overdue job ran %d times at startup, want exactly 1", job.runs)
+	}
+	if want := at(10, 0); !next.Equal(want) {
+		t.Errorf("next due = %v, want an hour from now %v, not a catch-up of the firings missed", next, want)
+	}
+
+	c.t = at(9, 30)
+	s.tick(context.Background())
+	if job.runs != 1 {
+		t.Errorf("a tick half an hour later ran the job %d times in all, want still 1", job.runs)
+	}
+}
+
+// The same for a cron job: missed at seven this morning, it runs once when
+// the scheduler starts at nine and then at seven tomorrow.
+func TestAnOverdueCronJobRunsOnceAtStartup(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	writeState(t, state, map[string]time.Time{"morning": at(7, 0).AddDate(0, 0, -1)})
+
+	c := &clock{t: at(9, 0)}
+	job := &counting{}
+	s := &Scheduler{
+		Jobs:      []Job{{Name: "morning", Trigger: mustCron(t, "0 7 * * *"), Run: job.run}},
+		StatePath: state,
+		Now:       c.now,
+	}
+	mustStart(t, s)
+
+	next := s.tick(context.Background())
+	if job.runs != 1 {
+		t.Fatalf("the overdue job ran %d times at startup, want 1", job.runs)
+	}
+	if want := at(7, 0).AddDate(0, 0, 1); !next.Equal(want) {
+		t.Errorf("next due = %v, want seven tomorrow %v", next, want)
+	}
+}
+
+// A cron job that has never fired is not overdue: nothing was missed
+// before it existed, so it waits for the next moment its expression names.
+func TestACronJobWithNoHistoryWaitsForItsNextMoment(t *testing.T) {
+	c := &clock{t: at(9, 0)}
+	job := &counting{}
+	s := &Scheduler{
+		Jobs: []Job{{Name: "morning", Trigger: mustCron(t, "0 7 * * *"), Run: job.run}},
+		Now:  c.now,
+	}
+	mustStart(t, s)
+
+	next := s.tick(context.Background())
+	if job.runs != 0 {
+		t.Errorf("a cron job with no history ran %d times at startup, want 0", job.runs)
+	}
+	if want := at(7, 0).AddDate(0, 0, 1); !next.Equal(want) {
+		t.Errorf("next due = %v, want %v", next, want)
+	}
+
+	c.t = at(7, 0).AddDate(0, 0, 1)
+	s.tick(context.Background())
+	if job.runs != 1 {
+		t.Errorf("the tick at seven ran the job %d times, want 1", job.runs)
+	}
+}
+
+// Firings are written the moment a job starts, and a fresh scheduler over
+// the same file counts from them rather than from its own start. The file
+// holds only the jobs in hand, so one dropped from the schedule is dropped
+// from the file on the next write.
+func TestFiringsAreRememberedAcrossRestarts(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	c := &clock{t: at(9, 0)}
+	first := &counting{}
+	old := &counting{}
+	s := &Scheduler{
+		Jobs: []Job{
+			{Name: "hourly", Trigger: Interval{Every: time.Hour}, Run: first.run},
+			{Name: "old", Trigger: Interval{Every: time.Hour}, Run: old.run},
+		},
+		StatePath: state,
+		Now:       c.now,
+	}
+	mustStart(t, s)
+	s.tick(context.Background())
+	if got := readState(t, state); !got["hourly"].Equal(at(9, 0)) || !got["old"].Equal(at(9, 0)) {
+		t.Fatalf("state after the first tick = %v, want both jobs fired at 09:00", got)
+	}
+
+	// Restart at half past, without the second job.
+	c.t = at(9, 30)
+	second := &counting{}
+	s2 := &Scheduler{
+		Jobs:      []Job{{Name: "hourly", Trigger: Interval{Every: time.Hour}, Run: second.run}},
+		StatePath: state,
+		Now:       c.now,
+	}
+	mustStart(t, s2)
+	next := s2.tick(context.Background())
+	if second.runs != 0 {
+		t.Errorf("a restart half an hour after a firing ran the job %d times, want 0: the firing was remembered", second.runs)
+	}
+	if want := at(10, 0); !next.Equal(want) {
+		t.Errorf("next due = %v, want %v counted from the remembered firing", next, want)
+	}
+
+	c.t = at(10, 0)
+	s2.tick(context.Background())
+	if second.runs != 1 {
+		t.Fatalf("the tick at ten ran the job %d times, want 1", second.runs)
+	}
+	got := readState(t, state)
+	if _, lingers := got["old"]; lingers {
+		t.Errorf("state = %v, want the job no longer scheduled dropped from it", got)
+	}
+}
+
+// Jobs due together run in the order they were given, and one failing
+// neither stops the next nor the scheduler: the failure is logged, the
+// job's next firing stands, and the rest of the tick goes on.
+func TestJobsRunInOrderAndAFailureStopsNothing(t *testing.T) {
+	c := &clock{t: at(9, 0)}
+	var order []string
+	var log bytes.Buffer
+	s := &Scheduler{
+		Jobs: []Job{
+			{Name: "first", Trigger: Interval{Every: time.Hour}, Run: func(context.Context) error {
+				order = append(order, "first")
+				return errors.New("boom")
+			}},
+			{Name: "second", Trigger: Interval{Every: time.Hour}, Run: func(context.Context) error {
+				order = append(order, "second")
+				return nil
+			}},
+		},
+		Now: c.now,
+		Log: &log,
+	}
+	mustStart(t, s)
+	next := s.tick(context.Background())
+
+	if strings.Join(order, ",") != "first,second" {
+		t.Errorf("jobs ran as %v, want first then second", order)
+	}
+	if !strings.Contains(log.String(), "job first: failed: boom") {
+		t.Errorf("the failure is not in the log:\n%s", log.String())
+	}
+	if want := at(10, 0); !next.Equal(want) {
+		t.Errorf("next due = %v, want %v: a failed job is not retried early", next, want)
+	}
+}
+
+// Run is the loop: it ticks, sleeps until the next firing, and returns nil
+// when its context ends. A job an hour away is never reached, and the
+// return is prompt rather than after the hour.
+func TestRunStopsWhenTheContextEnds(t *testing.T) {
+	job := &counting{}
+	s := &Scheduler{
+		Jobs: []Job{{Name: "hourly", Trigger: Interval{Every: time.Hour}, Run: job.run}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run returned %v on a cancelled context, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after its context was cancelled")
+	}
+	if job.runs != 1 {
+		t.Errorf("the job ran %d times, want the one firing at start", job.runs)
+	}
+}
+
+// A context that has already ended runs nothing.
+func TestRunDoesNothingOnAnEndedContext(t *testing.T) {
+	job := &counting{}
+	s := &Scheduler{
+		Jobs: []Job{{Name: "hourly", Trigger: Interval{Every: time.Hour}, Run: job.run}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Run(ctx); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if job.runs != 0 {
+		t.Errorf("the job ran %d times under an ended context, want 0", job.runs)
+	}
+}
+
+func TestStartRefusesJobsItCannotRun(t *testing.T) {
+	run := func(context.Context) error { return nil }
+	tests := []struct {
+		name string
+		jobs []Job
+		want string
+	}{
+		{"none", nil, "nothing to schedule"},
+		{"unnamed", []Job{{Trigger: Interval{Every: time.Hour}, Run: run}}, "no name"},
+		{"duplicate", []Job{
+			{Name: "a", Trigger: Interval{Every: time.Hour}, Run: run},
+			{Name: "a", Trigger: Interval{Every: time.Hour}, Run: run},
+		}, `two jobs are named "a"`},
+		{"no trigger", []Job{{Name: "a", Run: run}}, "no trigger"},
+		{"nothing to run", []Job{{Name: "a", Trigger: Interval{Every: time.Hour}}}, "nothing to run"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := (&Scheduler{Jobs: tt.jobs}).start()
+			if err == nil {
+				t.Fatal("start accepted the jobs")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %q, want it to say %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// A state file that does not parse is refused rather than read as nothing
+// remembered, since that would fire every interval job at once.
+func TestStartRefusesAStateFileItCannotRead(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(state, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Scheduler{
+		Jobs:      []Job{{Name: "a", Trigger: Interval{Every: time.Hour}, Run: func(context.Context) error { return nil }}},
+		StatePath: state,
+	}
+	if err := s.start(); err == nil || !strings.Contains(err.Error(), "does not parse") {
+		t.Errorf("start = %v, want a refusal naming the file", err)
+	}
+}
