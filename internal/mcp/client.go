@@ -1,0 +1,307 @@
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/tools"
+)
+
+// StartTimeout bounds one server's start: spawning the process, the
+// initialize handshake, and the tools/list that follows. A server that
+// cannot say what it offers in this long is not one to build a run's
+// registry on, and without a bound a stuck server would hang every run
+// on the machine before its first node.
+const StartTimeout = 30 * time.Second
+
+// implementation is how this process names itself to a server during
+// initialize.
+var implementation = &sdk.Implementation{Name: "agentworker", Version: "dev"}
+
+// Mounts holds the sessions Mount opened and the tools it built over
+// them. The tools are only usable while the Mounts is open, since each
+// Handler forwards to a session, so a composition root closes it when the
+// run that registered the tools is over.
+type Mounts struct {
+	tools    []tools.Tool
+	sessions []*sdk.ClientSession
+	stderrs  []*serverStderr
+}
+
+// Mount starts every server cfg names, in name order, lists each one's
+// tools, and returns them as tools.Tool values ready to register beside
+// the builtins. stderr receives what the servers write to theirs, one
+// line at a time and each prefixed with the server's name, since a
+// server that fails to start usually says why there and nowhere else,
+// and two servers' lines have to be told apart.
+//
+// Every server starts before any run uses one. The registry a run is
+// checked against has to hold every tool the run could reach, and a
+// server's tools are known only once it has answered tools/list, so
+// there is no lazy start that keeps the contract pass honest.
+//
+// Two servers offering a tool by the same name is refused rather than
+// resolved, because a rule names a tool and a graph names a tool, and
+// neither says which server it meant. Any failure closes what was already
+// started: a half-mounted set of servers left running would be processes
+// nothing owns.
+func Mount(ctx context.Context, cfg Config, stderr io.Writer) (*Mounts, error) {
+	m := &Mounts{}
+	offeredBy := map[string]string{}
+	for _, name := range cfg.names() {
+		lines := &serverStderr{name: name, w: stderr}
+		m.stderrs = append(m.stderrs, lines)
+		session, listed, err := start(ctx, name, cfg.Servers[name], lines)
+		if err != nil {
+			m.Close()
+			return nil, err
+		}
+		m.sessions = append(m.sessions, session)
+		for _, t := range listed {
+			if other, dup := offeredBy[t.Name]; dup {
+				m.Close()
+				return nil, fmt.Errorf("mcp: servers %q and %q both offer a tool named %q, and a call naming it could reach either", other, name, t.Name)
+			}
+			offeredBy[t.Name] = name
+			m.tools = append(m.tools, adapt(session, name, t))
+		}
+	}
+	return m, nil
+}
+
+// Tools returns the mounted tools, in server-name order and then the
+// order each server listed them.
+func (m *Mounts) Tools() []tools.Tool {
+	return append([]tools.Tool(nil), m.tools...)
+}
+
+// Close ends every session, which closes each server's stdin and waits
+// for it to exit, escalating to a signal if it does not. Every session is
+// closed even when an earlier one fails. Whatever a server wrote to
+// stderr without a final newline is written out once it has exited.
+func (m *Mounts) Close() error {
+	var errs []error
+	for _, s := range m.sessions {
+		if err := s.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	m.sessions = nil
+	for _, lines := range m.stderrs {
+		lines.flush()
+	}
+	m.stderrs = nil
+	return errors.Join(errs...)
+}
+
+// serverStderr is where one server's stderr goes: each complete line is
+// written to the destination as one write, prefixed with the server's
+// name, so an operator reading a run's stderr can tell which server said
+// what and two servers cannot interleave mid-line.
+//
+// It also stands between the process and the destination on purpose.
+// exec copies a child's stderr into any writer that is not a file with
+// io.Copy, which hands the whole pipe to a destination that can read
+// from one, and a bytes.Buffer, the destination every test passes, reads
+// it by growing in place and truncating back to the length it started
+// from when the pipe ends: everything the composition root itself wrote
+// to that buffer meanwhile is dropped. This type reads nothing, so the
+// copy arrives as plain writes and the destination keeps what it had.
+type serverStderr struct {
+	name string
+	w    io.Writer
+
+	mu      sync.Mutex
+	partial []byte
+}
+
+func (s *serverStderr) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.partial = append(s.partial, p...)
+	for {
+		i := bytes.IndexByte(s.partial, '\n')
+		if i < 0 {
+			return len(p), nil
+		}
+		s.emit(s.partial[:i+1])
+		s.partial = s.partial[i+1:]
+	}
+}
+
+// flush writes out a last line the server never terminated.
+func (s *serverStderr) flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.partial) == 0 {
+		return
+	}
+	s.emit(append(s.partial, '\n'))
+	s.partial = nil
+}
+
+func (s *serverStderr) emit(line []byte) {
+	fmt.Fprintf(s.w, "mcp %s: %s", s.name, line)
+}
+
+// start runs one server and asks it what it offers. The process outlives
+// the StartTimeout context on purpose: the bound is on getting an answer,
+// and Close, not a context, is how the process ends.
+func start(ctx context.Context, name string, srv Server, stderr io.Writer) (*sdk.ClientSession, []*sdk.Tool, error) {
+	ctx, cancel := context.WithTimeout(ctx, StartTimeout)
+	defer cancel()
+
+	cmd := exec.Command(srv.Command, srv.Args...)
+	cmd.Stderr = stderr
+	client := sdk.NewClient(implementation, nil)
+	session, err := client.Connect(ctx, &sdk.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("mcp: starting server %q (%s): %w", name, srv.Command, err)
+	}
+
+	var listed []*sdk.Tool
+	for t, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			session.Close()
+			return nil, nil, fmt.Errorf("mcp: listing server %q's tools: %w", name, err)
+		}
+		listed = append(listed, t)
+	}
+	return session, listed, nil
+}
+
+// adapt presents one remote tool as a tools.Tool. Parameters is the
+// server's inputSchema as it arrived, which is the map the SDK decodes
+// it into on the client side, so RequiredArgs reads the server's own
+// "required" list and the model layer is told the server's own schema.
+// Timeout is left at the package default: a remote tool has no author
+// here to say what is reasonable for it. A call the runner abandons on
+// that timeout keeps running on the server: this SDK sends no
+// cancellation for a call whose context ended, so what the timeout
+// bounds is the run, exactly as tools.ToolRunner.execute says of a
+// builtin, and Close waits for the server to finish or terminates it.
+//
+// The one channel a mounted tool writes is named after the tool: what
+// fetch answers lands on "fetch". Declaring it is what lets
+// engine.ValidateContracts check a graph that uses the tool before
+// anything runs, exactly as it checks a builtin. It is per tool rather
+// than one channel shared by every mounted tool, for the reason the
+// memory tools each write channels of their own: two mounted tools
+// forked into one super-step would collide on a shared channel, and one
+// feeding the next would overwrite the answer a later node still needs.
+func adapt(session *sdk.ClientSession, server string, t *sdk.Tool) tools.Tool {
+	params, _ := t.InputSchema.(map[string]any)
+	return tools.Tool{
+		Name:        t.Name,
+		Description: t.Description,
+		Parameters:  params,
+		Channels:    []string{t.Name},
+		Surface:     Surface,
+		Handler: func(ctx context.Context, args map[string]any) (engine.Writes, error) {
+			res, err := session.CallTool(ctx, &sdk.CallToolParams{Name: t.Name, Arguments: args})
+			if err != nil {
+				return nil, fmt.Errorf("server %q: %w", server, err)
+			}
+			return resultWrites(t.Name, res)
+		},
+	}
+}
+
+// Surface renders a call's arguments as the string permission patterns
+// match against: the arguments object as canonical JSON, keys sorted and
+// no whitespace, so {"url":"https://x"} is one call and a rule reads
+// fetch({"url":"https://docs.example.com/*"}).
+//
+// The whole object rather than one designated argument, because nobody
+// here designated one: a builtin's author picks the argument a pattern
+// should see, and a remote tool arrives with only its schema. JSON is
+// unambiguous where a key=value rendering is not. A value holding "b=1"
+// cannot pose as a second argument, since it arrives quoted. No arguments
+// is "{}", so a scoped rule can still name that case.
+//
+// A value that will not encode, which state read back from a checkpoint
+// never produces, renders as a bracketed note rather than nothing. The
+// call is then matched by bare rules only, the same standing a builtin
+// with no primary argument has, and the span says why.
+func Surface(args map[string]any) string {
+	if len(args) == 0 {
+		return "{}"
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return "<arguments not encodable as JSON: " + err.Error() + ">"
+	}
+	return string(encoded)
+}
+
+// resultWrites turns what the server answered into the one channel write
+// a mounted tool produces, on the channel named after the tool.
+//
+// A result the server flagged as an error fails the call, with the text
+// the server gave as the reason, so it fails the way a builtin's handler
+// error does and the span records that it failed rather than ran. The
+// SDK's own guidance is that a tool's errors travel inside the result
+// with isError set, which is why this is checked before content is.
+//
+// Structured content wins when present: it is the result the server
+// meant a program to read, and the text beside it is its rendering. Text
+// content is joined into one string. Any other content, an image, audio,
+// or a resource, is refused rather than carried: nothing in this build
+// reads a channel holding one, and resources are out of scope for this
+// client, so writing the bytes anyway would put something in the state
+// that no node can act on and no rule can see.
+func resultWrites(channel string, res *sdk.CallToolResult) (engine.Writes, error) {
+	if res.IsError {
+		return nil, fmt.Errorf("the server reported an error: %s", textOf(res.Content))
+	}
+	if res.StructuredContent != nil {
+		return engine.Writes{channel: res.StructuredContent}, nil
+	}
+	for _, c := range res.Content {
+		if _, ok := c.(*sdk.TextContent); !ok {
+			return nil, fmt.Errorf("the server returned %s content, which this build does not carry into a channel", contentKind(c))
+		}
+	}
+	return engine.Writes{channel: textOf(res.Content)}, nil
+}
+
+// textOf joins the text blocks of a result, one per line, skipping any
+// other kind. It renders an error message and a text result alike, so an
+// error a server reports beside an image is still read.
+func textOf(content []sdk.Content) string {
+	var parts []string
+	for _, c := range content {
+		if t, ok := c.(*sdk.TextContent); ok {
+			parts = append(parts, t.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// contentKind names a content block the way the protocol does, for an
+// error a person reads.
+func contentKind(c sdk.Content) string {
+	switch c.(type) {
+	case *sdk.ImageContent:
+		return "image"
+	case *sdk.AudioContent:
+		return "audio"
+	case *sdk.ResourceLink:
+		return "resource link"
+	case *sdk.EmbeddedResource:
+		return "embedded resource"
+	default:
+		return fmt.Sprintf("%T", c)
+	}
+}

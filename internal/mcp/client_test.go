@@ -1,0 +1,419 @@
+package mcp
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/mcp/mcptest"
+	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/tools"
+)
+
+// mountFake mounts the fake server under name and returns the mounts and
+// the server's stderr, which is where the fake announces every call it
+// handles. The mounts are closed when the test ends, and a test that
+// reads stderr closes them first, since the announcements are only all
+// there once the process has exited.
+func mountFake(t *testing.T, name string) (*Mounts, *syncBuffer) {
+	t.Helper()
+	stderr := &syncBuffer{}
+	m, err := Mount(context.Background(), Config{Servers: map[string]Server{name: fakeServer()}}, stderr)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { m.Close() })
+	return m, stderr
+}
+
+// runnerOver registers every mounted tool in a fresh registry and builds
+// the real ToolRunner over it, which is the only way a mounted tool is
+// ever called.
+func runnerOver(t *testing.T, mounted []tools.Tool, rules permissions.RuleSet, rec observability.Recorder) *tools.ToolRunner {
+	t.Helper()
+	reg := tools.NewRegistry()
+	for _, tool := range mounted {
+		if err := reg.Register(tool); err != nil {
+			t.Fatalf("registering %s: %v", tool.Name, err)
+		}
+	}
+	tr, err := tools.NewToolRunner(reg, rules, rec)
+	if err != nil {
+		t.Fatalf("NewToolRunner: %v", err)
+	}
+	return tr
+}
+
+func rules(t *testing.T, deny, ask, allow []string) permissions.RuleSet {
+	t.Helper()
+	rs, err := permissions.ParseRuleSet(deny, ask, allow)
+	if err != nil {
+		t.Fatalf("ParseRuleSet: %v", err)
+	}
+	return rs
+}
+
+func calls(stderr *syncBuffer, tool string) int {
+	return strings.Count(stderr.String(), "fake-mcp-server: call "+tool+"\n")
+}
+
+func TestMountPresentsEveryRemoteToolAsATool(t *testing.T) {
+	m, _ := mountFake(t, "fake")
+
+	byName := map[string]tools.Tool{}
+	for _, tool := range m.Tools() {
+		byName[tool.Name] = tool
+	}
+	var names []string
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	want := []string{mcptest.Add, mcptest.Echo, mcptest.Fail, mcptest.Image, mcptest.Sleep}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("tools = %v, want %v", names, want)
+	}
+
+	echo := byName[mcptest.Echo]
+	if echo.Description != "fake echo" {
+		t.Errorf("description = %q, want the server's", echo.Description)
+	}
+	// The server's inputSchema, as it arrived: required is the []any JSON
+	// decoding produces, which is one of the two spellings RequiredArgs
+	// reads.
+	if got, want := echo.Parameters["required"], []any{"text"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("required = %#v, want %#v", got, want)
+	}
+	if got, want := echo.Channels, []string{mcptest.Echo}; !reflect.DeepEqual(got, want) {
+		t.Errorf("channels = %v, want the tool's own name %v", got, want)
+	}
+	if echo.Timeout != 0 {
+		t.Errorf("timeout = %s, want the package default (zero)", echo.Timeout)
+	}
+}
+
+// The mounted tool's contract is the server's schema, read through the
+// same ToolRunner methods engine.ValidateContracts calls, so a graph
+// calling a remote tool wrongly is refused before anything runs.
+func TestMountedToolContractIsTheServersSchema(t *testing.T) {
+	m, _ := mountFake(t, "fake")
+	tr := runnerOver(t, m.Tools(), permissions.RuleSet{}, &spanLog{})
+
+	n := &engine.Node{ID: "sum", Kind: engine.KindTool, Tool: &engine.ToolNode{Tool: mcptest.Add}}
+	if got, want := tr.RequiredArgs(n), []string{"a", "b"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("RequiredArgs = %v, want %v", got, want)
+	}
+	if got, want := tr.Writes(n), map[string]engine.WriteKind{mcptest.Add: engine.WriteAbsolute}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Writes = %v, want %v", got, want)
+	}
+}
+
+// The constraint agentworker-rpn was filed to record: a mounted tool is
+// dispatched through the same chokepoint as a builtin. A deny rule refuses
+// the call before the server hears of it and leaves a Deny span, an allow
+// rule runs it and leaves an Allow span with what followed, and a call no
+// rule matches is an ask that runs nothing and records nothing.
+func TestMountedToolIsDispatchedThroughTheChokepoint(t *testing.T) {
+	m, stderr := mountFake(t, "fake")
+	rec := &spanLog{}
+	tr := runnerOver(t, m.Tools(), rules(t,
+		[]string{mcptest.Echo + `({"text":"secret"})`},
+		nil,
+		[]string{mcptest.Echo},
+	), rec)
+	ctx := engine.WithThreadID(context.Background(), "t1")
+
+	// Denied: the scoped rule matches the JSON surface exactly.
+	writes, ask, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Echo, Args: map[string]any{"text": "secret"}})
+	var denied *tools.DeniedError
+	if !errors.As(err, &denied) {
+		t.Fatalf("err = %v, want a *tools.DeniedError", err)
+	}
+	if writes != nil || ask != nil {
+		t.Errorf("denied call produced writes %v, ask %v", writes, ask)
+	}
+	if denied.Surface != `{"text":"secret"}` {
+		t.Errorf("denied surface = %q, want the canonical JSON of the arguments", denied.Surface)
+	}
+
+	// Allowed: the bare rule, and the server's text answer lands on the
+	// tool's channel.
+	writes, ask, err = tr.Dispatch(ctx, tools.Call{Tool: mcptest.Echo, Args: map[string]any{"text": "hi"}})
+	if err != nil || ask != nil {
+		t.Fatalf("allowed call: writes %v, ask %v, err %v", writes, ask, err)
+	}
+	if got, want := writes, (engine.Writes{mcptest.Echo: "echo: hi"}); !reflect.DeepEqual(got, want) {
+		t.Errorf("writes = %v, want %v", got, want)
+	}
+
+	// Asked: nothing configured for fake_add, so the verdict is the
+	// engine's default ask, which runs nothing and records nothing.
+	writes, ask, err = tr.Dispatch(ctx, tools.Call{Tool: mcptest.Add, Args: map[string]any{"a": 1, "b": 2}})
+	if err != nil || writes != nil || ask == nil {
+		t.Fatalf("unmatched call: writes %v, ask %v, err %v; want an ask and nothing else", writes, ask, err)
+	}
+	if ask.Tool != mcptest.Add || ask.Surface != `{"a":1,"b":2}` || ask.Rule != "" {
+		t.Errorf("ask = %+v, want the call with no rule named", ask)
+	}
+
+	spans := rec.all()
+	if len(spans) != 2 {
+		t.Fatalf("recorded %d spans, want 2 (deny, allow): %+v", len(spans), spans)
+	}
+	deny, allow := spans[0], spans[1]
+	if deny.Verdict != permissions.VerdictDeny || deny.Tool != mcptest.Echo || deny.Surface != `{"text":"secret"}` || deny.SessionID != "t1" {
+		t.Errorf("deny span = %+v", deny)
+	}
+	if deny.Rule == nil || deny.Rule.String() != mcptest.Echo+`({"text":"secret"})` {
+		t.Errorf("deny span names rule %v, want the scoped deny", deny.Rule)
+	}
+	if allow.Verdict != permissions.VerdictAllow || allow.Outcome != observability.OutcomeRan || allow.Surface != `{"text":"hi"}` || allow.SessionID != "t1" {
+		t.Errorf("allow span = %+v", allow)
+	}
+	if allow.Rule == nil || allow.Rule.String() != mcptest.Echo {
+		t.Errorf("allow span names rule %v, want the bare allow", allow.Rule)
+	}
+
+	// The server itself is the witness for what reached it: one call,
+	// the allowed one. The announcements are complete once it has exited.
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := calls(stderr, mcptest.Echo); got != 1 {
+		t.Errorf("the server handled %d %s calls, want exactly the allowed one:\n%s", got, mcptest.Echo, stderr.String())
+	}
+	if got := calls(stderr, mcptest.Add); got != 0 {
+		t.Errorf("the server handled %d %s calls, want none for a call that was only asked about:\n%s", got, mcptest.Add, stderr.String())
+	}
+}
+
+func TestMountedToolStructuredContentWins(t *testing.T) {
+	m, _ := mountFake(t, "fake")
+	tr := runnerOver(t, m.Tools(), rules(t, nil, nil, []string{mcptest.Add}), &spanLog{})
+	ctx := engine.WithThreadID(context.Background(), "t1")
+
+	writes, _, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Add, Args: map[string]any{"a": 2, "b": 3}})
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	// The structured object rather than its text rendering beside it, and
+	// the number is the float64 JSON decoding produces.
+	if got, want := writes, (engine.Writes{mcptest.Add: map[string]any{"sum": 5.0}}); !reflect.DeepEqual(got, want) {
+		t.Errorf("writes = %#v, want %#v", got, want)
+	}
+}
+
+// A result the server flags as an error fails the call the way a
+// builtin's handler error does: the span says the allowed call failed,
+// and the error is not a denial, so an agent loop does not read it as an
+// invitation to retry with other arguments.
+func TestMountedToolErrorResultFailsTheCall(t *testing.T) {
+	m, _ := mountFake(t, "fake")
+	rec := &spanLog{}
+	tr := runnerOver(t, m.Tools(), rules(t, nil, nil, []string{mcptest.Fail}), rec)
+	ctx := engine.WithThreadID(context.Background(), "t1")
+
+	writes, _, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Fail, Args: map[string]any{"text": "boom"}})
+	if err == nil || !strings.Contains(err.Error(), "the server reported an error: boom") {
+		t.Fatalf("err = %v, want the server's message", err)
+	}
+	var denied *tools.DeniedError
+	if errors.As(err, &denied) {
+		t.Errorf("a failed call came back as a denial: %v", err)
+	}
+	if writes != nil {
+		t.Errorf("writes = %v, want none", writes)
+	}
+	spans := rec.all()
+	if len(spans) != 1 || spans[0].Verdict != permissions.VerdictAllow || spans[0].Outcome != observability.OutcomeFailed {
+		t.Errorf("spans = %+v, want one allow span whose outcome is failed", spans)
+	}
+}
+
+func TestMountedToolRefusesContentItCannotCarry(t *testing.T) {
+	m, _ := mountFake(t, "fake")
+	tr := runnerOver(t, m.Tools(), rules(t, nil, nil, []string{mcptest.Image}), &spanLog{})
+	ctx := engine.WithThreadID(context.Background(), "t1")
+
+	writes, _, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Image, Args: map[string]any{}})
+	if err == nil || !strings.Contains(err.Error(), "returned image content") {
+		t.Fatalf("err = %v, want a refusal naming the content kind", err)
+	}
+	if writes != nil {
+		t.Errorf("writes = %v, want nothing carried into a channel", writes)
+	}
+}
+
+// The per-tool timeout applies to a mounted tool unchanged: the runner
+// abandons the call, the span records that the allowed call timed out,
+// and the error is the runner's own TimeoutError.
+func TestMountedToolRunsUnderTheToolTimeout(t *testing.T) {
+	m, _ := mountFake(t, "fake")
+	var mounted []tools.Tool
+	for _, tool := range m.Tools() {
+		if tool.Name == mcptest.Sleep {
+			tool.Timeout = 200 * time.Millisecond
+		}
+		mounted = append(mounted, tool)
+	}
+	rec := &spanLog{}
+	tr := runnerOver(t, mounted, rules(t, nil, nil, []string{mcptest.Sleep}), rec)
+	ctx := engine.WithThreadID(context.Background(), "t1")
+
+	start := time.Now()
+	_, _, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Sleep, Args: map[string]any{"ms": 1000}})
+	var timedOut *tools.TimeoutError
+	if !errors.As(err, &timedOut) {
+		t.Fatalf("err = %v, want a *tools.TimeoutError", err)
+	}
+	if elapsed := time.Since(start); elapsed > 800*time.Millisecond {
+		t.Errorf("the call was abandoned after %s, want around the 200ms timeout and well short of the server's 1s", elapsed)
+	}
+	spans := rec.all()
+	if len(spans) != 1 || spans[0].Outcome != observability.OutcomeTimedOut {
+		t.Errorf("spans = %+v, want one allow span whose outcome is timed_out", spans)
+	}
+}
+
+func TestMountRefusesTwoServersOfferingOneToolName(t *testing.T) {
+	exited := filepath.Join(t.TempDir(), "exited")
+	t.Setenv(mcptest.ExitFileEnv, exited)
+
+	_, err := Mount(context.Background(), Config{Servers: map[string]Server{
+		"a": fakeServer(),
+		"b": fakeServer(),
+	}}, &syncBuffer{})
+	if err == nil {
+		t.Fatal("two servers offering the same tool mounted, so a call naming it could reach either")
+	}
+	for _, want := range []string{`"a"`, `"b"`, mcptest.Add} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to mention %s", err, want)
+		}
+	}
+	// The server that did start was closed on the way out, or it would be
+	// a process nothing owns.
+	if _, err := os.Stat(exited); err != nil {
+		t.Errorf("the first server is still running after Mount failed: %v", err)
+	}
+}
+
+func TestMountRefusesAServerThatDoesNotStart(t *testing.T) {
+	_, err := Mount(context.Background(), Config{Servers: map[string]Server{
+		"broken": {Command: filepath.Join(t.TempDir(), "no-such-server")},
+	}}, &syncBuffer{})
+	if err == nil {
+		t.Fatal("a server that cannot start mounted")
+	}
+	if !strings.Contains(err.Error(), `starting server "broken"`) || !strings.Contains(err.Error(), "no-such-server") {
+		t.Errorf("err = %v, want it to name the server and its command", err)
+	}
+}
+
+func TestMountWithNoServersMountsNothing(t *testing.T) {
+	m, err := Mount(context.Background(), Config{}, &syncBuffer{})
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	if got := m.Tools(); len(got) != 0 {
+		t.Errorf("tools = %v, want none", got)
+	}
+	if err := m.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
+func TestCloseEndsTheServers(t *testing.T) {
+	exited := filepath.Join(t.TempDir(), "exited")
+	t.Setenv(mcptest.ExitFileEnv, exited)
+	m, _ := mountFake(t, "fake")
+	if _, err := os.Stat(exited); err == nil {
+		t.Fatal("the server exited before Close")
+	}
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := os.Stat(exited); err != nil {
+		t.Errorf("the server is still running after Close: %v", err)
+	}
+	// Idempotent, so a composition root's deferred Close after an
+	// explicit one is not an error.
+	if err := m.Close(); err != nil {
+		t.Errorf("second Close: %v", err)
+	}
+}
+
+// Surface is the arguments as canonical JSON, so a scoped rule reads as
+// the call it gates and a value cannot pose as a second argument.
+func TestSurface(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"none", nil, "{}"},
+		{"empty", map[string]any{}, "{}"},
+		{"sorted", map[string]any{"b": 1, "a": "x"}, `{"a":"x","b":1}`},
+		{"nested", map[string]any{"q": map[string]any{"z": []any{1, "two"}, "y": true}}, `{"q":{"y":true,"z":[1,"two"]}}`},
+		{"quoted", map[string]any{"a": "b=1", "b": 2}, `{"a":"b=1","b":2}`},
+		{"numbers", map[string]any{"i": int64(1e18), "f": 1.5}, `{"f":1.5,"i":1000000000000000000}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Surface(tc.args); got != tc.want {
+				t.Errorf("Surface(%v) = %q, want %q", tc.args, got, tc.want)
+			}
+		})
+	}
+	// A value that will not encode is said so, rather than an empty
+	// surface a bare rule would still match silently.
+	if got := Surface(map[string]any{"c": make(chan int)}); !strings.HasPrefix(got, "<arguments not encodable as JSON: ") {
+		t.Errorf("Surface of an unencodable value = %q", got)
+	}
+}
+
+// A server's stderr reaches the destination one prefixed line per write,
+// however the process chunked it, and a last unterminated line is not
+// lost.
+func TestServerStderrPrefixesWholeLines(t *testing.T) {
+	var dst syncBuffer
+	s := &serverStderr{name: "docs", w: &dst}
+	for _, chunk := range []string{"starting ", "up\nlisten", "ing\n", "bye"} {
+		if _, err := s.Write([]byte(chunk)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	if got, want := dst.String(), "mcp docs: starting up\nmcp docs: listening\n"; got != want {
+		t.Errorf("before flush:\n%q\nwant:\n%q", got, want)
+	}
+	s.flush()
+	if got, want := dst.String(), "mcp docs: starting up\nmcp docs: listening\nmcp docs: bye\n"; got != want {
+		t.Errorf("after flush:\n%q\nwant:\n%q", got, want)
+	}
+	// Nothing left to flush, so a second flush writes nothing.
+	s.flush()
+	if got := dst.String(); strings.Count(got, "bye") != 1 {
+		t.Errorf("a second flush wrote again:\n%q", got)
+	}
+}
+
+// What a mounted server writes to stderr carries its name, so the run's
+// stderr says which server spoke.
+func TestMountPrefixesServerOutputWithItsName(t *testing.T) {
+	m, stderr := mountFake(t, "docs")
+	tr := runnerOver(t, m.Tools(), rules(t, nil, nil, []string{mcptest.Echo}), &spanLog{})
+	if _, _, err := tr.Dispatch(engine.WithThreadID(context.Background(), "t1"), tools.Call{Tool: mcptest.Echo, Args: map[string]any{"text": "x"}}); err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	m.Close()
+	if !strings.Contains(stderr.String(), "mcp docs: fake-mcp-server: call fake_echo\n") {
+		t.Errorf("stderr:\n%s", stderr.String())
+	}
+}
