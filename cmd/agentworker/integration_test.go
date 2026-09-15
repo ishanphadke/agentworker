@@ -9,10 +9,7 @@ import (
 
 // TestBinaryAgainstRealSamples builds the actual binary and runs it, to
 // check the wiring in main() end to end rather than just the functions it
-// calls. It uses samples that reference no subgraphs, since the test
-// fixtures under internal/engine/testdata/workflows resolve subgraph
-// sources relative to the workflows root rather than the sample's own
-// directory, which does not match how this CLI resolves them.
+// calls.
 func TestBinaryAgainstRealSamples(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping build+exec integration test in -short mode")
