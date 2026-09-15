@@ -20,6 +20,13 @@ func ThreadID(ctx context.Context) (string, bool) {
 	return id, ok
 }
 
-func withThreadID(ctx context.Context, id string) context.Context {
+// WithThreadID returns ctx carrying id as the thread ThreadID reports.
+// Executor.Run is the caller inside this package. The other is a
+// composition root that dispatches tool calls with no run in front of them
+// (internal/mcp's memory server, one session per client connection): a
+// span is keyed by session and a memory write lands on the calling
+// thread's branch, and both read the id from here, so a dispatcher that
+// cannot set it cannot trace or write.
+func WithThreadID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, ctxKeyThreadID, id)
 }

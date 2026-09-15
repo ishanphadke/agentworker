@@ -120,7 +120,7 @@ func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error
 	if threadID == "" {
 		return nil, errors.New("run needs a thread id")
 	}
-	ctx = withThreadID(ctx, threadID)
+	ctx = WithThreadID(ctx, threadID)
 
 	cur, err := e.start(ctx, threadID)
 	if err != nil {
