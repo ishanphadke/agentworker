@@ -131,6 +131,10 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 			fmt.Fprintf(stderr, "schedule %q: %v\n", s.Name, err)
 			return 1
 		}
+		if err := checkRuntimePaths(s); err != nil {
+			fmt.Fprintf(stderr, "schedule %q: %v\n", s.Name, err)
+			return 1
+		}
 		definitions = append(definitions, s.Definition)
 	}
 
@@ -177,6 +181,40 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 	}
 	fmt.Fprintln(stdout, "stopped")
 	return 0
+}
+
+// checkRuntimePaths refuses a schedule whose runtime flags name a path
+// that is not there: the permissions file, the models file, or the
+// memory store's directory. "agent run" refuses each of those when it
+// starts, and a scheduled run starts at seven tomorrow, so what it would
+// refuse then is refused now. Each path is looked up the way the run
+// will read it, so a relative one is relative to the daemon's working
+// directory.
+func checkRuntimePaths(s scheduler.Schedule) error {
+	for _, p := range []struct {
+		key, path string
+		dir       bool
+	}{
+		{"permissions", s.Options.Rules, false},
+		{"models", s.Options.Models, false},
+		{"memory_dir", s.Options.MemoryDir, true},
+	} {
+		if p.path == "" {
+			continue
+		}
+		info, err := os.Stat(p.path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("%s %s: no such file or directory", p.key, p.path)
+		case err != nil:
+			return fmt.Errorf("%s %s: %w", p.key, p.path, err)
+		case p.dir && !info.IsDir():
+			return fmt.Errorf("%s %s: not a directory", p.key, p.path)
+		case !p.dir && info.IsDir():
+			return fmt.Errorf("%s %s: is a directory", p.key, p.path)
+		}
+	}
+	return nil
 }
 
 // scheduledRun is one schedule as a job: the run "agent run" makes of the

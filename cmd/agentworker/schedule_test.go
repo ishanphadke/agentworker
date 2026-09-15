@@ -531,3 +531,55 @@ schedules:
 		t.Errorf("the state file remembers nightly firing, so a restart would not run it:\n%v", fired)
 	}
 }
+
+// A schedule whose runtime flags name a path that is not there is refused
+// when the scheduler starts, not when the job is due: "agent run" refuses
+// a named permissions or models file it cannot read and a memory
+// directory that does not exist, and a schedule is run at seven tomorrow.
+// The refusal names the schedule, the key and the path. A daemon that
+// starts instead is stopped and reported, since on the old code it fired
+// the job and let the run discover the path.
+func TestScheduleRunRefusesAScheduleNamingAPathThatIsNotThere(t *testing.T) {
+	def := write(t, "nightly.yaml", nightlyDef)
+	tests := []struct {
+		key  string
+		body string
+	}{
+		{"permissions", "permissions: MISSING"},
+		{"models", "models: MISSING"},
+		{"memory_dir", "memory_dir: MISSING, memory_group: notes"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.key, func(t *testing.T) {
+			home := t.TempDir()
+			missing := filepath.Join(t.TempDir(), "missing")
+			writeSchedule(t, home, "schedules:\n  - {name: nightly, every: 1h, definition: "+def+", "+strings.ReplaceAll(tt.body, "MISSING", missing)+"}\n")
+
+			d := serve(t, home)
+			var code int
+			select {
+			case code = <-d.done:
+			case <-time.After(5 * time.Second):
+				d.cancel()
+				select {
+				case <-d.done:
+				case <-time.After(30 * time.Second):
+					t.Fatal("schedule run did not stop after its context was cancelled")
+				}
+				t.Fatalf("schedule run started and ran for 5s instead of refusing the %s path\nstdout:\n%s\nstderr:\n%s", tt.key, d.out.String(), d.errs.String())
+			}
+			stdout, stderr := d.out.String(), d.errs.String()
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1\nstderr:\n%s", code, stderr)
+			}
+			for _, want := range []string{`schedule "nightly"`, tt.key, missing} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("stderr does not say %q:\n%s", want, stderr)
+				}
+			}
+			if stdout != "" {
+				t.Errorf("a refused schedule wrote to stdout:\n%s", stdout)
+			}
+		})
+	}
+}
