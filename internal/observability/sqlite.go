@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/ishanphadke/agentworker/internal/permissions"
 	"github.com/ishanphadke/agentworker/internal/sqlitestore"
 )
 
@@ -19,7 +21,10 @@ type SQLiteRecorder struct {
 	db *sql.DB
 }
 
-var _ Recorder = (*SQLiteRecorder)(nil)
+var (
+	_ Recorder = (*SQLiteRecorder)(nil)
+	_ Reader   = (*SQLiteRecorder)(nil)
+)
 
 // OpenSQLiteRecorder opens or creates a span store at path. Pass
 // ":memory:" for a throwaway store. The connection settings, including the
@@ -137,6 +142,138 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 		return Span{}, err
 	}
 	return stored, nil
+}
+
+// Spans implements Reader. Each Filter field that is set becomes one
+// clause, and the rows come back in primary key order, so the query runs
+// off the index the table already has.
+//
+// Every span comes back as it was recorded. Each column is decoded
+// strictly, and a row whose verdict, rule, outcome or ask columns do not
+// form the field they feed is refused with the row named, since a value
+// nothing wrote must not reach the advisor as fact. Validate is not
+// re-run over the result: a row written before a column existed predates
+// the rule that requires it, and refusing that row would hide recorded
+// history from the one reader this package exists for.
+func (r *SQLiteRecorder) Spans(ctx context.Context, f Filter) ([]Span, error) {
+	if f.Limit < 0 {
+		return nil, fmt.Errorf("observability: filter has a negative limit %d", f.Limit)
+	}
+
+	var where []string
+	var args []any
+	if f.SessionID != "" {
+		where = append(where, "session_id = ?")
+		args = append(args, f.SessionID)
+	}
+	if f.Tool != "" {
+		where = append(where, "tool = ?")
+		args = append(args, f.Tool)
+	}
+	if f.Verdict != nil {
+		switch *f.Verdict {
+		case permissions.VerdictDeny, permissions.VerdictAsk, permissions.VerdictAllow:
+		default:
+			return nil, fmt.Errorf("observability: filter has unknown verdict %v", *f.Verdict)
+		}
+		where = append(where, "verdict = ?")
+		args = append(args, int(*f.Verdict))
+	}
+	if !f.Since.IsZero() {
+		where = append(where, "time >= ?")
+		args = append(args, f.Since.UnixNano())
+	}
+	if !f.Until.IsZero() {
+		where = append(where, "time < ?")
+		args = append(args, f.Until.UnixNano())
+	}
+
+	query := `SELECT session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref FROM tool_spans`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY session_id, seq"
+	if f.Limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, f.Limit)
+	}
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var spans []Span
+	for rows.Next() {
+		s, err := scanSpan(rows)
+		if err != nil {
+			return nil, err
+		}
+		spans = append(spans, s)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return spans, nil
+}
+
+// scanSpan decodes one tool_spans row, the inverse of the INSERT in
+// Record column for column. A NULL rule is a nil Rule and anything else
+// goes through ParseRule, so the value handed back is the one
+// configuration wrote and not a struct assembled from parts.
+func scanSpan(rows *sql.Rows) (Span, error) {
+	var (
+		s          Span
+		unixNano   int64
+		verdict    int
+		rule       sql.NullString
+		askAppr    sql.NullInt64
+		askLatency sql.NullInt64
+		abandoned  int
+		waited     sql.NullInt64
+		outcome    string
+	)
+	if err := rows.Scan(&s.SessionID, &s.Seq, &unixNano, &s.Tool, &s.Surface, &verdict, &rule,
+		&askAppr, &askLatency, &abandoned, &waited, &outcome, &s.Ref); err != nil {
+		return Span{}, err
+	}
+	s.Time = time.Unix(0, unixNano)
+
+	s.Verdict = permissions.Verdict(verdict)
+	switch s.Verdict {
+	case permissions.VerdictDeny, permissions.VerdictAsk, permissions.VerdictAllow:
+	default:
+		return Span{}, fmt.Errorf("observability: span %s seq %d has unknown verdict %v", s.SessionID, s.Seq, s.Verdict)
+	}
+
+	if rule.Valid {
+		parsed, err := permissions.ParseRule(rule.String)
+		if err != nil {
+			return Span{}, fmt.Errorf("observability: span %s seq %d has a rule that does not parse: %w", s.SessionID, s.Seq, err)
+		}
+		s.Rule = &parsed
+	}
+
+	switch {
+	case askAppr.Valid != askLatency.Valid:
+		return Span{}, fmt.Errorf("observability: span %s seq %d has half an ask outcome: approved %v, latency %v", s.SessionID, s.Seq, askAppr, askLatency)
+	case askAppr.Valid:
+		s.Ask = &AskOutcome{Approved: askAppr.Int64 != 0, Latency: time.Duration(askLatency.Int64)}
+	}
+
+	s.Abandoned = abandoned != 0
+	if waited.Valid {
+		s.Waited = time.Duration(waited.Int64)
+	}
+
+	s.Outcome = Outcome(outcome)
+	switch s.Outcome {
+	case "", OutcomeRan, OutcomeFailed, OutcomeTimedOut:
+	default:
+		return Span{}, fmt.Errorf("observability: span %s seq %d has unknown outcome %q", s.SessionID, s.Seq, s.Outcome)
+	}
+	return s, nil
 }
 
 // nowFunc is the clock Record uses to fill in a zero Time, replaceable in
