@@ -108,6 +108,19 @@ func sharedAnswers() []answer {
 			deltas: []string{"Looking", " it up."},
 		},
 		{
+			name: "a server that counts on every chunk",
+			// vLLM's continuous usage stats put a count on each chunk
+			// and none on the last, so the count has to be kept rather
+			// than replaced by whatever the newest chunk carried.
+			whole: `{"choices":[{"message":{"content":"ab"}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`,
+			chunks: []string{
+				`{"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`,
+				`{"choices":[{"delta":{"content":"b"}}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`,
+				`{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+			},
+			deltas: []string{"a", "b"},
+		},
+		{
 			name: "a server that counts nothing",
 			// No usage object at all, which completion reads as a server
 			// that does not count rather than a call that cost zero. The

@@ -72,7 +72,10 @@ func serveBackend(t *testing.T, b Backend) *httptest.Server {
 // still arriving, plus a cancel that stands for the client going away.
 func open(t *testing.T, ts *httptest.Server, path string) (*http.Response, context.CancelFunc) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
+	// A deadline rather than a bare cancel, so a head that never
+	// arrives -- an unflushed stream is one -- fails the test instead
+	// of hanging it.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	req, err := http.NewRequestWithContext(ctx, "GET", ts.URL+path, nil)
 	if err != nil {
 		cancel()
@@ -225,6 +228,31 @@ func TestStreamEndsWhenTheClientGoesAway(t *testing.T) {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("the client went away and the subscription was not cancelled")
+	}
+}
+
+// The handler stops reading when the client goes away. Without that it
+// would sit on the channel for ever, holding a goroutine and a
+// connection the server waits for at shutdown, which is what closing the
+// server here measures: it returns only once the handler has.
+func TestStreamStopsReadingWhenTheClientGoesAway(t *testing.T) {
+	ts, _, s := serveStreaming(t)
+	_, cancel := open(t, ts, "/threads/t-1/stream")
+	ctx, _ := s.subscribedTo()
+	if ctx == nil {
+		t.Fatal("the backend was not subscribed")
+	}
+	cancel()
+
+	closed := make(chan struct{})
+	go func() {
+		ts.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the handler was still reading after the client went away: closing the server waited on it")
 	}
 }
 
