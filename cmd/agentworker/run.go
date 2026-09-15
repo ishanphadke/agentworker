@@ -165,12 +165,22 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	checkpoints, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
 	if err != nil {
 		fmt.Fprintf(stderr, "opening the checkpoint store: %v\n", err)
 		return 1
 	}
 	defer checkpoints.Close()
+
+	// Opened before the run rather than at the moment of the write, so a
+	// store this machine cannot open refuses the run here instead of
+	// leaving a started thread nothing can inherit from.
+	options, err := openOptions(home)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer options.Close()
 
 	spans, err := observability.OpenSQLiteRecorder(filepath.Join(home, "spans.db"))
 	if err != nil {
@@ -245,6 +255,21 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stderr, "%s: could not start the run: %v\n", o.path, err)
 		return 1
+	}
+
+	// What this run was invoked with is recorded beside the thread, so a
+	// later "agent resume" builds this runtime rather than a default one.
+	// After Start, so a run refused for a thread id already in use cannot
+	// overwrite that thread's record on the way to failing.
+	//
+	// A failure here is reported and the run goes on, the same trade
+	// expireStaleApprovals makes: the run is sound and the graph is
+	// already moving, so bookkeeping that could not be written is worth
+	// saying out loud and not worth refusing the work over. What it costs
+	// is inheritance, which is why the report says so rather than only
+	// naming the error.
+	if err := options.Save(ctx, threadID, optionsOf(o)); err != nil {
+		fmt.Fprintf(stderr, "%v\nresuming thread %s will fall back to this build's defaults rather than inheriting these flags\n", err, threadID)
 	}
 
 	fmt.Fprintf(stdout, "running %q as thread %s\n", g.Name, threadID)
