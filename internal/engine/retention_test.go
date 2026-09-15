@@ -32,7 +32,7 @@ func TestRetainPrunesASuccessfulRun(t *testing.T) {
 	}
 	last := save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusSucceeded}, base.Add(5*time.Second))
 
-	deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), StatusSucceeded)
+	deleted, err := Retain(ctx, cp, &Graph{Retention: DefaultRetention()}, "t1", StatusSucceeded)
 	if err != nil {
 		t.Fatalf("Retain: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestRetainKeepsEverythingOnFailure(t *testing.T) {
 			}
 			save(t, cp, &Checkpoint{ThreadID: "t1", Status: status}, base.Add(4*time.Second))
 
-			deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), status)
+			deleted, err := Retain(ctx, cp, &Graph{Retention: DefaultRetention()}, "t1", status)
 			if err != nil {
 				t.Fatalf("Retain: %v", err)
 			}
@@ -93,7 +93,7 @@ func TestRetainLeavesUnfinishedRunsAlone(t *testing.T) {
 				save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusRunning}, base.Add(time.Duration(i)*time.Second))
 			}
 
-			deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), status)
+			deleted, err := Retain(ctx, cp, &Graph{Retention: DefaultRetention()}, "t1", status)
 			if err != nil {
 				t.Fatalf("Retain: %v", err)
 			}
@@ -114,7 +114,7 @@ func TestRetainHonoursKeepAllOnSuccess(t *testing.T) {
 	}
 
 	policy := Retention{OnSuccess: RetainKeepAll, OnFailure: RetainKeepAll}
-	deleted, err := Retain(ctx, cp, "t1", policy, StatusSucceeded)
+	deleted, err := Retain(ctx, cp, &Graph{Retention: policy}, "t1", StatusSucceeded)
 	if err != nil {
 		t.Fatalf("Retain: %v", err)
 	}
@@ -700,7 +700,7 @@ func TestParkedRunEventuallyReachesRetention(t *testing.T) {
 
 	// Before the sweep the run is not terminal, so retention will not
 	// touch it however long it has been sitting there.
-	deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), StatusAwaitingApproval)
+	deleted, err := Retain(ctx, cp, g, "t1", StatusAwaitingApproval)
 	if err != nil {
 		t.Fatalf("Retain: %v", err)
 	}
@@ -713,7 +713,7 @@ func TestParkedRunEventuallyReachesRetention(t *testing.T) {
 	}
 
 	latest, _ := cp.Latest(ctx, "t1")
-	deleted, err = Retain(ctx, cp, "t1", DefaultRetention(), latest.Status)
+	deleted, err = Retain(ctx, cp, g, "t1", latest.Status)
 	if err != nil {
 		t.Fatalf("Retain after abandonment: %v", err)
 	}
@@ -759,7 +759,7 @@ func TestRetainLeavesAThreadRewoundPastItsEnd(t *testing.T) {
 		t.Fatalf("List: %v", err)
 	}
 
-	deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), StatusSucceeded)
+	deleted, err := Retain(ctx, cp, e.Graph, "t1", StatusSucceeded)
 	if err != nil {
 		t.Fatalf("Retain: %v", err)
 	}
@@ -845,7 +845,7 @@ func TestRetainRefusesAStatusTheThreadHasMovedPast(t *testing.T) {
 
 	// The caller still holds the outcome of the run it started, which is
 	// no longer the thread's.
-	deleted, err := Retain(ctx, cp, "t1", DefaultRetention(), succeeded.Status)
+	deleted, err := Retain(ctx, cp, e.Graph, "t1", succeeded.Status)
 	if err != nil {
 		t.Fatalf("Retain: %v", err)
 	}
@@ -858,5 +858,65 @@ func TestRetainRefusesAStatusTheThreadHasMovedPast(t *testing.T) {
 	}
 	if len(after) != len(before) {
 		t.Errorf("the thread holds %d checkpoints, want the %d it had: rewinding and looking is what keeping a failure is for", len(after), len(before))
+	}
+}
+
+// The bead's reproduction, for retention this time: graph A ran a thread
+// to success, and a retention pass under graph B reaches it. What to keep
+// of a run is the business of the graph that ran it, and B's policy says
+// nothing about A's threads, so the thread is left alone by fingerprint,
+// as ExpireApprovals leaves A's parked threads alone. The mirror is that
+// A's own pass prunes it, so leaving another graph's threads alone has
+// not switched retention off.
+func TestRetainLeavesAnotherGraphsThreadAlone(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	a := mustGraph(t, reviewGraph)
+	b := mustGraph(t, otherGraph)
+	base := time.Now()
+
+	for i := 0; i < 3; i++ {
+		save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusRunning, GraphName: a.Name, Fingerprint: a.Fingerprint()}, base.Add(time.Duration(i)*time.Second))
+	}
+	save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusSucceeded, GraphName: a.Name, Fingerprint: a.Fingerprint()}, base.Add(3*time.Second))
+
+	deleted, err := Retain(ctx, cp, b, "t1", StatusSucceeded)
+	if err != nil {
+		t.Fatalf("Retain under %q: %v", b.Name, err)
+	}
+	if deleted != 0 {
+		t.Errorf("a retention pass under graph %q deleted %d checkpoints of a thread graph %q ran, want it left alone", b.Name, deleted, a.Name)
+	}
+	if remaining, _ := cp.List(ctx, "t1"); len(remaining) != 4 {
+		t.Errorf("the thread holds %d checkpoints after another graph's pass, want all 4", len(remaining))
+	}
+
+	deleted, err = Retain(ctx, cp, a, "t1", StatusSucceeded)
+	if err != nil {
+		t.Fatalf("Retain under %q: %v", a.Name, err)
+	}
+	if deleted != 3 {
+		t.Errorf("the graph that ran the thread deleted %d checkpoints, want the 3 intermediate steps", deleted)
+	}
+}
+
+// With no graph in hand nothing says what to keep, and the default would
+// prune a thread whose own graph said keep_all, so Retain refuses rather
+// than guesses. Pruning is the one thing here that cannot be taken back.
+func TestRetainRefusesWithoutAGraph(t *testing.T) {
+	ctx := context.Background()
+	cp := NewMemoryCheckpointer()
+	save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusRunning}, time.Now())
+	save(t, cp, &Checkpoint{ThreadID: "t1", Status: StatusSucceeded}, time.Now())
+
+	deleted, err := Retain(ctx, cp, nil, "t1", StatusSucceeded)
+	if err == nil {
+		t.Fatal("Retain with no graph succeeded, want a refusal")
+	}
+	if deleted != 0 {
+		t.Errorf("Retain with no graph deleted %d checkpoints, want none", deleted)
+	}
+	if remaining, _ := cp.List(ctx, "t1"); len(remaining) != 2 {
+		t.Errorf("the thread holds %d checkpoints, want both kept", len(remaining))
 	}
 }

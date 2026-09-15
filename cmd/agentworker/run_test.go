@@ -3,15 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/memory"
+	"github.com/ishanphadke/agentworker/internal/models"
+	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/tools"
 )
 
 // shoutDef is the graph the run tests drive: a function node whose write is
@@ -622,5 +629,302 @@ edges:
 	}
 	if strings.Contains(stderr, "failed at node") {
 		t.Errorf("the run started and died at the node, which is the late failure this exists to prevent:\n%s", stderr)
+	}
+}
+
+// exactDef declares the two channel shapes --set reads as JSON, and a node
+// that writes neither, so what comes back out of the store is what --set
+// put in.
+const exactDef = `
+version: v1
+name: exact
+entry: note
+
+state:
+  rows:   { type: array }
+  meta:   { type: object }
+  digest: string
+
+nodes:
+  note:
+    kind: function
+    fn: record_empty_window
+`
+
+// threadState reads a thread's newest state back out of the store agent
+// run wrote, which is the only view of what a checkpoint round trip kept.
+func threadState(t *testing.T, home, thread string) *engine.State {
+	t.Helper()
+	cp, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("opening the checkpoint store: %v", err)
+	}
+	defer cp.Close()
+	latest, err := cp.Latest(context.Background(), thread)
+	if err != nil {
+		t.Fatalf("reading thread %s: %v", thread, err)
+	}
+	return latest.State
+}
+
+// An array or object --set value is JSON, and a plain json.Unmarshal reads
+// every number in it as a float64, so an integer past 2^53 was rounded to
+// its neighbour at the command line, before the store ever saw it. The
+// store reads a number back as the digits it was stored as, and the entry
+// point now reads --set under that same rule (engine.DecodeChannelValue),
+// so the id a person typed is the id the run holds.
+func TestAgentRunKeepsALargeIntegerInsideAnArrayOrObjectExact(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "exact.yaml", exactDef)
+
+	code, stdout, stderr := runCLI(t, home,
+		"--thread", "exact-1",
+		"--set", `rows=[{"id":9007199254740993}]`,
+		"--set", `meta={"id":9007199254740993}`,
+		path)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+
+	const want = int64(9007199254740993)
+	s := threadState(t, home, "exact-1")
+	if rows, _ := s.Get("rows"); !reflect.DeepEqual(rows, []any{map[string]any{"id": want}}) {
+		t.Errorf("rows read back as %#v, want the id exact at %d", rows, want)
+	}
+	if meta, _ := s.Get("meta"); !reflect.DeepEqual(meta, map[string]any{"id": want}) {
+		t.Errorf("meta read back as %#v, want the id exact at %d", meta, want)
+	}
+}
+
+// Valid JSON of the wrong shape is refused the way text that is not JSON
+// is, naming the shape the channel wanted.
+func TestAgentRunRejectsJSONOfTheWrongShape(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "exact.yaml", exactDef)
+
+	for _, set := range []string{`rows={"id":1}`, `meta=[1]`, `rows=null`} {
+		t.Run(set, func(t *testing.T) {
+			code, stdout, stderr := runCLI(t, home, "--set", set, path)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			}
+			name, _, _ := strings.Cut(set, "=")
+			shape := map[string]string{"rows": "array", "meta": "object"}[name]
+			if !strings.Contains(stderr, name) || !strings.Contains(stderr, shape) {
+				t.Errorf("stderr does not say channel %q wanted an %s:\n%s", name, shape, stderr)
+			}
+		})
+	}
+}
+
+// keepAllDef is shoutDef under the one retention choice an author can make
+// for a success: keep every step. pruneFailuresDef is the mirror, the one
+// choice they can make for a failure.
+const keepAllDef = shoutDef + `
+retention:
+  on_success: keep_all
+`
+
+const pruneFailuresDef = shoutDef + `
+retention:
+  on_failure: report_only
+`
+
+// threadCheckpoints counts what a thread still holds in the store agent
+// run wrote, which is the only view of what retention kept.
+func threadCheckpoints(t *testing.T, home, thread string) int {
+	t.Helper()
+	cp, err := engine.OpenSQLite(filepath.Join(home, "checkpoints.db"))
+	if err != nil {
+		t.Fatalf("opening the checkpoint store: %v", err)
+	}
+	defer cp.Close()
+	saved, err := cp.List(context.Background(), thread)
+	if err != nil {
+		t.Fatalf("listing thread %s: %v", thread, err)
+	}
+	return len(saved)
+}
+
+// Every graph declares a retention policy and agent run applied none: it
+// never called Retain, so six runs of a four-node graph left 24
+// checkpoints. The loop both commands finish a run through applies the
+// graph's policy once the run has reached its end. A success keeps its
+// final checkpoint only, a failure keeps every step, an author's keep_all
+// is honoured, and a run "agent resume" finishes is retained the same way
+// one "agent run" finishes is.
+func TestAgentRunAppliesTheGraphsRetentionPolicy(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "shout.yaml", shoutDef)
+
+	code, _, stderr := runCLI(t, home, "--thread", "done", "--allow", "uppercase", "--set", `parts=["ok"]`, path)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "done"); got != 1 {
+		t.Errorf("a successful run holds %d checkpoints, want only its last under report_only", got)
+	}
+
+	// assemble_brief joins strings, so numbers fail it.
+	code, _, stderr = runCLI(t, home, "--thread", "broken", "--set", "parts=[1,2]", path)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "broken"); got != 2 {
+		t.Errorf("a failed run holds %d checkpoints, want both the seed and the failure kept under keep_all", got)
+	}
+
+	keep := write(t, "keep.yaml", keepAllDef)
+	code, _, stderr = runCLI(t, home, "--thread", "kept", "--allow", "uppercase", "--set", `parts=["ok"]`, keep)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "kept"); got != 4 {
+		t.Errorf("a successful run under keep_all holds %d checkpoints, want all 4", got)
+	}
+
+	prune := write(t, "prune.yaml", pruneFailuresDef)
+	code, _, stderr = runCLI(t, home, "--thread", "pruned", "--set", "parts=[1,2]", prune)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "pruned"); got != 1 {
+		t.Errorf("a failed run under report_only holds %d checkpoints, want only the failure", got)
+	}
+
+	// No rule matches, so the run parks at the tool node and is finished by
+	// a resume, which reaches the same loop.
+	code, _, stderr = runCLI(t, home, "--thread", "resumed", "--set", `parts=["ok"]`, path)
+	if code != exitParked {
+		t.Fatalf("exit code = %d, want %d (parked)\nstderr:\n%s", code, exitParked, stderr)
+	}
+	if got := threadCheckpoints(t, home, "resumed"); got != 3 {
+		t.Fatalf("a parked run holds %d checkpoints, want the 3 it wrote: nothing is pruned while it waits", got)
+	}
+	code, _, stderr = resumeCLI(t, home, path, "resumed", "approve")
+	if code != 0 {
+		t.Fatalf("resume exit code = %d, want 0\nstderr:\n%s", code, stderr)
+	}
+	if got := threadCheckpoints(t, home, "resumed"); got != 1 {
+		t.Errorf("a run finished by resume holds %d checkpoints, want only its last under report_only", got)
+	}
+}
+
+// registryKinds reports which node kinds a registry has a backend for, by
+// what it will say about a node of each without dispatching it: a backend
+// that describes its kind answers Describes, and one that parks answers
+// AskRoutes. A kind with no backend answers neither, which is how a
+// Registry says so. Human is in the list because a Registry has no backend
+// for it by design, and the two tables have to agree on that too.
+func registryKinds(r *engine.Registry) map[engine.NodeKind]bool {
+	out := map[engine.NodeKind]bool{}
+	for _, k := range []engine.NodeKind{engine.KindFunction, engine.KindTool, engine.KindModel, engine.KindAgent, engine.KindHuman} {
+		n := &engine.Node{ID: "probe", Kind: k}
+		out[k] = r.Describes(n) || r.AskRoutes(n) != nil
+	}
+	return out
+}
+
+// registryTools reports which of the tools this build ships a registry
+// dispatches, by the question engine.ValidateContracts asks of a tool
+// node: a tool the registry holds answers RequiredArgs with a list, empty
+// or not, and one it does not hold answers nil. The candidates are named
+// by their constructors rather than as strings, so a tool renamed or
+// removed from the build is a compile error here and not a probe of
+// nothing.
+func registryTools(r *engine.Registry) map[string]bool {
+	out := map[string]bool{}
+	for _, t := range []tools.Tool{
+		tools.Uppercase,
+		tools.Add,
+		tools.DocumentExtractTool(""),
+		memory.LoadMemoryTool(nil),
+		memory.ReadMemoryTool(nil),
+		memory.UpdateMemoryTool(nil, nil),
+	} {
+		n := &engine.Node{ID: "probe", Kind: engine.KindTool, Tool: &engine.ToolNode{Tool: t.Name}}
+		out[t.Name] = r.RequiredArgs(n) != nil
+	}
+	return out
+}
+
+// agent validate and agent run have to check and dispatch against one
+// table, or a graph validate passes dies at run time, which is the late
+// failure contract validation exists to prevent. A run's table depends on
+// one configuration choice, memory, and validate takes no memory
+// configuration, so validate builds the table a run with memory configured
+// dispatches against, over no store, since it dispatches nothing. This
+// pins that the two agree on every kind and every tool the build ships,
+// memory's included, and that agreeing is not merely agreeing on absence.
+func TestValidateChecksTheTableRunDispatches(t *testing.T) {
+	ctx := context.Background()
+	store, err := memory.Open(ctx, t.TempDir(), memory.Options{})
+	if err != nil {
+		t.Fatalf("opening a memory store: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	spans, err := observability.OpenSQLiteRecorder(filepath.Join(t.TempDir(), "spans.db"))
+	if err != nil {
+		t.Fatalf("opening the span store: %v", err)
+	}
+	t.Cleanup(func() { spans.Close() })
+
+	// The table runDefinition builds when --memory-dir and --memory-group
+	// are given, through the same call it makes.
+	runs, err := registryOver(permissions.RuleSet{}, spans, &models.Runner{}, store, nil, t.TempDir())
+	if err != nil {
+		t.Fatalf("registryOver: %v", err)
+	}
+	checks, err := validationRegistry()
+	if err != nil {
+		t.Fatalf("validationRegistry: %v", err)
+	}
+
+	if got, want := registryKinds(checks), registryKinds(runs); !maps.Equal(got, want) {
+		t.Errorf("validate has backends for %v, run for %v", got, want)
+	}
+	if got, want := registryTools(checks), registryTools(runs); !maps.Equal(got, want) {
+		t.Errorf("validate dispatches %v, run dispatches %v", got, want)
+	}
+	for name, has := range registryTools(runs) {
+		if !has {
+			t.Errorf("neither table dispatches %s, so agreeing on it proves nothing", name)
+		}
+	}
+}
+
+// memMiscalledDef calls update_memory without two of the arguments its
+// schema requires. A run with memory configured refuses it at its contract
+// check, before anything runs, and validate has to refuse it the same way
+// rather than pass it with a warning that the tool is unimplemented.
+const memMiscalledDef = `
+version: v1
+name: memmiscalled
+entry: remember
+
+state:
+  group:        string
+  memory_write: object
+
+nodes:
+  remember:
+    kind: tool
+    tool: update_memory
+    args:
+      group: group
+`
+
+func TestValidateRefusesAMiscalledMemoryTool(t *testing.T) {
+	path := write(t, "miscalled.yaml", memMiscalledDef)
+
+	var stdout, stderr bytes.Buffer
+	code := validateFile(path, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1: a memory tool called wrongly must be refused, as a run with memory configured refuses it\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"failed contract validation", `does not map arg "tier"`, `does not map arg "content"`} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+		}
 	}
 }

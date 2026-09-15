@@ -127,6 +127,16 @@ func BuildReport(ctx context.Context, cp Checkpointer, threadID, graph string) (
 // A run that has not finished is left alone. So is one parked for a person,
 // where the checkpoint is the pending work.
 //
+// So is a thread another graph ran, which its newest checkpoint says by
+// fingerprint (see ofAnotherGraph). What to keep of a run is the business
+// of the graph that ran it, and g's policy says nothing about that graph's
+// threads: a pass under g that reached one, as a sweep over Threads would,
+// would prune a run under a policy its own definition may not have set,
+// the mistake ExpireApprovals refuses to make for a parked thread. g is
+// required, where the sweep tolerates none, because the policy comes off
+// it: with no graph in hand nothing says what to keep, and taking the
+// default would prune a thread whose graph said keep_all.
+//
 // status is the caller's account of how the run ended, and the thread's
 // newest checkpoint has to still agree with it. Rewind is what ordinarily
 // makes the two disagree: it appends the step it went back to as a new
@@ -142,14 +152,17 @@ func BuildReport(ctx context.Context, cp Checkpointer, threadID, graph string) (
 // of an account that has gone stale. Nothing is lost by waiting: the next
 // caller to finish that thread reads its own outcome off it and prunes
 // then, and pruning is the one thing here that cannot be taken back.
-func Retain(ctx context.Context, cp Checkpointer, threadID string, policy Retention, status RunStatus) (int, error) {
+func Retain(ctx context.Context, cp Checkpointer, g *Graph, threadID string, status RunStatus) (int, error) {
+	if g == nil {
+		return 0, errors.New("retain needs a graph: its policy says what to keep, and its fingerprint says which threads are its to keep it of")
+	}
 	if !status.Terminal() {
 		return 0, nil
 	}
 
-	keep := policy.OnSuccess
+	keep := g.Retention.OnSuccess
 	if status.Failure() {
-		keep = policy.OnFailure
+		keep = g.Retention.OnFailure
 	}
 	if keep == RetainKeepAll {
 		return 0, nil
@@ -162,7 +175,7 @@ func Retain(ctx context.Context, cp Checkpointer, threadID string, policy Retent
 		}
 		return 0, err
 	}
-	if head.Status != status {
+	if head.Status != status || ofAnotherGraph(head, g.Fingerprint()) {
 		return 0, nil
 	}
 	return cp.Prune(ctx, threadID, []int{head.Seq})
@@ -381,9 +394,9 @@ func askChoices(n *Node, r Runner) (prompt string, routes []string) {
 	return "", asker.AskRoutes(n)
 }
 
-// ofAnotherGraph reports whether a parked checkpoint was written by a graph
-// other than the one with the given fingerprint, which makes it that
-// graph's to judge and describe rather than this one's.
+// ofAnotherGraph reports whether a checkpoint was written by a graph other
+// than the one with the given fingerprint, which makes its thread that
+// graph's to judge, describe or prune rather than this one's.
 //
 // A checkpoint with no fingerprint was written before the field existed.
 // That is unknown rather than another's, the reading checkDefinition gives

@@ -293,6 +293,11 @@ func runDefinition(o runOptions, stdout, stderr io.Writer) int {
 // and discardRunMemory for the ordering, conflict, and crash-replay
 // decisions. A nil mem settles nothing, which is what an unconfigured run
 // wants.
+//
+// Each exit from a finished run also applies the graph's retention policy
+// to the thread's checkpoints (see retainThread), after the run's own
+// report for the same reason and before memory settles, so the two
+// commands retain alike as well.
 func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
 	g := e.Graph
 
@@ -306,6 +311,7 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 			fmt.Fprintf(stderr, "thread %s failed\n", threadID)
 		}
 		fmt.Fprintln(stderr, err)
+		retainThread(ctx, e, threadID, final, stderr)
 		discardRunMemory(ctx, mem, threadID, stderr)
 		return 1
 	}
@@ -314,6 +320,7 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 	case engine.StatusSucceeded:
 		fmt.Fprintf(stdout, "thread %s succeeded at checkpoint %d\n", threadID, final.Seq)
 		writeState(stdout, g, final.State)
+		retainThread(ctx, e, threadID, final, stderr)
 		return mergeRunMemory(ctx, mem, threadID, stderr)
 
 	case engine.StatusAwaitingApproval:
@@ -323,8 +330,40 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 	default:
 		fmt.Fprintf(stderr, "thread %s ended %s at checkpoint %d\n", threadID, final.Status, final.Seq)
 		writeState(stderr, g, final.State)
+		retainThread(ctx, e, threadID, final, stderr)
 		discardRunMemory(ctx, mem, threadID, stderr)
 		return 1
+	}
+}
+
+// retainThread applies the graph's retention policy to the thread a run
+// just finished on, from every exit driveToCompletion takes out of a
+// finished run, so "agent run" and "agent resume" retain alike. Until it
+// was called the policy every graph declares was applied by nothing, and
+// every intermediate checkpoint of every run stayed on disk.
+//
+// final is the checkpoint the run ended on, and its status is what Retain
+// is told. Retain refuses to prune when the thread's head disagrees with
+// the status it is given, since that means the thread has moved past the
+// run the caller saw end, and final is that head as the run itself read
+// it back rather than a status summarised from an exit code. A run that
+// ended before it wrote one, which is a store failing on the way to
+// recording a failure, has nothing to retain.
+//
+// Problems are reported and swallowed, the way discardRunMemory's are:
+// the run's outcome is already decided and on the terminal, pruning is
+// housekeeping, and a prune that could not happen leaves every checkpoint
+// where it was, which is the side to fail on. WithoutCancel for the reason
+// mergeRunMemory gives, and more so, since a Ctrl+C is how a run becomes
+// cancelled and must not also abort what its graph's policy says to do
+// with the record of it. Quiet otherwise: what the policy keeps is what
+// the author declared.
+func retainThread(ctx context.Context, e *engine.Executor, threadID string, final *engine.Checkpoint, stderr io.Writer) {
+	if final == nil {
+		return
+	}
+	if _, err := engine.Retain(context.WithoutCancel(ctx), e.Checkpointer, e.Graph, threadID, final.Status); err != nil {
+		fmt.Fprintf(stderr, "also: applying thread %s's retention policy failed, so every checkpoint is kept: %v\n", threadID, err)
 	}
 }
 
@@ -365,11 +404,6 @@ func expireStaleApprovals(ctx context.Context, cp engine.Checkpointer, g *engine
 // its table, and knows which definition it is about to run, so it
 // configures all three itself and hands them to registryOver, which this
 // is a shorthand for.
-//
-// Unrooted is right for the callers that reach for the shorthand: they
-// are checking that a definition's nodes have runners, not running it, and
-// a validation that read a document off the disk would be doing something
-// nobody asked it to.
 func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL string, mem *memory.Store) (*engine.Registry, error) {
 	return registryOver(rules, rec, models.NewRunner(modelURL), mem, nil, "")
 }
@@ -383,6 +417,20 @@ func newRegistry(rules permissions.RuleSet, rec observability.Recorder, modelURL
 // returns for a store with no vector tier. docRoot is the one directory
 // document_extract may read, and empty means it reads nothing.
 func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot string) (*engine.Registry, error) {
+	return dispatchTable(rules, rec, model, mem, embed, docRoot, mem != nil)
+}
+
+// dispatchTable is registryOver with the one thing a run's configuration
+// decides about the table spelled out: whether the memory tools are in
+// it. A run puts them in when it has a store to dispatch them to and
+// leaves them out otherwise, so a graph naming one fails as an
+// unregistered tool rather than against a store nobody configured.
+// validationRegistry puts them in over no store at all. It dispatches
+// nothing, and the table it checks a definition against has to be the
+// table a run with memory configured would dispatch it against, or a
+// memory tool called wrongly passes validate with a warning that the tool
+// is unimplemented and is refused by that run (agentworker-c6y).
+func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model *models.Runner, mem *memory.Store, embed memory.Embedder, docRoot string, memoryTools bool) (*engine.Registry, error) {
 	toolReg := tools.NewRegistry()
 	// The two illustrative tools internal/tools ships, plus the document
 	// extractor builtin:ingest calls, which has to be here or that
@@ -413,7 +461,8 @@ func registryOver(rules permissions.RuleSet, rec observability.Recorder, model *
 		// builds exactly the request it built before memory existed.
 		model.SystemPrompt = mem
 		model.Recorder = rec
-
+	}
+	if memoryTools {
 		// The memory tools join the same registry as the builtins, so
 		// they are permission-gated and spanned like every other tool.
 		for _, t := range []tools.Tool{
@@ -808,6 +857,13 @@ func initialWrites(g *engine.Graph, sets []string) (engine.Writes, error) {
 // channelValue reads one --set value as the type its channel declares.
 // Array and object take JSON, which is the only notation that can express
 // them and the one the state itself is stored in.
+//
+// They are read by the store's own decode rather than by json.Unmarshal,
+// which reads every number as a float64 and so rounds an integer past 2^53
+// to its neighbour here, at the entry point, before anything stores it. A
+// state number's identity is the decimal it was written as, and the rule
+// that says so belongs to the checkpoint decode (engine.DecodeChannelValue),
+// not to a second spelling of it here.
 func channelValue(c engine.Channel, raw string) (any, error) {
 	switch c.Type {
 	case engine.TypeString:
@@ -835,20 +891,31 @@ func channelValue(c engine.Channel, raw string) (any, error) {
 		return b, nil
 
 	case engine.TypeArray:
-		var v []any
-		if err := json.Unmarshal([]byte(raw), &v); err != nil {
-			return nil, fmt.Errorf("channel %q holds an array, and %q is not JSON for one: %w", c.Name, raw, err)
+		v, err := engine.DecodeChannelValue([]byte(raw))
+		if arr, ok := v.([]any); ok {
+			return arr, nil
 		}
-		return v, nil
+		return nil, notJSONFor(c, "an array", raw, err)
 
 	case engine.TypeObject:
-		var v map[string]any
-		if err := json.Unmarshal([]byte(raw), &v); err != nil {
-			return nil, fmt.Errorf("channel %q holds an object, and %q is not JSON for one: %w", c.Name, raw, err)
+		v, err := engine.DecodeChannelValue([]byte(raw))
+		if obj, ok := v.(map[string]any); ok {
+			return obj, nil
 		}
-		return v, nil
+		return nil, notJSONFor(c, "an object", raw, err)
 	}
 	return nil, fmt.Errorf("channel %q has type %s, which this build cannot read off a command line", c.Name, c.Type)
+}
+
+// notJSONFor says a --set value is not the array or object its channel
+// holds: with the decoder's reason when it had one, and without when the
+// value was JSON for some other shape, which the decoder has no complaint
+// about.
+func notJSONFor(c engine.Channel, shape, raw string, err error) error {
+	if err != nil {
+		return fmt.Errorf("channel %q holds %s, and %q is not JSON for one: %w", c.Name, shape, raw, err)
+	}
+	return fmt.Errorf("channel %q holds %s, and %q is not JSON for one", c.Name, shape, raw)
 }
 
 // newThreadID makes an id a person can read off the terminal and type back
