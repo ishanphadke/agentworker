@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -466,6 +467,55 @@ func TestMountRefusesAToolNamedLikeAReservedOne(t *testing.T) {
 		t.Fatalf("Mount with nothing reserved: %v", err)
 	}
 	m.Close()
+}
+
+// A tool whose name the rule grammar cannot spell is ungovernable: no
+// deny, ask or allow can name it, every call to it is the default ask,
+// and a grant written for it is a rule the grants file can never load
+// again, which is how "agent resume --grant" once bricked a thread. So a
+// server offering one is refused the moment it lists it, before the next
+// server starts, naming the server, the tool and the character, and is
+// closed on the way out. Each name here fails the grammar in its own way:
+// a colon, a slash, a space, a letter outside ASCII, whitespace the
+// parser would trim into a different name, and a parenthesis the parser
+// would read as a pattern on a shorter name.
+func TestMountRefusesAToolNoRuleCanName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		char string
+	}{
+		{"a:b", "':'"},
+		{"fs/read", "'/'"},
+		{"with space", "' '"},
+		{"üñí", "'ü'"},
+		{" padded", "' '"},
+		{"a(b)", "'('"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exited := filepath.Join(t.TempDir(), "exited")
+			t.Setenv(mcptest.ExitFileEnv, exited)
+			srv := fakeServer()
+			srv.Args = append(srv.Args, mcptest.AlsoOffer, tc.name)
+
+			m, err := Mount(context.Background(), Config{Servers: map[string]Server{"fake": srv}}, nil, &syncBuffer{})
+			if err == nil {
+				names := []string{}
+				for _, tool := range m.Tools() {
+					names = append(names, tool.Name)
+				}
+				m.Close()
+				t.Fatalf("a server offering %q mounted with tools %q, and no permission rule can name that tool", tc.name, names)
+			}
+			for _, want := range []string{`server "fake"`, fmt.Sprintf("%q", tc.name), tc.char, "no permission rule can name"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %v, want it to mention %s", err, want)
+				}
+			}
+			if _, err := os.Stat(exited); err != nil {
+				t.Errorf("the server is still running after Mount refused it: %v", err)
+			}
+		})
+	}
 }
 
 func TestMountRefusesAServerThatDoesNotStart(t *testing.T) {

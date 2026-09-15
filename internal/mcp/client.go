@@ -15,6 +15,7 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/permissions"
 	"github.com/ishanphadke/agentworker/internal/tools"
 )
 
@@ -51,6 +52,10 @@ type Mounts struct {
 // server's tools are known only once it has answered tools/list, so
 // there is no lazy start that keeps the contract pass honest.
 //
+// A server offering a tool whose name no permission rule can spell is
+// refused the moment it lists it: every call to such a tool would be the
+// default ask with no rule able to deny, ask about or allow it, and a
+// grant written for it would fail every later load of the grants file.
 // Two servers offering a tool by the same name is refused rather than
 // resolved, because a rule names a tool and a graph names a tool, and
 // neither says which server it meant. So is a server offering a name in
@@ -76,6 +81,10 @@ func Mount(ctx context.Context, cfg Config, reserved map[string]string, stderr i
 		}
 		m.sessions = append(m.sessions, session)
 		for _, t := range listed {
+			if err := nameable(t.Name); err != nil {
+				m.Close()
+				return nil, fmt.Errorf("mcp: server %q offers a tool named %q, which no permission rule can name, so no deny, ask or allow could govern it and a grant for it would be a rule the grants file could never load: %w", name, t.Name, err)
+			}
 			if what, taken := reserved[t.Name]; taken {
 				m.Close()
 				return nil, fmt.Errorf("mcp: server %q offers a tool named %q, which this build reserves for %s, and a graph naming it must reach the same implementation on every machine", name, t.Name, what)
@@ -89,6 +98,25 @@ func Mount(ctx context.Context, cfg Config, reserved map[string]string, stderr i
 		}
 	}
 	return m, nil
+}
+
+// nameable reports why no permission rule could name a tool called name,
+// or nil when a bare rule spells it exactly. The test is the parser's own
+// rather than a copy of its charset, so it cannot drift from what
+// permissions.ParseRule accepts: a name is nameable when parsing it as a
+// rule gives back a bare rule for that very name. Otherwise the character
+// reported is the first the parser refuses on its own, since a colon, a
+// slash, a space or a parenthesis each fail as a one-character rule.
+func nameable(name string) error {
+	if r, err := permissions.ParseRule(name); err == nil && r.Bare() && r.Tool == name {
+		return nil
+	}
+	for _, c := range name {
+		if r, err := permissions.ParseRule(string(c)); err != nil || r.Tool != string(c) {
+			return fmt.Errorf("a rule's tool name may hold letters, digits, '_', '-' and '.', not %q", c)
+		}
+	}
+	return errors.New("a rule's tool name cannot be empty")
 }
 
 // Tools returns the mounted tools, in server-name order and then the

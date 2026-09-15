@@ -369,7 +369,16 @@ func readGrants(home, thread string) ([]string, error) {
 // appendGrant adds rule to a thread's grants, creating the file the first
 // time. It is idempotent: granting the same surface twice leaves one rule,
 // so a person who approves the same call twice does not grow the file.
+//
+// The rule is parsed before anything is read or written, because the file
+// is loaded back through ParseRuleSet on every later resume of the thread:
+// one rule it rejects would fail each of those at rule loading, with no
+// way back short of editing the file by hand. A rule that would not load
+// is refused here, whatever path built it.
 func appendGrant(home, thread, rule string) error {
+	if _, err := permissions.ParseRule(rule); err != nil {
+		return fmt.Errorf("thread %q grants: refusing to write %s, which the grants file could not load back: %w", thread, rule, err)
+	}
 	have, err := readGrants(home, thread)
 	if err != nil {
 		return err

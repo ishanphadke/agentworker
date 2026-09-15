@@ -274,6 +274,80 @@ func TestAgentResumeGrantEscapesTheSurface(t *testing.T) {
 	}
 }
 
+// The first gate against a tool no rule can name, at the CLI: a server
+// offering fs/read is refused before the run's first node, naming the
+// server, the tool and the slash, and is closed. Nothing parks, so no
+// grant is ever asked for on a name the grants file could not load.
+func TestAgentRunRefusesAMountedToolNoRuleCanName(t *testing.T) {
+	home := t.TempDir()
+	exited := filepath.Join(t.TempDir(), "exited")
+	t.Setenv(mcptest.ExitFileEnv, exited)
+	body := fmt.Sprintf("mcp:\n  fake:\n    command: %q\n    args: [%q, %q, %q]\n", os.Args[0], mcptest.Arg, mcptest.AlsoOffer, "fs/read")
+	if err := os.WriteFile(filepath.Join(home, mcpName), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := write(t, "mcpecho.yaml", mcpEchoDef)
+
+	code, stdout, stderr := runCLI(t, home, "--set", "text=hi", "--thread", "mcp-unnameable", path)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1: the server offering fs/read was mounted\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	for _, want := range []string{`server "fake"`, `"fs/read"`, `'/'`} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr does not say %s:\n%s", want, stderr)
+		}
+	}
+	if strings.Contains(stdout, "running") {
+		t.Errorf("the run started anyway:\n%s", stdout)
+	}
+	if _, err := os.Stat(exited); err != nil {
+		t.Errorf("the refused server is still running: %v", err)
+	}
+}
+
+// The second gate, behind the first: appendGrant parses the rule it is
+// about to write and refuses one the grants file could not load back,
+// so no path, now or later, can corrupt the file. The attack it closes
+// was "agent resume --grant" writing fs/read({"text":"hello"}) for a
+// thread parked on that tool, after which every resume failed loading
+// the grants with "invalid character '/' in tool name" and the thread
+// could not be re-run. Here the thread parks on a tool the mount accepts,
+// its grants file is attacked directly with the rule the old code wrote,
+// and the refusal has to leave the file as it was and the thread
+// resumable, grant and all.
+func TestAppendGrantRefusesARuleTheGrantsFileCouldNotLoad(t *testing.T) {
+	home := t.TempDir()
+	writeFakeMCP(t, home)
+	path := write(t, "mcpecho.yaml", mcpEchoDef)
+
+	code, stdout, stderr := runCLI(t, home, "--set", "text=hi", "--thread", "mcp-attacked", path)
+	if code != exitParked {
+		t.Fatalf("exit code = %d, want %d\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+
+	const attack = `fs/read({"text":"hello"})`
+	if err := appendGrant(home, "mcp-attacked", attack); err == nil {
+		t.Errorf("appendGrant wrote %s, a rule the grants file cannot load", attack)
+	} else if !strings.Contains(err.Error(), attack) || !strings.Contains(err.Error(), `'/'`) {
+		t.Errorf("appendGrant refused with %v, want it to name the rule and the character", err)
+	}
+	if _, err := os.Stat(grantPath(home, "mcp-attacked")); err == nil {
+		t.Errorf("a grants file exists after the refusal: %s", grantPath(home, "mcp-attacked"))
+	}
+
+	code, stdout, stderr = resumeCLI(t, home, "--grant", path, "mcp-attacked", "approve")
+	if code != 0 {
+		t.Fatalf("resume after the refused grant exited %d, want 0: the thread is bricked\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, `fake_echo = "echo: hi"`) {
+		t.Errorf("the resumed run does not carry the approved call's write:\n%s", stdout)
+	}
+	grants, err := readGrants(home, "mcp-attacked")
+	if err != nil || len(grants) != 1 || grants[0] != `fake_echo({"text":"hi"})` {
+		t.Errorf("grants = %v, %v; want exactly the one the resume granted", grants, err)
+	}
+}
+
 // The contract pass a run makes covers a mounted tool: its required
 // parameters are the server's own, so a node missing one is refused
 // before anything runs rather than failing at the server.
