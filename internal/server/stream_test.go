@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -418,3 +419,73 @@ type unflushable struct{ rec *httptest.ResponseRecorder }
 func (u unflushable) Header() http.Header         { return u.rec.Header() }
 func (u unflushable) Write(b []byte) (int, error) { return u.rec.Write(b) }
 func (u unflushable) WriteHeader(status int)      { u.rec.WriteHeader(status) }
+
+// callStream is one GET of a stream expected to be refused before it
+// becomes one. The deadline is what turns a request the guard let
+// through into a failed test rather than a hung one: a served stream
+// holds its connection open until somebody ends it.
+func callStream(t *testing.T, ts *httptest.Server, path string) (int, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", ts.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	res, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(body)
+}
+
+// The stream endpoint judges its thread id the way its three sibling
+// {thread} routes do, against the same inputs.
+//
+// The id only keys a subscription today, so nothing reaches the
+// filesystem through it, and that is the reason to close it now rather
+// than a reason not to: a publisher keyed by the id the caller sent is
+// one edit away from being a path, and the guard costs a line. The mux
+// is not the guard either, for the reason checkThread gives: a literal
+// slash 404s, but "..%2F..%2Fpwn" is unescaped into PathValue and
+// arrives looking like an ordinary id.
+func TestAStreamThreadIdIsOnePathSegment(t *testing.T) {
+	ts, _, s := serveStreaming(t)
+	for _, thread := range []string{"../../../tmp/pwn", "../../etc", "a\x00b", "....", "x y"} {
+		escaped := url.PathEscape(thread)
+		status, body := callStream(t, ts, "/threads/"+escaped+"/stream")
+		if status != http.StatusBadRequest || !strings.Contains(body, "is not a thread id") {
+			t.Errorf("stream of %q (sent as %q): status %d, want 400 refusing the id\n%s", thread, escaped, status, body)
+		}
+	}
+	if _, thread := s.subscribedTo(); thread != "" {
+		t.Errorf("a refused thread id reached the backend as a subscription: %q", thread)
+	}
+
+	// What the daemon itself generates still streams, and the guard
+	// runs before the subscription rather than after it.
+	for _, thread := range []string{"hello-world-a1b2c3d4", "----a1b2c3d4", "t.1_2"} {
+		res, cancel := open(t, ts, "/threads/"+thread+"/stream")
+		if res.StatusCode != http.StatusOK {
+			t.Errorf("thread %q was refused: status %d", thread, res.StatusCode)
+		}
+		if _, got := s.subscribedTo(); got != thread {
+			t.Errorf("subscribed to %q, want %q", got, thread)
+		}
+		cancel()
+	}
+}
+
+// A thread id the guard refuses is refused before the 503 a daemon with
+// no event source gives, since a request that is not a request is not
+// one the daemon's wiring gets to answer.
+func TestAStreamThreadIdIsJudgedBeforeTheEventSource(t *testing.T) {
+	ts := serveBackend(t, stubBackend(&calls{}))
+	status, body := callStream(t, ts, "/threads/"+url.PathEscape("../../etc")+"/stream")
+	if status != http.StatusBadRequest || !strings.Contains(body, "is not a thread id") {
+		t.Errorf("status %d, want 400 refusing the id\n%s", status, body)
+	}
+}

@@ -60,7 +60,21 @@ type Event struct {
 // starting the run is the only order a client can watch a run from its
 // first token, since POST /runs holds its connection until the run
 // finishes.
+//
+// The id is judged by checkThread all the same, as it is on every other
+// {thread} route. It keys a subscription here rather than a file, which
+// is a reason to close the hole cheaply now and not a reason to leave
+// one route out of a rule the package states: a publisher keyed by
+// whatever the caller sent is one edit away from being a path, and the
+// mux hands "..%2F..%2Fpwn" over as an ordinary-looking id.
 func (h *handler) stream(w http.ResponseWriter, r *http.Request) {
+	// Before anything the daemon's wiring decides, because an id that is
+	// not an id is a bad request whatever this daemon was built with.
+	thread := r.PathValue("thread")
+	if err := checkThread(thread); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if h.b.Events == nil {
 		writeError(w, http.StatusServiceUnavailable, "this daemon publishes no events, so there is nothing to stream: it was built without an event source")
 		return
@@ -73,7 +87,6 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	thread := r.PathValue("thread")
 	events, err := h.b.Events(r.Context(), thread)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("subscribing to %s: %v", thread, err))
