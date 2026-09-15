@@ -72,6 +72,16 @@ Reads the inbox: every thread the store holds that is waiting for a person, rend
 
 The scan is `Threads()` plus `Latest()` per thread, filtered on `awaiting_approval` (`engine.Pending`), which is O(threads) and unindexed. An indexed query is a later step taken against a real polling number, not up front.
 
+## agent spans
+
+```
+agentworker agent spans [--home DIR] <thread>
+```
+
+Reads the trace: every span the store holds for one thread, oldest first, each rendered as a block in the shape `agent list` uses, so a verdict reads the same way whether it is waiting or already given. Each block names the tool and the surface the rule was matched against, the verdict and the rule that produced it (or that no rule matched and the default applied), the outcome of a call that was allowed (ran, failed, timed out), a human answer and how long it took, an ask the sweep abandoned and how long it waited, and the memory commit a runner's prompt was served from. This is the read path the permission advisor is built over (`observability.Reader`), and the command is that reader with a renderer in front; it adds no logic of its own.
+
+It opens the span store the way `agent list` opens the checkpoint store, migrating an older file's columns forward on the way, and it creates nothing: a home with no `spans.db` says so and exits 0. A row the store holds that no build could have written is refused with the thread and sequence named rather than shown as fact.
+
 ## `agent resume`
 
 ```
