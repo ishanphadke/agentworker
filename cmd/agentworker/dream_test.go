@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/memory"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/permissions"
@@ -835,4 +836,95 @@ func TestRunDreamingRefusesAGroupTheStoreDoesNotHold(t *testing.T) {
 			t.Errorf("stdout does not say %q:\n%s", want, stdout.String())
 		}
 	})
+}
+
+// parkDream writes the checkpoint a dream that stopped to ask would
+// have left behind: a thread of the pass's own graph, waiting, stamped
+// at parkedAt. The fingerprint is the pass's, so what abandons it has to
+// be a sweep run under the pass's graph and not under any other.
+func parkDream(t *testing.T, home, thread string, parkedAt time.Time) {
+	t.Helper()
+	g, err := memory.Dreaming("notes")
+	if err != nil {
+		t.Fatalf("Dreaming: %v", err)
+	}
+	cp, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
+	if err != nil {
+		t.Fatalf("opening the checkpoint store: %v", err)
+	}
+	defer cp.Close()
+	if _, err := cp.Save(context.Background(), &engine.Checkpoint{
+		ThreadID:    thread,
+		Status:      engine.StatusAwaitingApproval,
+		Node:        "dream",
+		GraphName:   g.Name,
+		Fingerprint: g.Fingerprint(),
+		CreatedAt:   parkedAt,
+	}); err != nil {
+		t.Fatalf("parking %s: %v", thread, err)
+	}
+}
+
+// Nothing else in the build sweeps a dreaming thread. Housekeeping's
+// approval sweep is graph-aware by fingerprint and holds only the
+// definitions the schedule names, and the pass is a graph no file
+// holds, so a dream that stopped where nothing could answer it is
+// retired by the sweep at the head of the next dream and by nothing
+// else. Dropping that one line left every other test passing.
+func TestRunDreamingSweepsItsOwnExpiredApprovals(t *testing.T) {
+	home, dir := t.TempDir(), t.TempDir()
+	ids := seedDream(t, dir, "notes")
+	parkDream(t, home, "dreaming-longgone", time.Now().Add(-engine.DefaultApprovalExpiry-time.Hour))
+	parkDream(t, home, "dreaming-recent", time.Now().Add(-time.Minute))
+	model := &scriptedModel{replies: dreamReplies(ids)}
+
+	var stdout, stderr bytes.Buffer
+	code := runDreaming(context.Background(), runOptions{home: home, modelURL: model.start(t), memoryDir: dir, memoryGroup: "notes"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	if want := "abandoned parked threads past their approval expiry: dreaming-longgone"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+	}
+	if got := threadStatus(t, home, "dreaming-longgone"); got != engine.StatusApprovalAbandoned {
+		t.Errorf("the expired thread is %v, want it abandoned: nothing else would ever retire it", got)
+	}
+	// And only the expired one. A dream parked a minute ago is one this
+	// run has no business judging.
+	if got := threadStatus(t, home, "dreaming-recent"); got != engine.StatusAwaitingApproval {
+		t.Errorf("the freshly parked thread is %v, want it left waiting", got)
+	}
+}
+
+// The pass declares engine.DefaultRetention, whose failure half keeps
+// everything, because a failure is when someone wants to rewind and
+// look, and a dream fails unwatched at three in the morning with
+// nobody there to read the terminal. Declaring the zero Retention
+// instead prunes a failed dream to its last checkpoint and takes the
+// whole of what passed through its channels with it.
+func TestRunDreamingKeepsEveryCheckpointOfAFailedPass(t *testing.T) {
+	home, dir := t.TempDir(), t.TempDir()
+	ids := seedDream(t, dir, "notes")
+	model := &scriptedModel{replies: dreamReplies(ids)[2:3]}
+
+	var stdout, stderr bytes.Buffer
+	if code := runDreaming(context.Background(), runOptions{home: home, modelURL: model.start(t), memoryDir: dir, memoryGroup: "notes"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	failed := dreamThread(t, stdout.String())
+	if got := threadCheckpoints(t, home, failed); got < 2 {
+		t.Errorf("the failed dream holds %d checkpoints, want every step it wrote kept for a rewind", got)
+	}
+
+	// A success is retained the other way, so the assertion above is
+	// about the failure policy and not about retention being off.
+	model2 := &scriptedModel{replies: dreamReplies(ids)}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runDreaming(context.Background(), runOptions{home: home, modelURL: model2.start(t), memoryDir: dir, memoryGroup: "notes"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr.String())
+	}
+	if got := threadCheckpoints(t, home, dreamThread(t, stdout.String())); got != 1 {
+		t.Errorf("the successful dream holds %d checkpoints, want only its last", got)
+	}
 }
