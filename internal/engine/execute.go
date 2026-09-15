@@ -98,6 +98,29 @@ type Executor struct {
 
 	// MaxSteps overrides DefaultMaxSteps when set.
 	MaxSteps int
+
+	// Enter, when set, is called as the executor begins running a node,
+	// naming the node and the route the node before it left by. Nil is
+	// every run before anything watched one.
+	//
+	// It exists so a run in flight can be watched. The checkpoints say
+	// where a finished run went and the spans say what it did, and both
+	// are read afterwards; a person or a dashboard looking at a run now
+	// needs to know which node the output arriving belongs to. That is
+	// the whole of what this reports, and nothing in this package reads
+	// it back.
+	//
+	// The route is empty for the first nodes of a run, for the first
+	// nodes after a resume, since the transition that reached them
+	// happened in another process, and for a wait-mode join, which no
+	// single route led to. A node that continues (Result.More) is not
+	// entered again: it is one node still running, not a transition.
+	//
+	// Called on the goroutine running the step, before the node runs, so
+	// a consumer that could block belongs behind a channel of its own.
+	// It returns nothing: a watcher that has stopped watching is not a
+	// failed run.
+	Enter func(node, route string)
 }
 
 // Run executes a thread until it reaches a terminal state or parks waiting
@@ -128,6 +151,16 @@ func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error
 	}
 	if cur.Status.Terminal() || cur.Status == StatusAwaitingApproval {
 		return cur, nil
+	}
+
+	// entered names the nodes about to run and the route that reached
+	// each, which step reports to Enter. The frontier this process
+	// starts on is entered by no route: it is either the graph's entry
+	// or where a resume picked the thread up, and the transition that
+	// produced it is not this run's to report.
+	entered := make(map[string]string, len(cur.Next))
+	for _, id := range cur.Next {
+		entered[id] = ""
 	}
 
 	maxSteps := e.MaxSteps
@@ -165,7 +198,7 @@ func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error
 			return e.save(ctx, cur)
 		}
 
-		next, err := e.step(ctx, cur)
+		next, nextEntered, err := e.step(ctx, cur, entered)
 		if err != nil {
 			// Cancellation surfaces as a step error, since the store
 			// refuses writes on a dead context. It is not a failure of
@@ -182,7 +215,7 @@ func (e *Executor) Run(ctx context.Context, threadID string) (*Checkpoint, error
 		if next.Status == StatusAwaitingApproval {
 			return next, nil
 		}
-		cur = next
+		cur, entered = next, nextEntered
 	}
 }
 
@@ -278,7 +311,7 @@ func (e *Executor) seed(threadID string, initial Writes) (*Checkpoint, error) {
 }
 
 // step runs one super-step and saves the checkpoint that results.
-func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, error) {
+func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string]string) (*Checkpoint, map[string]string, error) {
 	// An answer reaches its Runner one step after Approve accepted it, and
 	// nothing pins the definition across that gap either: Approve may run
 	// in one process and the step that delivers the answer in another,
@@ -287,7 +320,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 	// changed cannot absorb it.
 	if cur.Answer != nil {
 		if err := checkDefinition(cur, e.Graph); err != nil {
-			return nil, &nodeError{node: cur.Answer.Node, err: err}
+			return nil, nil, &nodeError{node: cur.Answer.Node, err: err}
 		}
 	}
 
@@ -301,7 +334,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 	for _, id := range cur.Next {
 		n, ok := e.Graph.Node(id)
 		if !ok {
-			return nil, &nodeError{node: id, err: fmt.Errorf("node %q does not exist", id)}
+			return nil, nil, &nodeError{node: id, err: fmt.Errorf("node %q does not exist", id)}
 		}
 
 		var answer *Answer
@@ -309,12 +342,22 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			answer = cur.Answer
 		}
 
+		// Announced before the node runs, so whatever the node produces
+		// reaches a watcher after the event saying which node produced
+		// it. A node absent from entered is one continuing from the step
+		// before, which is not a transition.
+		if e.Enter != nil {
+			if route, ok := entered[id]; ok {
+				e.Enter(id, route)
+			}
+		}
+
 		res, err := e.runNodeIsolated(ctx, n, cur.State, attempts, answer)
 		if err != nil {
 			// The node is out of attempts. Its error route decides what
 			// happens next, and a node without one fails the run.
 			if !e.hasErrorRoute(id) {
-				return nil, &nodeError{node: id, err: fmt.Errorf("node %q failed with no error route: %w", id, err)}
+				return nil, nil, &nodeError{node: id, err: fmt.Errorf("node %q failed with no error route: %w", id, err)}
 			}
 			routes[id] = ErrorRoute
 			continue
@@ -325,7 +368,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			// that cannot resume is refused here rather than stopping the
 			// run for a person whose answer nothing could act on.
 			if _, ok := e.Runner.(Resumer); !ok {
-				return nil, &nodeError{node: id, err: fmt.Errorf("node %q parked, but its runner %T does not implement Resumer, so nothing could finish the call once a person answered", id, e.Runner)}
+				return nil, nil, &nodeError{node: id, err: fmt.Errorf("node %q parked, but its runner %T does not implement Resumer, so nothing could finish the call once a person answered", id, e.Runner)}
 			}
 
 			// id cannot finish this call and the whole run stops for a
@@ -338,7 +381,8 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 			// whatever side effect it had, but its Result is discarded
 			// here and it runs again on resume; see internal/tools' README
 			// for why that is a known limitation rather than a solved one.
-			return e.park(ctx, cur, id, res.ParkPayload, res.ParkSurface)
+			parked, err := e.park(ctx, cur, id, res.ParkPayload, res.ParkSurface)
+			return parked, nil, err
 		}
 
 		if len(res.Writes) > 0 {
@@ -352,12 +396,12 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 	}
 
 	if err := state.Merge(e.Graph.Channels, writes); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	next, settled, fired, abandoned, err := e.advance(cur, routes, continuing)
+	next, settled, fired, abandoned, nextEntered, err := e.advance(cur, routes, continuing)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	out := &Checkpoint{
@@ -380,7 +424,8 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint) (*Checkpoint, erro
 		out.Node = cur.Next[0]
 	}
 
-	return e.save(ctx, out)
+	saved, err := e.save(ctx, out)
+	return saved, nextEntered, err
 }
 
 // runNode runs one node, retrying inside the entry until it succeeds or the
@@ -473,18 +518,24 @@ func (e *Executor) dispatch(ctx context.Context, n *Node, s *State, answer *Answ
 // what an unequal branch length already breaks. An any-mode join activates
 // on the first arrival and absorbs the rest, which would otherwise be
 // indistinguishable from a second, unwanted run of the same node.
-func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing map[string]bool) (next []string, settled map[string][]string, fired map[string]bool, abandoned map[string]bool, err error) {
+func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing map[string]bool) (next []string, settled map[string][]string, fired map[string]bool, abandoned map[string]bool, entered map[string]string, err error) {
 	settled = cloneSettled(cur.Settled)
 	fired = cloneFired(cur.Fired)
 	abandoned = cloneFired(cur.Abandoned)
+	// Which of next is being entered, and by which route, for Enter.
+	// A node absent from it is one continuing rather than one arrived
+	// at, and a node present with an empty route arrived by no single
+	// one: see Executor.Enter.
+	entered = map[string]string{}
 
 	seen := map[string]bool{}
-	add := func(id string) {
+	add := func(id, route string) {
 		if seen[id] {
 			return
 		}
 		seen[id] = true
 		next = append(next, id)
+		entered[id] = route
 	}
 
 	// abandon records that a named predecessor has resolved without
@@ -498,7 +549,10 @@ func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing
 
 	for _, id := range cur.Next {
 		if continuing[id] {
-			add(id)
+			// One node still running, not a transition, so it is not
+			// entered again.
+			add(id, "")
+			delete(entered, id)
 			continue
 		}
 
@@ -535,14 +589,14 @@ func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing
 				continue
 			}
 			if len(ways) > 1 {
-				return nil, nil, nil, nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(ways))
+				return nil, nil, nil, nil, nil, fmt.Errorf("node %q emitted no route but has %d to choose from", id, len(ways))
 			}
 			label = ways[0]
 		}
 
 		targets, ok := edge.Targets(label)
 		if !ok {
-			return nil, nil, nil, nil, fmt.Errorf("node %q emitted route %q, which has no edge", id, label)
+			return nil, nil, nil, nil, nil, fmt.Errorf("node %q emitted route %q, which has no edge", id, label)
 		}
 
 		targeted := make(map[string]bool, len(targets))
@@ -567,7 +621,7 @@ func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing
 		for _, t := range targets {
 			n, hasNode := e.Graph.Node(t)
 			if !hasNode || n.Join == nil {
-				add(t)
+				add(t, label)
 				continue
 			}
 			if n.Join.Any {
@@ -575,7 +629,7 @@ func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing
 					continue // absorbed: a slower sibling arrived after the first
 				}
 				fired[t] = true
-				add(t)
+				add(t, label)
 				continue
 			}
 			// Wait mode: whether this arrival completes the join is
@@ -594,7 +648,9 @@ func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing
 			continue
 		}
 		delete(settled, n.ID)
-		add(n.ID)
+		// A wait-mode join is reached by every predecessor its list
+		// names, so no one route led to it.
+		add(n.ID, "")
 	}
 
 	sort.Strings(next)
@@ -607,10 +663,10 @@ func (e *Executor) advance(cur *Checkpoint, routes map[string]string, continuing
 	// predecessor the graph promised an arrival from that the run never
 	// produced, and reporting success would hide it.
 	if len(next) == 0 && len(settled) > 0 {
-		return nil, nil, nil, nil, deadlockError(settled)
+		return nil, nil, nil, nil, nil, deadlockError(settled)
 	}
 
-	return next, settled, fired, abandoned, nil
+	return next, settled, fired, abandoned, entered, nil
 }
 
 // joinsAwaiting returns the ids of every wait-mode join that names id as
@@ -901,7 +957,11 @@ func (e *Executor) Approve(ctx context.Context, threadID string, at int, route s
 		}
 	}
 
-	next, settled, fired, abandoned, err := e.advance(cur, map[string]string{cur.Node: route}, nil)
+	// The entered map is dropped: Approve writes the frontier and
+	// returns, and the Run that picks the thread up next re-seeds it,
+	// since the transition that produced it happened before that run and
+	// may have happened in another process. See Executor.Enter.
+	next, settled, fired, abandoned, _, err := e.advance(cur, map[string]string{cur.Node: route}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("approving %q on thread %q: %w", cur.Node, threadID, err)
 	}

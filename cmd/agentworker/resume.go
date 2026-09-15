@@ -49,6 +49,12 @@ type resumeOptions struct {
 	// only one of them means "inherit what the run used".
 	cli   threadOptions
 	given map[string]bool
+
+	// live is where this resumed run publishes itself while it runs,
+	// for a client watching over the API. The resumed half of a run is
+	// as watchable as the half that parked, and the zero value is what
+	// the command line builds: see broker.go.
+	live live
 }
 
 func runAgentResume(args []string, stdout, stderr io.Writer) int {
@@ -284,7 +290,7 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	}
 	defer mounts.Close()
 
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: ro.modelURL, Aliases: aliases}, mem, embed, docRoot, filepath.Join(home, transcriptsDir), mounts.Tools())
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: ro.modelURL, Aliases: aliases, Stream: o.live.delta}, mem, embed, docRoot, filepath.Join(home, transcriptsDir), mounts.Tools())
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -305,7 +311,7 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints}
+	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints, Enter: o.live.enter}
 
 	if _, err := e.Approve(ctx, o.thread, at, o.route, writes); err != nil {
 		fmt.Fprintf(stderr, "answering thread %s: %v\n", o.thread, err)

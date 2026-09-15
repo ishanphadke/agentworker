@@ -75,6 +75,11 @@ type runOptions struct {
 	// fresh run has none, so "agent run" leaves it empty.
 	grantThread string
 
+	// live is where this run publishes itself while it runs, for a
+	// client watching over the API. The zero value is nobody watching,
+	// which is what the command line builds: see broker.go.
+	live live
+
 	set   stringList
 	deny  stringList
 	ask   stringList
@@ -249,7 +254,7 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 	}
 	defer mounts.Close()
 
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed, docRoot, filepath.Join(home, transcriptsDir), mounts.Tools())
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases, Stream: o.live.delta}, mem, embed, docRoot, filepath.Join(home, transcriptsDir), mounts.Tools())
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -271,7 +276,7 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 		}
 	}
 
-	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints}
+	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints, Enter: o.live.enter}
 
 	if _, err := e.Start(ctx, threadID, initial); err != nil {
 		if errors.Is(err, engine.ErrThreadExists) {

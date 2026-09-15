@@ -76,7 +76,7 @@ func backendServer(t *testing.T, home string) api {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	b, closeStores, err := daemonBackend(ctx, home, "", filepath.Join(home, tokenName))
+	b, closeStores, err := daemonBackend(ctx, home, "", filepath.Join(home, tokenName), newBroker())
 	if err != nil {
 		t.Fatalf("daemonBackend: %v", err)
 	}

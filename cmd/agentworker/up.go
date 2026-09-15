@@ -161,7 +161,14 @@ func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int
 		hint = ""
 	}
 
-	backend, closeStores, err := daemonBackend(ctx, home, o.schedules, hint)
+	// The live view of whatever the API runs. It is created here, in
+	// the composition root, because it is the one thing that spans all
+	// three layers: it sets the model runner's consumer, the executor's
+	// node hook, and the API's event source, none of which knows about
+	// the others. See broker.go.
+	events := newBroker()
+
+	backend, closeStores, err := daemonBackend(ctx, home, o.schedules, hint, events)
 	if err != nil {
 		fmt.Fprintf(stderr, "up: %v\n", err)
 		return 1
@@ -231,7 +238,7 @@ func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int
 // so a client that disconnects mid-run does not cancel it and a stop of
 // the daemon does. A resume gets none, since resumeDefinition installs
 // its own interrupt handler exactly as "agent resume" does.
-func daemonBackend(ctx context.Context, home, schedules, tokenPath string) (server.Backend, func(), error) {
+func daemonBackend(ctx context.Context, home, schedules, tokenPath string, events *broker) (server.Backend, func(), error) {
 	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
 	if err != nil {
 		return server.Backend{}, nil, fmt.Errorf("opening the checkpoint store: %w", err)
@@ -263,6 +270,7 @@ func daemonBackend(ctx context.Context, home, schedules, tokenPath string) (serv
 	b := server.Backend{
 		TokenPath: tokenPath,
 		Spans:     spans,
+		Events:    events.Events,
 
 		Inbox: func(ctx context.Context, definition string) ([]engine.PendingAsk, error) {
 			g, err := load(definition)
@@ -298,7 +306,10 @@ func daemonBackend(ctx context.Context, home, schedules, tokenPath string) (serv
 					}
 				}
 			}
-			return ro.thread, runDefinition(ctx, ro, stdout, stderr)
+			ro.live = events.live()
+			return ro.thread, publishing(events, ro.thread, stderr, func(stderr io.Writer) int {
+				return runDefinition(ctx, ro, stdout, stderr)
+			})
 		},
 
 		Resume: func(thread string, r server.ResumeRequest, stdout, stderr io.Writer) int {
@@ -330,7 +341,10 @@ func daemonBackend(ctx context.Context, home, schedules, tokenPath string) (serv
 			override("--models", r.Models, &ro.cli.Models)
 			override("--memory-dir", r.MemoryDir, &ro.cli.MemoryDir)
 			override("--memory-group", r.MemoryGroup, &ro.cli.MemoryGroup)
-			return resumeDefinition(ro, stdout, stderr)
+			ro.live = events.live()
+			return publishing(events, thread, stderr, func(stderr io.Writer) int {
+				return resumeDefinition(ro, stdout, stderr)
+			})
 		},
 
 		Validate: func(r server.ValidateRequest, stdout, stderr io.Writer) int {
@@ -348,6 +362,28 @@ func daemonBackend(ctx context.Context, home, schedules, tokenPath string) (serv
 		},
 	}
 	return b, closeStores, nil
+}
+
+// publishing runs one thread's work with the broker publishing it, and
+// ends the stream when it finishes.
+//
+// It tees stderr so a run that failed can say why on the stream as well
+// as in the report, which is the one thing a watcher cannot read out of
+// the events themselves: what a client watching saw is the output up to
+// the point it stopped.
+//
+// A thread the request did not name and the daemon could not derive is
+// run without publishing. There is nothing for a client to have
+// subscribed to, since a subscription is keyed by the thread.
+func publishing(events *broker, thread string, stderr io.Writer, run func(stderr io.Writer) int) int {
+	if thread == "" {
+		return run(stderr)
+	}
+	done := events.begin(thread)
+	var failure strings.Builder
+	exit := run(io.MultiWriter(stderr, &failure))
+	done(exit, failure.String())
+	return exit
 }
 
 // load reads a definition the way every command does, with the loader's
