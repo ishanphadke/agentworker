@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -317,6 +318,148 @@ func TestCronAStepOverADayFieldIsStillAStar(t *testing.T) {
 			c := mustCron(t, tt.expr)
 			if got := c.Next(tt.after); !got.Equal(tt.want) {
 				t.Errorf("%s: Next(%v) = %v, want %v", c, tt.after, got, tt.want)
+			}
+		})
+	}
+}
+
+// An hour the clock repeats shows every reading in it twice, and an
+// expression read off the running clock fires at every showing in the
+// order the clock shows them: the first showing of 01:15 comes before the
+// second showing of 01:00. So the answer from inside the hour is the
+// earliest showing after the input across the readings, not the first
+// matching reading's next showing, and from inside the first pass the
+// readings already shown since the clock started repeating are shown
+// again after the input, so a quarter-hourly job at 01:45 EDT fires next
+// at 01:00 EST. Lord Howe Island sets its clock back half an hour, 02:00
+// becoming 01:30 on 2026-04-05, so 01:30 +11 is 14:30Z on the fourth and
+// 01:30 +10:30 is 15:00Z.
+func TestCronNextThroughARepeatedHourStaysOnTheRunningClock(t *testing.T) {
+	ny := zone(t, "America/New_York")
+	lordHowe := zone(t, "Australia/Lord_Howe")
+	nov1 := func(hourUTC, minute int) time.Time {
+		return time.Date(2026, time.November, 1, hourUTC, minute, 0, 0, time.UTC).In(ny)
+	}
+	apr4 := func(hourUTC, minute int) time.Time {
+		return time.Date(2026, time.April, 4, hourUTC, minute, 0, 0, time.UTC).In(lordHowe)
+	}
+	tests := []struct {
+		name        string
+		expr        string
+		after, want time.Time
+	}{
+		{"quarter hours, first pass", "*/15 * * * *", nov1(5, 0), nov1(5, 15)},
+		{"quarter hours, end of the first pass", "*/15 * * * *", nov1(5, 45), nov1(6, 0)},
+		{"quarter hours, second pass", "*/15 * * * *", nov1(6, 0), nov1(6, 15)},
+		{"halves, first pass", "0,30 * * * *", nov1(5, 0), nov1(5, 30)},
+		{"halves, end of the first pass", "0,30 * * * *", nov1(5, 30), nov1(6, 0)},
+		{"halves, out of the repeated hour", "0,30 * * * *", nov1(6, 30), nov1(7, 0)},
+		{"every minute, first pass", "* * * * *", nov1(5, 0), nov1(5, 1)},
+		{"every minute, end of the first pass", "* * * * *", nov1(5, 59), nov1(6, 0)},
+		{"hourly from inside the first pass", "0 * * * *", nov1(5, 30), nov1(6, 0)},
+		{"lord howe quarter hours, first pass", "*/15 * * * *", apr4(14, 30), apr4(14, 45)},
+		{"lord howe quarter hours, end of the first pass", "*/15 * * * *", apr4(14, 45), apr4(15, 0)},
+		{"lord howe quarter hours, second pass", "*/15 * * * *", apr4(15, 0), apr4(15, 15)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) { checkNext(t, tt.expr, tt.after, tt.want) })
+	}
+}
+
+// firings chains Next from after until it answers until or later, and
+// returns every firing strictly between, with a deadline so a walk that
+// loops fails the test rather than hanging it.
+func firings(t *testing.T, c Cron, after, until time.Time) []time.Time {
+	t.Helper()
+	var got []time.Time
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for from := after; ; {
+			next := c.Next(from)
+			if next.IsZero() || !next.Before(until) {
+				return
+			}
+			got = append(got, next)
+			from = next
+		}
+	}()
+	select {
+	case <-done:
+		return got
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s: chaining Next from %v did not reach %v within 30s", c, after, until)
+		return nil
+	}
+}
+
+// oddGaps reports every gap between successive firings, counting from
+// after, that is not step.
+func oddGaps(after time.Time, fired []time.Time, step time.Duration) []string {
+	var odd []string
+	from := after
+	for _, at := range fired {
+		if gap := at.Sub(from); gap != step {
+			odd = append(odd, fmt.Sprintf("%s to %s is %s", from.Format("2006-01-02 15:04 MST"), at.Format("2006-01-02 15:04 MST"), gap))
+		}
+		from = at
+	}
+	return odd
+}
+
+// The whole of a repeated stretch, counted: New York shows each of 01:00
+// to 01:59 twice on 2026-11-01, so every minute fires a hundred and
+// twenty times between 00:59 EDT and 02:00 EST, every quarter hour eight
+// and every half hour four, each firing one step after the last. Lord
+// Howe shows 01:30 to 01:59 twice, sixty minutes and four quarter hours.
+func TestCronFiresAtEveryShowingOfARepeatedHour(t *testing.T) {
+	utc := func(month time.Month, day, hour, minute int) time.Time {
+		return time.Date(2026, month, day, hour, minute, 0, 0, time.UTC)
+	}
+	tests := []struct {
+		name         string
+		zone, expr   string
+		after, until time.Time
+		step         time.Duration
+		want         int
+	}{
+		{"new york, every minute", "America/New_York", "* * * * *", utc(time.November, 1, 4, 59), utc(time.November, 1, 7, 0), time.Minute, 120},
+		{"new york, quarter hours", "America/New_York", "*/15 * * * *", utc(time.November, 1, 4, 45), utc(time.November, 1, 7, 0), 15 * time.Minute, 8},
+		{"new york, halves", "America/New_York", "0,30 * * * *", utc(time.November, 1, 4, 30), utc(time.November, 1, 7, 0), 30 * time.Minute, 4},
+		{"lord howe, every minute", "Australia/Lord_Howe", "* * * * *", utc(time.April, 4, 14, 29), utc(time.April, 4, 15, 30), time.Minute, 60},
+		{"lord howe, quarter hours", "Australia/Lord_Howe", "*/15 * * * *", utc(time.April, 4, 14, 15), utc(time.April, 4, 15, 30), 15 * time.Minute, 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loc := zone(t, tt.zone)
+			c := mustCron(t, tt.expr)
+			after, until := tt.after.In(loc), tt.until.In(loc)
+			fired := firings(t, c, after, until)
+			odd := oddGaps(after, fired, tt.step)
+			if len(fired) != tt.want || len(odd) != 0 {
+				t.Errorf("%s fired %d times between %s and %s, want %d, every %s apart; gaps that are not: %d\n%s", c, len(fired), after.Format("15:04 MST"), until.Format("15:04 MST"), tt.want, tt.step, len(odd), strings.Join(odd, "\n"))
+			}
+		})
+	}
+}
+
+// On the running clock a quarter-hourly expression is always exactly
+// fifteen real minutes from its last firing, through both of a year's
+// changes, whichever way they go and however far: New York and Berlin
+// move an hour, Havana moves at midnight, Lord Howe moves half an hour.
+// The chain from the start of 2026 to the start of 2027 is 35039 firings
+// in each, a year of quarter hours less its endpoints, with no other gap.
+func TestCronQuarterHoursAreFifteenMinutesApartAllYear(t *testing.T) {
+	c := mustCron(t, "*/15 * * * *")
+	for _, name := range []string{"America/New_York", "Europe/Berlin", "America/Havana", "Australia/Lord_Howe"} {
+		t.Run(name, func(t *testing.T) {
+			loc := zone(t, name)
+			start := time.Date(2026, time.January, 1, 0, 0, 0, 0, loc)
+			end := time.Date(2027, time.January, 1, 0, 0, 0, 0, loc)
+			fired := firings(t, c, start, end)
+			odd := oddGaps(start, fired, 15*time.Minute)
+			if len(fired) != 35039 || len(odd) != 0 {
+				t.Errorf("%d firings across 2026 in %s, want 35039; gaps that are not 15m: %d\n%s", len(fired), name, len(odd), strings.Join(odd, "\n"))
 			}
 		})
 	}

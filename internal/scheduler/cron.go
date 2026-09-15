@@ -164,13 +164,25 @@ func rangeSet(lo, hi, step int) fieldSet {
 // plain calendar arithmetic: UTC has no transitions, so time.Date in it
 // lands where it was asked to, where in a location with transitions it
 // lands on one side or the other of a skipped hour, and stepping from
-// there looped forever. An expression that matches no date in the five
-// years after t, such as the thirty-first of February, returns the zero
-// time, which ParseSchedule refuses before such a job is ever scheduled.
+// there looped forever.
+//
+// The answer is the earliest instant after t among the readings, which
+// is not the first matching reading's next instant: in an hour the clock
+// repeats, the first showing of 01:15 comes before the second showing of
+// 01:00. So a candidate is kept and bettered until a reading is first
+// shown no earlier than it, since every reading after that one is first
+// shown later still and nothing can beat it. The walk starts at walkFrom
+// rather than at t's own reading, since from inside the first pass of a
+// repeated hour the readings already shown are shown again after t.
+//
+// An expression that matches no date in the five years after t, such as
+// the thirty-first of February, returns the zero time, which
+// ParseSchedule refuses before such a job is ever scheduled.
 func (c Cron) Next(t time.Time) time.Time {
 	loc := t.Location()
-	wall := reading(t)
+	wall := walkFrom(t)
 	limit := wall.AddDate(5, 0, 0)
+	var best time.Time
 	for wall.Before(limit) {
 		switch {
 		case !c.month.has(int(wall.Month())):
@@ -182,21 +194,41 @@ func (c Cron) Next(t time.Time) time.Time {
 		case !c.minute.has(wall.Minute()):
 			wall = wall.Add(time.Minute)
 		default:
-			for _, at := range c.instants(wall, loc) {
-				if at.After(t) {
-					return at
+			at := c.instants(wall, loc)
+			for _, a := range at {
+				if a.After(t) && (best.IsZero() || a.Before(best)) {
+					best = a
 				}
+			}
+			if len(at) > 0 && !best.IsZero() && !at[0].Before(best) {
+				return best
 			}
 			wall = wall.Add(time.Minute)
 		}
 	}
-	return time.Time{}
+	return best
 }
 
 // reading is the date and time of day t's clock shows, to the minute, as
 // a UTC time: the wall clock detached from the instant.
 func reading(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, time.UTC)
+}
+
+// walkFrom is the reading Next starts walking from. Ordinarily t's own,
+// since every reading after it is first shown after t. Inside the first
+// pass of a stretch the clock is about to repeat, the readings shown
+// since the stretch began are shown again after t, so the walk starts at
+// the first of them: the reading the clock shows the moment it is set
+// back, which comes before t's own reading only then.
+func walkFrom(t time.Time) time.Time {
+	wall := reading(t)
+	if _, end := t.ZoneBounds(); !end.IsZero() {
+		if repeated := reading(end); repeated.Before(wall) {
+			return repeated
+		}
+	}
+	return wall
 }
 
 // instants places a matching reading on loc's clock: the instants at
