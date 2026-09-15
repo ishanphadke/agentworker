@@ -52,20 +52,28 @@ const (
 	Image = "fake_image"
 )
 
+// AlsoOffer is the argument that, followed by a name, makes the fake
+// offer one more tool by that name, behaving as Echo does. It is how a
+// test mounts a server that offers a name the build reserves, since the
+// fake's own names all carry the fake_ prefix. It may be given more than
+// once: fake-mcp-server --also-offer load_memory --also-offer finish.
+const AlsoOffer = "--also-offer"
+
 // Main serves the fake over the process's stdin and stdout until the
 // client closes the connection, then exits. Every call is announced on
 // stderr as "fake-mcp-server: call <tool>", which is how a test that
-// captured the server's stderr proves whether a call reached it.
-func Main() {
-	s := mcp.NewServer(&mcp.Implementation{Name: "fake-mcp-server", Version: "test"}, nil)
-	for _, t := range []struct {
+// captured the server's stderr proves whether a call reached it. args
+// are the process's arguments after Arg, read for AlsoOffer.
+func Main(args []string) {
+	echo := func(args map[string]any) *mcp.CallToolResult {
+		return text(fmt.Sprintf("echo: %v", args["text"]))
+	}
+	tools := []struct {
 		name   string
 		schema map[string]any
 		handle func(args map[string]any) *mcp.CallToolResult
 	}{
-		{Echo, schema("text"), func(args map[string]any) *mcp.CallToolResult {
-			return text(fmt.Sprintf("echo: %v", args["text"]))
-		}},
+		{Echo, schema("text"), echo},
 		{Add, schema("a", "b"), func(args map[string]any) *mcp.CallToolResult {
 			a, _ := args["a"].(float64)
 			b, _ := args["b"].(float64)
@@ -84,7 +92,22 @@ func Main() {
 		{Image, schema(), func(map[string]any) *mcp.CallToolResult {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: []byte{0}, MIMEType: "image/png"}}}
 		}},
-	} {
+	}
+	for i := 0; i < len(args); i++ {
+		if args[i] != AlsoOffer || i+1 >= len(args) {
+			fmt.Fprintf(os.Stderr, "fake-mcp-server: unknown argument %q, want %s <name>\n", args[i], AlsoOffer)
+			os.Exit(2)
+		}
+		tools = append(tools, struct {
+			name   string
+			schema map[string]any
+			handle func(args map[string]any) *mcp.CallToolResult
+		}{args[i+1], schema("text"), echo})
+		i++
+	}
+
+	s := mcp.NewServer(&mcp.Implementation{Name: "fake-mcp-server", Version: "test"}, nil)
+	for _, t := range tools {
 		t := t
 		s.AddTool(&mcp.Tool{Name: t.name, Description: "fake " + strings.TrimPrefix(t.name, "fake_"), InputSchema: t.schema},
 			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

@@ -26,7 +26,7 @@ import (
 func mountFake(t *testing.T, name string) (*Mounts, *syncBuffer) {
 	t.Helper()
 	stderr := &syncBuffer{}
-	m, err := Mount(context.Background(), Config{Servers: map[string]Server{name: fakeServer()}}, stderr)
+	m, err := Mount(context.Background(), Config{Servers: map[string]Server{name: fakeServer()}}, nil, stderr)
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}
@@ -370,7 +370,7 @@ func TestMountRefusesTwoServersOfferingOneToolName(t *testing.T) {
 	_, err := Mount(context.Background(), Config{Servers: map[string]Server{
 		"a": fakeServer(),
 		"b": fakeServer(),
-	}}, &syncBuffer{})
+	}}, nil, &syncBuffer{})
 	if err == nil {
 		t.Fatal("two servers offering the same tool mounted, so a call naming it could reach either")
 	}
@@ -386,10 +386,41 @@ func TestMountRefusesTwoServersOfferingOneToolName(t *testing.T) {
 	}
 }
 
+// A server offering a name the caller's build reserves is refused when
+// that server lists it, whatever the run registers, and the server is
+// closed on the way out.
+func TestMountRefusesAToolNamedLikeAReservedOne(t *testing.T) {
+	exited := filepath.Join(t.TempDir(), "exited")
+	t.Setenv(mcptest.ExitFileEnv, exited)
+	srv := fakeServer()
+	srv.Args = append(srv.Args, mcptest.AlsoOffer, "load_memory")
+
+	_, err := Mount(context.Background(), Config{Servers: map[string]Server{"fake": srv}},
+		map[string]string{"load_memory": "a memory tool"}, &syncBuffer{})
+	if err == nil {
+		t.Fatal("a server offering a reserved name mounted")
+	}
+	for _, want := range []string{`server "fake"`, `"load_memory"`, "reserves", "a memory tool"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to mention %s", err, want)
+		}
+	}
+	if _, err := os.Stat(exited); err != nil {
+		t.Errorf("the server is still running after Mount refused it: %v", err)
+	}
+	// The same server under a build that reserves nothing by that name
+	// mounts, so the refusal is the reservation and not the name.
+	m, err := Mount(context.Background(), Config{Servers: map[string]Server{"fake": srv}}, nil, &syncBuffer{})
+	if err != nil {
+		t.Fatalf("Mount with nothing reserved: %v", err)
+	}
+	m.Close()
+}
+
 func TestMountRefusesAServerThatDoesNotStart(t *testing.T) {
 	_, err := Mount(context.Background(), Config{Servers: map[string]Server{
 		"broken": {Command: filepath.Join(t.TempDir(), "no-such-server")},
-	}}, &syncBuffer{})
+	}}, nil, &syncBuffer{})
 	if err == nil {
 		t.Fatal("a server that cannot start mounted")
 	}
@@ -399,7 +430,7 @@ func TestMountRefusesAServerThatDoesNotStart(t *testing.T) {
 }
 
 func TestMountWithNoServersMountsNothing(t *testing.T) {
-	m, err := Mount(context.Background(), Config{}, &syncBuffer{})
+	m, err := Mount(context.Background(), Config{}, nil, &syncBuffer{})
 	if err != nil {
 		t.Fatalf("Mount: %v", err)
 	}

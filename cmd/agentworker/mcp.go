@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 
 	"github.com/ishanphadke/agentworker/internal/mcp"
+	"github.com/ishanphadke/agentworker/internal/memory"
+	"github.com/ishanphadke/agentworker/internal/tools"
 )
 
 // mcpName is the MCP server configuration read out of the home directory,
@@ -40,5 +42,28 @@ func mountMCP(ctx context.Context, home string, stderr io.Writer) (*mcp.Mounts, 
 	if err != nil {
 		return nil, err
 	}
-	return mcp.Mount(ctx, cfg, stderr)
+	return mcp.Mount(ctx, cfg, reservedToolNames(), stderr)
+}
+
+// reservedToolNames is every name a mounted tool may not take, each with
+// what this build keeps it for, checked against every server's list at
+// mount. It is the whole set regardless of what this run registers: the
+// memory tools are in it for a run with no --memory-dir, and finish,
+// which nothing registers at all, is in it too. A graph naming one of
+// these has to reach the same implementation on every invocation, and a
+// call named finish has exactly one meaning wherever it appears
+// (internal/agents/finish.go), so the collision is refused at the
+// machine's configuration rather than resolved by whichever run happens
+// to register what. dispatchTable's own check on registration stays as
+// the last line, over the table a run actually built.
+func reservedToolNames() map[string]string {
+	reserved := map[string]string{}
+	for _, t := range []tools.Tool{tools.Uppercase, tools.Add, tools.DocumentExtractTool("")} {
+		reserved[t.Name] = "a builtin tool"
+	}
+	for _, t := range []tools.Tool{memory.LoadMemoryTool(nil), memory.ReadMemoryTool(nil), memory.UpdateMemoryTool(nil, nil)} {
+		reserved[t.Name] = "a memory tool, whether or not this run configures memory"
+	}
+	reserved["finish"] = "the call the agent loop ends a node with"
+	return reserved
 }

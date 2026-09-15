@@ -53,10 +53,17 @@ type Mounts struct {
 //
 // Two servers offering a tool by the same name is refused rather than
 // resolved, because a rule names a tool and a graph names a tool, and
-// neither says which server it meant. Any failure closes what was already
-// started: a half-mounted set of servers left running would be processes
-// nothing owns.
-func Mount(ctx context.Context, cfg Config, stderr io.Writer) (*Mounts, error) {
+// neither says which server it meant. So is a server offering a name in
+// reserved, which maps each name the caller's build keeps for itself to
+// what it is reserved for: a builtin, a memory tool, the agent loop's
+// finish call. The caller passes every such name whether or not this
+// particular run registers it, because the refusal exists so that one
+// graph cannot reach a remote tool on one invocation and the build's own
+// on another, and a name is checked the moment its server lists it,
+// which is the earliest a name is known, before the next server starts.
+// Any failure closes what was already started: a half-mounted set of
+// servers left running would be processes nothing owns.
+func Mount(ctx context.Context, cfg Config, reserved map[string]string, stderr io.Writer) (*Mounts, error) {
 	m := &Mounts{}
 	offeredBy := map[string]string{}
 	for _, name := range cfg.names() {
@@ -69,6 +76,10 @@ func Mount(ctx context.Context, cfg Config, stderr io.Writer) (*Mounts, error) {
 		}
 		m.sessions = append(m.sessions, session)
 		for _, t := range listed {
+			if what, taken := reserved[t.Name]; taken {
+				m.Close()
+				return nil, fmt.Errorf("mcp: server %q offers a tool named %q, which this build reserves for %s, and a graph naming it must reach the same implementation on every machine", name, t.Name, what)
+			}
 			if other, dup := offeredBy[t.Name]; dup {
 				m.Close()
 				return nil, fmt.Errorf("mcp: servers %q and %q both offer a tool named %q, and a call naming it could reach either", other, name, t.Name)

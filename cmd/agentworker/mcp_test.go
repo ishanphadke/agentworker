@@ -21,7 +21,7 @@ import (
 // stdio server named in its home's mcp.yaml.
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == mcptest.Arg {
-		mcptest.Main()
+		mcptest.Main(os.Args[2:])
 	}
 	os.Exit(m.Run())
 }
@@ -108,6 +108,55 @@ func TestDispatchTableMountsToolsBesideTheBuiltins(t *testing.T) {
 	_, err = registryOver(permissions.RuleSet{}, spans, &models.Runner{}, nil, nil, "", "", []tools.Tool{stub(tools.Uppercase.Name)})
 	if err == nil || !strings.Contains(err.Error(), `"uppercase" is already a builtin`) {
 		t.Fatalf("err = %v, want a refusal naming the builtin", err)
+	}
+}
+
+// A server offering a name this build keeps for itself is refused at
+// mount, before the run, whether or not this run registers the tool:
+// uppercase is a builtin every run registers, load_memory is registered
+// only by a run with --memory-dir and this run has none, and finish is
+// the agent loop's own call, registered by nothing. Accepting any of them
+// would let the same graph reach the remote tool on one invocation and
+// the build's own on another.
+func TestAgentRunRefusesAMountedToolNamedLikeABuiltin(t *testing.T) {
+	for _, name := range []string{tools.Uppercase.Name, "load_memory", "finish"} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			exited := filepath.Join(t.TempDir(), "exited")
+			t.Setenv(mcptest.ExitFileEnv, exited)
+			body := fmt.Sprintf("mcp:\n  fake:\n    command: %q\n    args: [%q, %q, %q]\n", os.Args[0], mcptest.Arg, mcptest.AlsoOffer, name)
+			if err := os.WriteFile(filepath.Join(home, mcpName), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path := write(t, "mcpecho.yaml", mcpEchoDef)
+
+			code, stdout, stderr := runCLI(t, home, "--allow", mcptest.Echo, "--set", "text=hi", "--thread", "mcp-"+name, path)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1: the server offering %q was mounted\nstdout:\n%s\nstderr:\n%s", code, name, stdout, stderr)
+			}
+			for _, want := range []string{`server "fake"`, fmt.Sprintf("%q", name), "reserves"} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("stderr does not say %s:\n%s", want, stderr)
+				}
+			}
+			if strings.Contains(stdout, "running") {
+				t.Errorf("the run started anyway:\n%s", stdout)
+			}
+			if _, err := os.Stat(exited); err != nil {
+				t.Errorf("the refused server is still running: %v", err)
+			}
+		})
+	}
+}
+
+// The reserved set is the build's whole own vocabulary, not what one run
+// registered: every builtin, every memory tool, and finish.
+func TestReservedToolNamesCoverTheBuildsOwn(t *testing.T) {
+	reserved := reservedToolNames()
+	for _, name := range []string{"uppercase", "add", "document_extract", "load_memory", "read_memory", "update_memory", "finish"} {
+		if _, ok := reserved[name]; !ok {
+			t.Errorf("%q is not reserved", name)
+		}
 	}
 }
 
