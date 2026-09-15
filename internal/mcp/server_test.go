@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goccy/go-yaml"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/ishanphadke/agentworker/internal/memory"
@@ -287,7 +288,7 @@ func TestMemoryServerAskBecomesADenialWhenTheClientCannotBeAsked(t *testing.T) {
 	if !res.IsError {
 		t.Fatalf("an unmatched call ran with nobody to ask: %s", resultText(res))
 	}
-	want := "no rule matches load_memory(" + group + "), and this client does not support elicitation, so nobody can be asked: add allow: [load_memory(" + group + ")] to permissions.yaml to allow it"
+	want := "no rule matches load_memory(" + group + "), and this client does not support elicitation, so nobody can be asked: to allow it, add to permissions.yaml:\nallow:\n  - \"load_memory(" + group + ")\""
 	if !strings.Contains(resultText(res), want) {
 		t.Errorf("result = %q, want it to say %q", resultText(res), want)
 	}
@@ -312,7 +313,7 @@ func TestMemoryServerDenialNamesARuleThatMatchesExactly(t *testing.T) {
 	s := serve(t, store, permissions.RuleSet{}, nil)
 
 	res := s.call(t, "read_memory", map[string]any{"group": group, "query": "star*here"})
-	want := `add allow: [read_memory(star\*here)]`
+	want := "allow:\n  - \"read_memory(star\\\\*here)\""
 	if !res.IsError || !strings.Contains(resultText(res), want) {
 		t.Fatalf("result = error %v, %q; want it to say %q", res.IsError, resultText(res), want)
 	}
@@ -398,6 +399,70 @@ func TestEmptySurfaceRemedyNamesTheArgumentEachSurfaceReads(t *testing.T) {
 		if got := tool.Surface(map[string]any{}); got == "" {
 			t.Errorf("%s's surface with no arguments is empty and surfaceArg has no argument to name for it", name)
 		}
+	}
+}
+
+// The rule a denial prints is pasted into permissions.yaml, so the text
+// around it has to be YAML that loads. The flow form it used to print,
+// allow: [read_memory(what is, the answer)], is not: a comma, a closing
+// bracket, a " #", a ": ", a brace or a newline in the value each break
+// flow syntax, and read_memory's surface is the raw query, so ordinary
+// queries did. The rule is now printed in block form as a double-quoted
+// scalar. Each query here breaks the flow form in its own way, plus one
+// with a quote and a backslash to escape and one with the grammar's
+// star; for each, the printed snippet is loaded the way the rules file
+// is, strict, the rule it yields must name the query, and a second
+// server under exactly that rule must then run the very call.
+func TestMemoryServerDenialPrintsARuleThatLoadsBack(t *testing.T) {
+	for _, query := range []string{
+		"what is, the answer",
+		"a]b",
+		"a #b",
+		"key: value",
+		"{brace}",
+		"line\nbreak",
+		`quote"and\back`,
+		"star*here",
+	} {
+		t.Run(query, func(t *testing.T) {
+			store := openStore(t)
+			s := serve(t, store, permissions.RuleSet{}, nil)
+			args := map[string]any{"group": group, "query": query}
+
+			res := s.call(t, "read_memory", args)
+			if !res.IsError {
+				t.Fatalf("the call ran under no rules: %s", resultText(res))
+			}
+			text := resultText(res)
+			i := strings.Index(text, "allow:")
+			if i < 0 {
+				t.Fatalf("the denial prints no allow snippet:\n%s", text)
+			}
+			snippet := text[i:]
+			var f struct {
+				Allow []string `yaml:"allow"`
+			}
+			if err := yaml.UnmarshalWithOptions([]byte(snippet), &f, yaml.Strict()); err != nil {
+				t.Fatalf("the printed snippet does not load as a rules file:\n%s\n%v", snippet, err)
+			}
+			if len(f.Allow) != 1 {
+				t.Fatalf("the snippet loads as %q, want one rule", f.Allow)
+			}
+			rule, err := permissions.ParseRule(f.Allow[0])
+			if err != nil {
+				t.Fatalf("the loaded rule %q does not parse: %v", f.Allow[0], err)
+			}
+			if rule.Tool != "read_memory" || !permissions.Match(rule.Pattern, query) {
+				t.Errorf("the loaded rule %s does not name read_memory(%q)", rule, query)
+			}
+
+			allowed := serve(t, store, rules(t, nil, nil, f.Allow), nil)
+			res = allowed.call(t, "read_memory", args)
+			spans := allowed.rec.all()
+			if len(spans) != 1 || spans[0].Verdict != permissions.VerdictAllow {
+				t.Errorf("under the loaded rule the call was not allowed: %s\nspans: %+v", resultText(res), spans)
+			}
+		})
 	}
 }
 

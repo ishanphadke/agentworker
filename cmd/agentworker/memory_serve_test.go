@@ -168,7 +168,7 @@ func TestMemoryServeServesTheStoreOverStdio(t *testing.T) {
 	// that belongs to no group. The client cannot be asked, so the call
 	// is a denial that names the rule to add.
 	read := s.call(t, "read_memory", map[string]any{"group": "notes", "query": "canary"})
-	if !read.IsError || !strings.Contains(textOf(read), "add allow: [read_memory(canary)]") {
+	if !read.IsError || !strings.Contains(textOf(read), "allow:\n  - \"read_memory(canary)\"") {
 		t.Errorf("read_memory with no rule: error %v, %q; want a denial naming the rule to add", read.IsError, textOf(read))
 	}
 

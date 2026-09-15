@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -238,12 +239,22 @@ var surfaceArg = map[string]string{
 // which allows every call to the tool. So an empty surface gets no rule
 // at all, and instead the name of the argument the surface is made of,
 // which is what the call left out.
+//
+// The rule is printed as the rules file takes it, in block form as a
+// double-quoted scalar, because the surface is whatever the call carried
+// and the flow form, allow: [rule], breaks on the ordinary contents of a
+// query: a comma splits it into two rules, and a closing bracket, a " #",
+// a ": ", a brace or a newline each fail the parse. strconv.Quote writes
+// only escapes YAML's double-quoted scalar reads the same way (\n, \t,
+// \", \\, \xNN, \uNNNN), and TestMemoryServerDenialPrintsARuleThat
+// LoadsBack proves the printed text loads back through the file's own
+// strict parser for each of those contents.
 func remedy(ask tools.Ask) string {
 	if ask.Surface == "" {
 		return fmt.Sprintf("the call's surface is empty, so no rule names exactly this call and none is suggested: a rule for %s matches its %q argument, which this call left out", ask.Tool, surfaceArg[ask.Tool])
 	}
 	rule := permissions.Rule{Tool: ask.Tool, Pattern: ExactPattern(ask.Surface)}
-	return fmt.Sprintf("add allow: [%s] to permissions.yaml to allow it", rule)
+	return "to allow it, add to permissions.yaml:\nallow:\n  - " + strconv.Quote(rule.String())
 }
 
 // elicits reports whether the client on ss said at initialize that it
