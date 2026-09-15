@@ -79,14 +79,24 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	// What the pass calls and with which surface is internal/memory's to
+	// say, since a surface is built by the tool that owns it, and both
+	// checks below are about those calls.
+	calls, err := memory.DreamingCalls(o.memoryGroup)
+	if err != nil {
+		fmt.Fprintf(stderr, "dreaming: %v\n", err)
+		return 1
+	}
 	// A bare deny hides its tool from the model, and the loop cannot call
 	// what it was never shown. A dream that cannot read has nothing to
 	// consolidate and one that cannot write has nowhere to put it, so
 	// the pass is refused here, naming the rule to scope, rather than
 	// paid for and left to finish having done nothing.
 	if hidden := hiddenTools(g, rules); len(hidden) > 0 {
-		fmt.Fprintf(stderr, "dreaming: a bare deny rule hides %s from the model, and the pass cannot run without it: scope the rule to a surface, such as %s(%s/*), to keep the tool and gate the calls\n",
-			strings.Join(hidden, " and "), hidden[0], o.memoryGroup)
+		fmt.Fprintf(stderr, "dreaming: a bare deny rule hides %s from the model, and the pass cannot run without what it hides\n", strings.Join(hidden, " and "))
+		for _, tool := range hidden {
+			fmt.Fprintf(stderr, "  %s\n", scopedAdvice(tool, calls))
+		}
 		return 1
 	}
 	// And a rule that would stop one of the pass's own calls to ask. A
@@ -95,12 +105,7 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 	// "agent resume" to name: the run would wait for a resume nobody can
 	// type while the scheduler counted the job done. Refusing here is
 	// the same trade the bare-deny check makes, one surface further on.
-	asked, err := askedCalls(o.memoryGroup, rules)
-	if err != nil {
-		fmt.Fprintf(stderr, "dreaming: %v\n", err)
-		return 1
-	}
-	if len(asked) > 0 {
+	if asked := askedCalls(calls, rules); len(asked) > 0 {
 		fmt.Fprintf(stderr, "dreaming: these rules would stop the pass to ask, and a dream has nobody to ask: %s\n", strings.Join(asked, "; "))
 		fmt.Fprintln(stderr, "allow those surfaces for the group the pass consolidates, which is what the bundled own-group rules do, or stop scheduling it")
 		return 1
@@ -189,22 +194,16 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 // to ask about, each with the rule that did it, so a refusal says what
 // to change rather than that something is wrong.
 //
-// What the pass calls, and with which surface, is internal/memory's to
-// say (memory.DreamingCalls), since a surface is built by the tool that
-// owns it. read_memory's is the query text, which nothing can predict,
-// so it is checked in the bare form the bundled rules use: a scoped ask
-// on read_memory matching some queries and not others is not caught
+// read_memory's surface is the query text, which nothing can predict, so
+// its call is checked in the bare form the bundled rules use: a scoped
+// ask on read_memory matching some queries and not others is not caught
 // here, and meets driveUnattended at runtime instead.
 //
 // Only Ask is refused. A deny is already handled: the call is stopped at
 // the chokepoint with a deny span, the model is told, and the loop
 // carries on reading, which is a dream configured to read and not
 // write, not a dream that cannot run.
-func askedCalls(group string, rules permissions.RuleSet) ([]string, error) {
-	calls, err := memory.DreamingCalls(group)
-	if err != nil {
-		return nil, err
-	}
+func askedCalls(calls []permissions.ToolCall, rules permissions.RuleSet) []string {
 	var asked []string
 	for _, call := range calls {
 		decision := permissions.Evaluate(rules, call)
@@ -213,7 +212,7 @@ func askedCalls(group string, rules permissions.RuleSet) ([]string, error) {
 		}
 		asked = append(asked, fmt.Sprintf("%s: %s", renderCall(call), decision.Reason))
 	}
-	return asked, nil
+	return asked
 }
 
 // renderCall writes one call the way a rule naming it would be written,
@@ -223,6 +222,34 @@ func renderCall(call permissions.ToolCall) string {
 		return call.Tool
 	}
 	return call.Tool + "(" + call.Surface + ")"
+}
+
+// scopedAdvice says how to rewrite a bare deny on one of the pass's
+// tools as a scoped one, which keeps the tool visible to the model and
+// still gates the calls. The advice is derived from the surface that
+// tool builds for the pass's own call rather than written per tool,
+// because a pattern only means anything against the surface it is
+// matched to, and a remedy naming the wrong one is worse than none.
+//
+// Three shapes, one per surface the memory tools build. A surface with a
+// separator in it (update_memory's group/tier/label) scopes by its first
+// component, so the rule covers the group rather than the single call. A
+// surface that is one name (load_memory's group) is the pattern itself.
+// An empty surface is read_memory, whose surface is the query text per
+// #68's table: no pattern there can name a group, which memory's own
+// DefaultRules says too, so the advice says that rather than offering a
+// rule that would match nothing.
+func scopedAdvice(tool string, calls []permissions.ToolCall) string {
+	for _, call := range calls {
+		if call.Tool != tool || call.Surface == "" {
+			continue
+		}
+		if group, _, nested := strings.Cut(call.Surface, "/"); nested {
+			return fmt.Sprintf("scope it to a surface, such as %s(%s/*), to keep the tool and gate the calls", tool, group)
+		}
+		return fmt.Sprintf("scope it to a surface, such as %s(%s), to keep the tool and gate the calls", tool, call.Surface)
+	}
+	return fmt.Sprintf("%s matches on the query text, not the group, so no scoped rule can gate which group answers: deny the queries you mean, such as %s(*secret*), or drop the rule", tool, tool)
 }
 
 // hiddenTools names the tools the graph's agent nodes declare that rules

@@ -710,3 +710,46 @@ dreaming:
 		t.Errorf("the group holds %v, want only the consolidated record: the sweep must not touch what merged", st.live)
 	}
 }
+
+// The remedy a bare deny is refused with has to be a rule that would
+// actually match, and only the tool knows what its surface is. Composed
+// from the group for every tool alike, the advice for read_memory read
+// "read_memory(notes/*)", and read_memory matches on the query text:
+// memory.DefaultRules says in as many words that a scoped rule there
+// cannot name a group, so the suggested rule would match nothing and
+// the tool would stay hidden. Each tool is advised against its own
+// surface.
+func TestRunDreamingAdvisesEachHiddenToolAgainstItsOwnSurface(t *testing.T) {
+	for _, tt := range []struct {
+		tool, want, unwanted string
+	}{
+		{"update_memory", "update_memory(notes/*)", ""},
+		{"load_memory", "load_memory(notes)", "load_memory(notes/*)"},
+		{"read_memory", "read_memory matches on the query text, not the group", "read_memory(notes"},
+	} {
+		t.Run(tt.tool, func(t *testing.T) {
+			home, dir := t.TempDir(), t.TempDir()
+			seedDream(t, dir, "notes")
+			model := &scriptedModel{}
+			rules := write(t, "rules.yaml", "deny:\n  - "+tt.tool+"\n")
+
+			var stdout, stderr bytes.Buffer
+			code := runDreaming(context.Background(), runOptions{home: home, modelURL: model.start(t), rules: rules, memoryDir: dir, memoryGroup: "notes"}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+			}
+			if want := "a bare deny rule hides " + tt.tool; !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr does not say %q:\n%s", want, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tt.want) {
+				t.Errorf("stderr does not advise %q:\n%s", tt.want, stderr.String())
+			}
+			if tt.unwanted != "" && strings.Contains(stderr.String(), tt.unwanted) {
+				t.Errorf("stderr advises %q, which is not a surface %s builds:\n%s", tt.unwanted, tt.tool, stderr.String())
+			}
+			if got := len(model.requests()); got != 0 {
+				t.Errorf("the model was called %d times, want none", got)
+			}
+		})
+	}
+}
