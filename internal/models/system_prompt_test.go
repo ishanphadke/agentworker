@@ -223,10 +223,12 @@ func TestNoPromptSourceSendsNoSystemMessageAndRecordsNothing(t *testing.T) {
 
 // A configured store holding no prompt is a different fact from a store
 // nobody configured, and only the span can tell them apart afterwards.
+// The read still names the commit it was served from: "no prompt at this
+// version" is what makes the empty read auditable against the store.
 func TestAnEmptyPromptAddsNoMessageButStillRecordsTheRead(t *testing.T) {
 	srv, fs := newFakeServer(t, `{"summary":"short"}`)
 	rec := &spyRecorder{}
-	r := &Runner{BaseURL: srv.URL, SystemPrompt: &stubPrompt{}, Recorder: rec}
+	r := &Runner{BaseURL: srv.URL, SystemPrompt: &stubPrompt{ref: "commit-empty"}, Recorder: rec}
 
 	runModelGraph(t, r, "t-empty")
 
@@ -235,8 +237,12 @@ func TestAnEmptyPromptAddsNoMessageButStillRecordsTheRead(t *testing.T) {
 			t.Errorf("messages[%d] is a system message for an empty prompt: %#v", i, m)
 		}
 	}
-	if spans := rec.recorded(); len(spans) != 1 {
-		t.Errorf("recorded %d spans for an empty prompt, want 1", len(spans))
+	spans := rec.recorded()
+	if len(spans) != 1 {
+		t.Fatalf("recorded %d spans for an empty prompt, want 1", len(spans))
+	}
+	if spans[0].Ref != "commit-empty" {
+		t.Errorf("span ref = %q, want commit-empty: an empty read still names the version it was served from", spans[0].Ref)
 	}
 }
 
