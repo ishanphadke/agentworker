@@ -27,8 +27,8 @@ import (
 // how a caller stops a stream it no longer wants.
 //
 // It is called on the goroutine reading the response, so a slow consumer
-// slows the read. Whoever hands one in owns that; the daemon's endpoint
-// hands in a publish onto a buffered channel.
+// slows the read. Whoever hands one in owns that, and a consumer that
+// could block belongs behind a buffered channel of its own.
 type DeltaFunc func(text string)
 
 // sseData is the field prefix of an SSE line carrying a payload. Every
