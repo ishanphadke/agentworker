@@ -1,6 +1,6 @@
 # internal/server
 
-The HTTP layer, started by `agentworker up`. What it serves today is a JSON API over the functions the CLI calls, on loopback, behind one bearer token. There is no SSE and no dashboard. "What this version implements" below is the whole of it, endpoint by endpoint.
+The HTTP layer, started by `agentworker up`. What it serves today is a JSON API over the functions the CLI calls, plus a live event stream of one thread, on loopback, behind one bearer token. There is no dashboard. "What this version implements" below is the whole of it, endpoint by endpoint.
 
 What it is for, which is not yet what it does:
 

@@ -5,17 +5,20 @@ An open-source agentic framework for local enthusiasts running their own intelli
 ## Layout
 
 ```
-cmd/agentworker/          CLI entrypoint: agent validate and agent run work, init/chat/up are stubs
+cmd/agentworker/          CLI entrypoint: every command this binary offers
 internal/engine/          State graph engine: YAML loader, validator, executor, SQLite checkpointer, retention
 internal/sqlitestore/     Connection setup and schema migration shared by the SQLite-backed stores
 internal/functions/       Built-in function library backing function nodes
-internal/models/          Provider layer: OpenAI-compatible chat and embeddings client, model-node runner
-internal/tools/           Native tool registry and permission-gated dispatch for tool nodes (MCP client and code executor: planned)
+internal/models/          Provider layer: OpenAI-compatible chat and embeddings client, model-node runner, streaming
+internal/agents/          The agent loop: a model choosing tool calls until it routes, backing agent nodes
+internal/tools/           Native tool registry and permission-gated dispatch for tool nodes (code executor: planned)
+internal/mcp/             MCP client and server, mounting external tools through the same dispatch chokepoint
 internal/permissions/     Rules engine gating every tool call (deny -> ask -> allow)
 internal/memory/          Cross-run memory on embedded Dolt: groups, run branches, blocks, archival records, memory tools
-internal/observability/   Tool-call span recording to SQLite (trace tree and OTLP export: planned)
+internal/subgraphs/       Subgraph definitions the engine inlines, including the ingest pipeline
+internal/observability/   Tool-call span recording and read-back over SQLite (OTLP export: planned)
 internal/scheduler/       Cron and interval scheduling for standing agent jobs, and the engine's housekeeping (v1: `schedule run`)
-internal/server/          HTTP API, SSE streaming, approval dashboard (README only, no code yet)
+internal/server/          HTTP JSON API and SSE stream, started by `agentworker up` (approval dashboard: planned)
 agents/                   User-space agent definitions (YAML)
 ```
 
