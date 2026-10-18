@@ -141,26 +141,38 @@ func (e *BudgetError) Error() string {
 // appends only what the parking process had not, rather than the whole
 // conversation again (see Runner.Transcripts).
 //
-// Failures is how many failures in a row the model has been shown to
-// correct (see reportRefusal). It travels for the reason Spent does: a
-// run parked mid-streak would otherwise come back with a fresh count.
+// Failures is how many model turns in a row have failed: a turn whose
+// tool calls were all refused, or an empty turn that was re-prompted (see
+// endTurn). TurnFailed and TurnSucceeded are what the current turn's
+// settled calls have done so far. All three travel for the reason Spent
+// does: a run parked mid-turn or mid-streak would otherwise come back with
+// a fresh count, or forget a call of the turn that already succeeded.
+//
+// lastFailure is the error the count would name if it ran out. It does not
+// travel. Every way a park resolves settles one more call of the turn, so
+// a turn that ends with no success always has its last failure in the
+// process that ends it.
 type Park struct {
-	Conversation []models.Message  `json:"conversation"`
-	Pending      []models.ToolCall `json:"pending"`
-	Ask          tools.Ask         `json:"ask"`
-	Spent        int               `json:"spent"`
-	Writes       engine.Writes     `json:"writes,omitempty"`
-	Transcribed  int               `json:"transcribed"`
-	Failures     int               `json:"failures,omitempty"`
+	Conversation  []models.Message  `json:"conversation"`
+	Pending       []models.ToolCall `json:"pending"`
+	Ask           tools.Ask         `json:"ask"`
+	Spent         int               `json:"spent"`
+	Writes        engine.Writes     `json:"writes,omitempty"`
+	Transcribed   int               `json:"transcribed"`
+	Failures      int               `json:"failures,omitempty"`
+	TurnFailed    bool              `json:"turn_failed,omitempty"`
+	TurnSucceeded bool              `json:"turn_succeeded,omitempty"`
+
+	lastFailure error
 }
 
-// ErrorCapError reports that an agent node's loop stopped because the
-// model failed more times in a row than the node's
+// ErrorCapError reports that an agent node's loop stopped because more of
+// the model's turns failed in a row than the node's
 // engine.AgentNode.MaxConsecutiveErrors allows it to correct.
 //
-// It names the cap and the failure that went past it, which is the one a
-// person needs to read, and unwraps to that failure so a caller matching
-// on its type still finds it.
+// It names the cap and the last failure of the turn that went past it,
+// which is the one a person needs to read, and unwraps to that failure so
+// a caller matching on its type still finds it.
 type ErrorCapError struct {
 	Node string
 	Cap  int
@@ -168,7 +180,7 @@ type ErrorCapError struct {
 }
 
 func (e *ErrorCapError) Error() string {
-	return fmt.Sprintf("agents: node %q failed %d times in a row, past its max_consecutive_errors of %d, so the loop stopped rather than ask the model to correct it again. The last failure: %v", e.Node, e.Cap+1, e.Cap, e.Last)
+	return fmt.Sprintf("agents: node %q had %d turns in a row whose tool calls all failed or that came back empty, past its max_consecutive_errors of %d, so the loop stopped rather than ask the model to correct it again. The last failure: %v", e.Node, e.Cap+1, e.Cap, e.Last)
 }
 
 func (e *ErrorCapError) Unwrap() error { return e.Last }
@@ -258,7 +270,7 @@ func (r *Runner) Resume(ctx context.Context, n *engine.Node, s *engine.State, an
 			return engine.Result{}, err
 		}
 	} else {
-		p.Failures = 0
+		p.TurnSucceeded = true
 		p.record(call, writes)
 	}
 	p.Pending = p.Pending[1:]
@@ -400,8 +412,8 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 // caller, not the error. A mounted MCP tool's result flagged isError
 // arrives as one of these (see internal/mcp's resultWrites).
 //
-// Both are bounded by the node's cap on consecutive failures, which
-// reportRefusal counts and a call that succeeds resets.
+// Both are bounded by the node's cap on consecutive failed turns, which
+// endTurn counts once the whole turn is settled.
 //
 // Every other failure does fail the node: a tool whose handler failed at
 // anything but its arguments fails a tool node too, an abandoned call is
@@ -438,7 +450,7 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 			p.Ask = *ask
 			return true, nil
 		}
-		p.Failures = 0
+		p.TurnSucceeded = true
 		p.record(call, writes)
 		// Each result reaches the transcript before the next call runs,
 		// so a park or a death mid-turn leaves the results the turn
@@ -448,7 +460,28 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 		}
 		p.Pending = p.Pending[1:]
 	}
-	return false, nil
+	return false, p.endTurn(n)
+}
+
+// endTurn settles the cap on consecutive failures once every call of a
+// turn has its result, so the model has been shown all of the turn's
+// errors before the count is checked. The cap counts turns rather than
+// calls: four parallel calls refused at once are one mistake the model has
+// not yet seen, and counting each would fail the node before it read any
+// of them. A turn with any successful call resets the count, a turn whose
+// calls were all refused adds one, and a turn with no calls at all, which
+// is how Run's first iteration and every turn after the re-prompt arrive,
+// changes nothing.
+func (p *Park) endTurn(n *engine.Node) error {
+	failed, succeeded := p.TurnFailed, p.TurnSucceeded
+	p.TurnFailed, p.TurnSucceeded = false, false
+	switch {
+	case succeeded:
+		p.Failures = 0
+	case failed:
+		return p.strike(n, p.lastFailure)
+	}
+	return nil
 }
 
 // reportRefusal turns a dispatch failure into the model's next input when
@@ -470,13 +503,11 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 // so a handler that has not thought about the question still fails the
 // node, which is the safe default.
 //
-// How often a model may be told to try again is bounded by the node's
-// engine.AgentNode.ErrorCap, counted in p.Failures: each failure shown to
-// the model adds one, a call that succeeds resets it, and the failure
-// that would go past the cap fails the node with an *ErrorCapError
-// instead of being shown. The token budget alone was the wrong unit for
-// that bound: a model that never reads the error spends the whole budget
-// before it stops. The text shown is bounded too (see bounded).
+// Every refusal of a turn is shown to the model. How many turns of them it
+// gets is bounded by the node's engine.AgentNode.ErrorCap, which endTurn
+// checks once the turn is settled. The token budget alone was the wrong
+// unit for that bound: a model that never reads the error spends the whole
+// budget before it stops. The text shown is bounded too (see bounded).
 //
 // Every failed call is written to the transcript, shown to the model or
 // not, so a node that failed on a call leaves that call and its error on
@@ -496,7 +527,7 @@ func (r *Runner) reportRefusal(ctx context.Context, n *engine.Node, p *Park, cal
 	if !errors.As(err, &denied) && !errors.As(err, &invalid) {
 		failure = fmt.Errorf("agents: node %q: %w", n.ID, err)
 	} else {
-		failure = p.strike(n, err)
+		p.TurnFailed, p.lastFailure = true, err
 	}
 	line.FedBack = failure == nil
 	if txErr := r.event(ctx, n, p, line); txErr != nil {
@@ -509,9 +540,8 @@ func (r *Runner) reportRefusal(ctx context.Context, n *engine.Node, p *Park, cal
 	return nil
 }
 
-// strike counts one failure the model is about to be asked to correct,
-// and returns an *ErrorCapError instead when that would be one more than
-// the node's cap allows.
+// strike counts one failed turn, and returns an *ErrorCapError naming err
+// when that is one more than the node's cap allows.
 func (p *Park) strike(n *engine.Node, err error) error {
 	p.Failures++
 	if limit := n.Agent.ErrorCap(); p.Failures > limit {

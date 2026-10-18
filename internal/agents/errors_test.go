@@ -257,38 +257,121 @@ func TestDenialsAndArgumentErrorsShareTheCount(t *testing.T) {
 	}
 }
 
-// The count survives a park. A person denying the parked call is one more
-// failure on top of the one before the park, so a run cannot reset its
-// count by waiting for a person.
-func TestTheErrorCountSurvivesAPark(t *testing.T) {
+// parkThenResume runs loopGraph with cap 1 until it parks, then resumes it
+// in a fresh process with the given route and the second model's replies.
+// uppercase(bad) is denied, other uppercase calls run, and add asks.
+func parkThenResume(t *testing.T, thread string, first, second []string, route string) (*engine.Checkpoint, error) {
+	t.Helper()
 	cp := engine.NewMemoryCheckpointer()
 	rules := mustRuleSet(t, []string{"uppercase(bad)"}, nil, []string{"uppercase"})
-	def := withCap(loopGraph, 2)
+	def := withCap(loopGraph, 1)
 
-	first := &scriptedModel{replies: []string{
-		asksFor(10, call("c1", "uppercase", `{"text":"bad"}`), call("c2", "add", `{"a":2,"b":3}`)),
-	}}
-	e := newExecutor(t, def, newRunner(t, first.start(t), rules, &spyRecorder{}), cp)
-	if _, err := e.Start(context.Background(), "park-count", nil); err != nil {
+	m1 := &scriptedModel{replies: first}
+	e := newExecutor(t, def, newRunner(t, m1.start(t), rules, &spyRecorder{}), cp)
+	if _, err := e.Start(context.Background(), thread, nil); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	parked, err := e.Run(context.Background(), "park-count")
+	parked, err := e.Run(context.Background(), thread)
 	if err != nil || parked.Status != engine.StatusAwaitingApproval {
 		t.Fatalf("Run: %v (status %v), want a park on add", err, parked.Status)
 	}
 
-	second := &scriptedModel{replies: []string{
-		asksFor(10, call("c3", "uppercase", `{"text":"bad"}`)),
-		finishes("done", 10),
-	}}
-	e2 := newExecutor(t, def, newRunner(t, second.start(t), rules, &spyRecorder{}), cp)
-	if _, err := e2.Approve(context.Background(), "park-count", parked.Seq, tools.RouteDeny, nil); err != nil {
+	m2 := &scriptedModel{replies: second}
+	e2 := newExecutor(t, def, newRunner(t, m2.start(t), rules, &spyRecorder{}), cp)
+	if _, err := e2.Approve(context.Background(), thread, parked.Seq, route, nil); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
-	_, err = e2.Run(context.Background(), "park-count")
+	return e2.Run(context.Background(), thread)
+}
+
+// The count survives a park. A turn that failed before the park and a
+// turn the person's denial finished as failed are two in a row, so a run
+// cannot reset its count by waiting for a person.
+func TestTheErrorCountSurvivesAPark(t *testing.T) {
+	_, err := parkThenResume(t, "park-count", []string{
+		asksFor(10, call("c1", "uppercase", `{"text":"bad"}`)),
+		asksFor(10, call("c2", "uppercase", `{"text":"bad"}`), call("c3", "add", `{"a":2,"b":3}`)),
+	}, []string{finishes("never reached", 10)}, tools.RouteDeny)
 	var capped *ErrorCapError
 	if !errors.As(err, &capped) {
-		t.Fatalf("Run err = %v, want an *ErrorCapError: denied before the park, denied by the person, denied again", err)
+		t.Fatalf("Run err = %v, want an *ErrorCapError: one failed turn before the park, a second finished by the denial", err)
+	}
+}
+
+// What a turn did before it parked survives the park too. A call that
+// succeeded before the ask makes the turn a success however the person
+// answers, so the count resets.
+func TestACallThatSucceededBeforeAParkStillResetsTheCount(t *testing.T) {
+	final, err := parkThenResume(t, "park-turn", []string{
+		asksFor(10, call("c1", "uppercase", `{"text":"bad"}`)),
+		asksFor(10, call("c2", "uppercase", `{"text":"hello"}`), call("c3", "add", `{"a":2,"b":3}`)),
+	}, []string{
+		asksFor(10, call("c4", "uppercase", `{"text":"bad"}`)),
+		finishes("done", 10),
+	}, tools.RouteDeny)
+	if err != nil || final.Status != engine.StatusSucceeded {
+		t.Fatalf("Run: %v, want success: the parked turn had a call succeed, so it reset the count", err)
+	}
+}
+
+// The review's case. One turn of four parallel calls that all fail is one
+// mistake: every error is shown to the model together, it is one failed
+// turn, and the corrected call that follows runs. While the cap counted
+// calls, this failed the node before the model saw any of the four.
+func TestParallelFailuresInOneTurnAreOneStrike(t *testing.T) {
+	final, err, model, _ := runPicky(t, "parallel", []string{
+		asksFor(10, call("c1", "picky", `{}`), call("c2", "picky", `{}`), call("c3", "picky", `{}`), call("c4", "picky", `{}`)),
+		asksFor(10, call("c5", "picky", `{"word":"hello"}`)),
+		finishes("done", 10),
+	})
+	if err != nil || final.Status != engine.StatusSucceeded {
+		t.Fatalf("Run: %v, want the corrected call to run", err)
+	}
+	reqs := model.requests()
+	if len(reqs) != 3 {
+		t.Fatalf("the model was called %d times, want 3", len(reqs))
+	}
+	told := reqs[1].toolResults()
+	for _, id := range []string{"c1", "c2", "c3", "c4"} {
+		if !strings.Contains(told[id], "picky needs a word") {
+			t.Errorf("the model was told %q for %s, want every failure of the turn shown", told[id], id)
+		}
+	}
+}
+
+// A turn that mixes a success and a failure resets the count: the model
+// got something done, and the failure beside it is shown but not held
+// against it.
+func TestATurnWithASuccessResetsTheCount(t *testing.T) {
+	final, err, _, _ := runPickyGraph(t, withCap(pickyGraph, 1), "mixed-turn", []string{
+		asksFor(10, call("c1", "picky", `{}`)),
+		asksFor(10, call("c2", "picky", `{}`), call("c3", "picky", `{"word":"hello"}`)),
+		asksFor(10, call("c4", "picky", `{}`)),
+		finishes("done", 10),
+	})
+	if err != nil || final.Status != engine.StatusSucceeded {
+		t.Fatalf("Run: %v, want success: the mixed turn reset the count", err)
+	}
+}
+
+// Turns whose calls all fail reach the cap however many calls each makes:
+// with a cap of 2 the third such turn fails the node.
+func TestAllFailingTurnsHitTheCap(t *testing.T) {
+	_, err, model, _ := runPickyGraph(t, withCap(pickyGraph, 2), "turns-cap", []string{
+		asksFor(10, call("c1", "picky", `{}`), call("c2", "picky", `{}`)),
+		asksFor(10, call("c3", "picky", `{}`), call("c4", "picky", `{}`)),
+		asksFor(10, call("c5", "picky", `{}`), call("c6", "picky", `{}`)),
+		finishes("never reached", 10),
+	})
+	var capped *ErrorCapError
+	if !errors.As(err, &capped) || capped.Cap != 2 {
+		t.Fatalf("Run err = %v, want an *ErrorCapError with cap 2", err)
+	}
+	if !strings.Contains(err.Error(), "3 turns in a row") {
+		t.Errorf("err = %q, want it to count turns", err)
+	}
+	if got := len(model.requests()); got != 3 {
+		t.Errorf("the model was called %d times, want 3", got)
 	}
 }
 

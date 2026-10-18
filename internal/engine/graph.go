@@ -196,15 +196,17 @@ type ModelNode struct {
 // agent node declares no inputs, so unlike ModelNode there is no channel
 // whose contents precede it.
 //
-// MaxConsecutiveErrors bounds how many failures in a row the loop reports
-// back to the model for it to correct before the node fails instead. It is
-// written max_consecutive_errors in YAML, must be a positive integer when
-// set, and zero means DefaultMaxConsecutiveErrors. Every failure the model
-// is shown counts toward it: a denied call, a call whose arguments a tool
-// refused, a tool result an MCP server flagged as an error, and the one
-// re-prompt an empty turn gets. A call that succeeds resets the count.
-// Consecutive rather than total, so a model that fails, corrects itself
-// and later fails at something unrelated is not penalised for the first.
+// MaxConsecutiveErrors bounds how many of the model's turns in a row may
+// fail, with every failure shown to the model to correct, before the node
+// fails instead. It is written max_consecutive_errors in YAML, must be a
+// positive integer when set, and zero means DefaultMaxConsecutiveErrors.
+// A turn counts once, however many of its calls failed, when its calls
+// failed and none succeeded. A failure here is a denied call, a call whose
+// arguments a tool refused, or a tool result an MCP server flagged as an
+// error. An empty turn that gets the one re-prompt counts once too. A turn
+// with any successful call resets the count. Consecutive rather than
+// total, so a model that fails, corrects itself and later fails at
+// something unrelated is not penalised for the first.
 type AgentNode struct {
 	Model                string
 	Prompt               string
