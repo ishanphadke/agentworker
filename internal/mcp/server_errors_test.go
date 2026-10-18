@@ -90,6 +90,29 @@ func TestMemoryServerSendsInternalFailuresAsProtocolErrors(t *testing.T) {
 	}
 }
 
+// A denial is the caller's to fix, but not when the server then failed to
+// settle the connection's memory branches: the joined error says the store
+// is broken, which no change to the call fixes, so it is a protocol error.
+func TestMemoryServerSendsADenialJoinedByASettlingFailureAsProtocolError(t *testing.T) {
+	store := openStore(t)
+	s := serve(t, store, rules(t, []string{"load_memory"}, nil, nil), nil)
+	if err := store.Close(); err != nil {
+		t.Fatalf("closing the store: %v", err)
+	}
+
+	err := throughClient(t, s, "load_memory", map[string]any{"group": group})
+	if err == nil {
+		t.Fatal("the call succeeded")
+	}
+	var invalid *tools.ArgumentError
+	if errors.As(err, &invalid) {
+		t.Errorf("err = %v, want it fatal: the store could not be settled", err)
+	}
+	if !strings.Contains(err.Error(), "denied") {
+		t.Errorf("err = %q, want the denial still named", err)
+	}
+}
+
 func TestCorrectableReadsTheType(t *testing.T) {
 	cases := map[string]struct {
 		err  error
