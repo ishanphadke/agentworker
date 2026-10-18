@@ -81,6 +81,9 @@ func (s *SQLiteCheckpointer) Close() error { return s.db.Close() }
 // before they existed reads back with neither, and an empty fingerprint
 // means unknown rather than changed, so nothing parked before the column
 // is refused for want of it.
+//
+// error is plain text too. A failed checkpoint written before it existed
+// reads back with no error, which is what such a row always recorded.
 var addedColumns = []sqlitestore.Column{
 	{Name: "settled", Decl: "TEXT NOT NULL DEFAULT '{}'"},
 	{Name: "fired", Decl: "TEXT NOT NULL DEFAULT '{}'"},
@@ -90,6 +93,7 @@ var addedColumns = []sqlitestore.Column{
 	{Name: "park_surface", Decl: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "graph_name", Decl: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "fingerprint", Decl: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "error", Decl: "TEXT NOT NULL DEFAULT ''"},
 }
 
 const schemaSQL = `
@@ -109,6 +113,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 	park_surface TEXT NOT NULL DEFAULT '',
 	graph_name TEXT NOT NULL DEFAULT '',
 	fingerprint TEXT NOT NULL DEFAULT '',
+	error      TEXT    NOT NULL DEFAULT '',
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY (thread_id, seq)
 );
@@ -189,11 +194,11 @@ func (s *SQLiteCheckpointer) Save(ctx context.Context, c *Checkpoint) (*Checkpoi
 	// checkpoint that never parked from one whose Runner parked with no
 	// payload at all.
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO checkpoints (thread_id, seq, node, depth, status, next, attempts, settled, fired, abandoned, answer, park_payload, park_surface, graph_name, fingerprint, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO checkpoints (thread_id, seq, node, depth, status, next, attempts, settled, fired, abandoned, answer, park_payload, park_surface, graph_name, fingerprint, error, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		stored.ThreadID, stored.Seq, stored.Node, stored.Depth, int(stored.Status),
 		string(nextJSON), string(attemptsJSON), string(settledJSON), string(firedJSON), string(abandonedJSON),
-		string(answerJSON), string(stored.ParkPayload), stored.ParkSurface, stored.GraphName, stored.Fingerprint, stored.CreatedAt.UnixNano()); err != nil {
+		string(answerJSON), string(stored.ParkPayload), stored.ParkSurface, stored.GraphName, stored.Fingerprint, stored.Error, stored.CreatedAt.UnixNano()); err != nil {
 		return nil, err
 	}
 
@@ -246,7 +251,7 @@ func (s *SQLiteCheckpointer) Latest(ctx context.Context, threadID string) (*Chec
 
 func (s *SQLiteCheckpointer) Get(ctx context.Context, threadID string, seq int) (*Checkpoint, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT node, depth, status, next, attempts, settled, fired, abandoned, answer, park_payload, park_surface, graph_name, fingerprint, created_at
+		`SELECT node, depth, status, next, attempts, settled, fired, abandoned, answer, park_payload, park_surface, graph_name, fingerprint, error, created_at
 		 FROM checkpoints WHERE thread_id = ? AND seq = ?`, threadID, seq)
 
 	c, err := scanCheckpoint(row, threadID, seq)
@@ -261,7 +266,7 @@ func (s *SQLiteCheckpointer) Get(ctx context.Context, threadID string, seq int) 
 
 func (s *SQLiteCheckpointer) List(ctx context.Context, threadID string) ([]*Checkpoint, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT seq, node, depth, status, next, attempts, settled, fired, abandoned, answer, park_payload, park_surface, graph_name, fingerprint, created_at
+		`SELECT seq, node, depth, status, next, attempts, settled, fired, abandoned, answer, park_payload, park_surface, graph_name, fingerprint, error, created_at
 		 FROM checkpoints WHERE thread_id = ? ORDER BY seq`, threadID)
 	if err != nil {
 		return nil, err
@@ -277,7 +282,7 @@ func (s *SQLiteCheckpointer) List(ctx context.Context, threadID string) ([]*Chec
 			createdAt                                                         int64
 			status                                                            int
 		)
-		if err := rows.Scan(&c.Seq, &c.Node, &c.Depth, &status, &nextJSON, &attemptsJSON, &settledJSON, &firedJSON, &abanJSON, &ansJSON, &payload, &c.ParkSurface, &c.GraphName, &c.Fingerprint, &createdAt); err != nil {
+		if err := rows.Scan(&c.Seq, &c.Node, &c.Depth, &status, &nextJSON, &attemptsJSON, &settledJSON, &firedJSON, &abanJSON, &ansJSON, &payload, &c.ParkSurface, &c.GraphName, &c.Fingerprint, &c.Error, &createdAt); err != nil {
 			return nil, err
 		}
 		c.ThreadID = threadID
@@ -440,7 +445,7 @@ func scanCheckpoint(row *sql.Row, threadID string, seq int) (*Checkpoint, error)
 		createdAt                                                         int64
 		status                                                            int
 	)
-	err := row.Scan(&c.Node, &c.Depth, &status, &nextJSON, &attemptsJSON, &settledJSON, &firedJSON, &abanJSON, &ansJSON, &payload, &c.ParkSurface, &c.GraphName, &c.Fingerprint, &createdAt)
+	err := row.Scan(&c.Node, &c.Depth, &status, &nextJSON, &attemptsJSON, &settledJSON, &firedJSON, &abanJSON, &ansJSON, &payload, &c.ParkSurface, &c.GraphName, &c.Fingerprint, &c.Error, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %q step %d", ErrNoCheckpoint, threadID, seq)
 	}

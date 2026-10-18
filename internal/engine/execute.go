@@ -312,7 +312,20 @@ func (e *Executor) seed(threadID string, initial Writes) (*Checkpoint, error) {
 }
 
 // step runs one super-step and saves the checkpoint that results.
-func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string]string) (*Checkpoint, map[string]string, error) {
+//
+// A step that fails returns its error wrapped in a *spentAttempts carrying
+// the attempts this step counted, so the failed checkpoint fail writes
+// can say how many times the node failed. cur.Attempts predates the step,
+// and the step's own count is otherwise discarded with everything else it
+// computed.
+func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string]string) (_ *Checkpoint, _ map[string]string, stepErr error) {
+	attempts := cloneAttempts(cur.Attempts)
+	defer func() {
+		if stepErr != nil {
+			stepErr = &spentAttempts{attempts: attempts, err: stepErr}
+		}
+	}()
+
 	// An answer reaches its Runner one step after Approve accepted it, and
 	// nothing pins the definition across that gap either: Approve may run
 	// in one process and the step that delivers the answer in another,
@@ -326,7 +339,6 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 	}
 
 	state := cur.State.Clone()
-	attempts := cloneAttempts(cur.Attempts)
 
 	writes := map[string]Writes{}
 	routes := map[string]string{}
@@ -397,6 +409,15 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 	}
 
 	if err := state.Merge(e.Graph.Channels, writes); err != nil {
+		// With one writer in the step there is only one node the conflict
+		// can be about, and the failed checkpoint should name it. With
+		// several, the message names each offender and the step as a
+		// whole is what failed.
+		if len(writes) == 1 {
+			for id := range writes {
+				return nil, nil, &nodeError{node: id, err: err}
+			}
+		}
 		return nil, nil, err
 	}
 
@@ -864,6 +885,17 @@ type nodeError struct {
 func (e *nodeError) Error() string { return e.err.Error() }
 func (e *nodeError) Unwrap() error { return e.err }
 
+// spentAttempts carries the retry budget a failed step had counted when
+// it failed, which fail records on the failed checkpoint in place of the
+// count from before the step.
+type spentAttempts struct {
+	attempts map[string]int
+	err      error
+}
+
+func (e *spentAttempts) Error() string { return e.err.Error() }
+func (e *spentAttempts) Unwrap() error { return e.err }
+
 // save is the one way the executor writes a checkpoint. It stamps the
 // graph's name and fingerprint on every one, not only on a park, so any
 // checkpoint can say which definition wrote it: a resume reads the newest
@@ -893,9 +925,19 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 	out.Status = StatusFailed
 	out.Next = nil
 	out.Depth = 0
+	out.Error = cause.Error()
+	// Cleared so the store stamps when the run failed. cur carries the
+	// time of the checkpoint before the failing step, which would date the
+	// failure to before the work that failed.
+	out.CreatedAt = time.Time{}
+	var spent *spentAttempts
+	if errors.As(cause, &spent) {
+		out.Attempts = spent.attempts
+	}
 
 	// A failure inside a node names it. One that belongs to the step as a
-	// whole, such as a write conflict or a run that never converged, names
+	// whole, such as a write conflict between several nodes or a run that
+	// never converged, names
 	// nothing, and saying it stopped at the last node that succeeded would
 	// point at the wrong place.
 	var failed *nodeError

@@ -155,6 +155,12 @@ type Checkpoint struct {
 	// existed reads back empty, which means unknown and never changed.
 	Fingerprint string
 
+	// Error is what failed the run, on a StatusFailed checkpoint, and
+	// empty on every other. It is the same error Run returned alongside
+	// that checkpoint, kept because the caller that printed it may be long
+	// gone by the time someone opens the thread to ask why it stopped.
+	Error string
+
 	CreatedAt time.Time
 }
 
