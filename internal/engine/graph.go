@@ -131,6 +131,20 @@ type Channel struct {
 // The node fails only once they are spent, at which point its error route
 // decides what happens next. MaxEntries caps how many times that may
 // happen, so a node runs at most PerEntry*MaxEntries times per run.
+//
+// A node that declares no retry gets one attempt in one entry, whatever
+// its kind, so it does not retry at all: its first failure takes its error
+// route, or fails the run when it has none, and an error route that leads
+// back to it finds it out of attempts and takes the error route again
+// without running it.
+//
+// For an agent node that default is the rule, not a convenience. Its tools
+// may have side effects the framework cannot see into, so running it again
+// is a non-idempotent operation, and only an author who declares retry,
+// asserting the node is safe to repeat, gets a second attempt. A retry
+// does not start blind: engine.PreviousAttempt names the failed attempt it
+// follows, and internal/agents opens the retry with that attempt's error
+// and the calls that succeeded on it, as facts to verify.
 type RetryPolicy struct {
 	PerEntry   int
 	MaxEntries int
@@ -207,6 +221,10 @@ type ModelNode struct {
 // with any successful call resets the count. Consecutive rather than
 // total, so a model that fails, corrects itself and later fails at
 // something unrelated is not penalised for the first.
+//
+// An agent node retries only when it declares retry (see RetryPolicy).
+// With the correctable failures above already shown to the model inside
+// the loop, a node-level retry is the rare path.
 type AgentNode struct {
 	Model                string
 	Prompt               string

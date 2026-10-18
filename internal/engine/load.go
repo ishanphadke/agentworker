@@ -382,6 +382,10 @@ func (w wireNode) toNode(id string) (Node, error) {
 		return Node{}, fmt.Errorf("node %q: join is not supported on a subgraph node yet", id)
 	}
 
+	// One attempt in one entry unless the node declares more, for every
+	// kind. On an agent node a declaration is the author asserting the
+	// node is safe to run again, which nothing here can check, so no
+	// default may ever give one a second attempt (see RetryPolicy).
 	n := Node{ID: id, Kind: kind, Routes: w.Routes, Retry: RetryPolicy{PerEntry: 1, MaxEntries: 1}}
 	if w.Join != nil {
 		n.Join = &Join{Any: w.Join.any, Wait: append([]string(nil), w.Join.wait...)}
