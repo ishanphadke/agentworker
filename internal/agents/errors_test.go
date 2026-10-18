@@ -57,7 +57,6 @@ name: mcp-loop
 entry: work
 
 state:
-  fake_fail: string
   fake_echo: string
 
 nodes:
@@ -66,6 +65,8 @@ nodes:
     model: smart
     prompt: Write the file.
     tools: [fake_fail, fake_echo]
+    outputs:
+      fake_echo: fake_echo
     budget:
       tokens: 1000
 `
