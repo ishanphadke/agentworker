@@ -577,3 +577,53 @@ nodes:
 		t.Errorf("Validate: err = %v, want a negative cap refused", err)
 	}
 }
+
+// An approved call that succeeds on resume resets the count the same as
+// one that succeeds in the loop.
+func TestAnApprovedCallResetsTheErrorCount(t *testing.T) {
+	cp := engine.NewMemoryCheckpointer()
+	rules := mustRuleSet(t, []string{"uppercase(bad)"}, nil, []string{"uppercase"})
+	def := withCap(loopGraph, 1)
+
+	first := &scriptedModel{replies: []string{
+		asksFor(10, call("c1", "uppercase", `{"text":"bad"}`), call("c2", "add", `{"a":2,"b":3}`)),
+	}}
+	e := newExecutor(t, def, newRunner(t, first.start(t), rules, &spyRecorder{}), cp)
+	if _, err := e.Start(context.Background(), "park-reset", nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	parked, err := e.Run(context.Background(), "park-reset")
+	if err != nil || parked.Status != engine.StatusAwaitingApproval {
+		t.Fatalf("Run: %v (status %v), want a park on add", err, parked.Status)
+	}
+
+	second := &scriptedModel{replies: []string{
+		asksFor(10, call("c3", "uppercase", `{"text":"bad"}`)),
+		finishes("done", 10),
+	}}
+	e2 := newExecutor(t, def, newRunner(t, second.start(t), rules, &spyRecorder{}), cp)
+	if _, err := e2.Approve(context.Background(), "park-reset", parked.Seq, tools.RouteApprove, nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	final, err := e2.Run(context.Background(), "park-reset")
+	if err != nil || final.Status != engine.StatusSucceeded {
+		t.Fatalf("Run: %v, want success: the approved call reset the count before the next denial", err)
+	}
+}
+
+// One re-prompt per empty turn, not one per node: a later thought-only
+// turn, after the model has answered in between, gets its own.
+func TestEachEmptyTurnGetsItsOwnReprompt(t *testing.T) {
+	final, err, model, _ := runPicky(t, "thought-again", []string{
+		emptyReply("stop", `"reasoning":"hmm"`, 10),
+		asksFor(10, call("c1", "picky", `{"word":"hello"}`)),
+		emptyReply("stop", `"reasoning":"hmm"`, 10),
+		finishes("done", 10),
+	})
+	if err != nil || final.Status != engine.StatusSucceeded {
+		t.Fatalf("Run: %v, want success", err)
+	}
+	if got := len(model.requests()); got != 4 {
+		t.Errorf("the model was called %d times, want 4", got)
+	}
+}
