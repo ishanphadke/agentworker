@@ -460,7 +460,13 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 		}
 		p.Pending = p.Pending[1:]
 	}
-	return false, p.endTurn(n)
+	if err := p.endTurn(n); err != nil {
+		// The turn's failures are already in the conversation and the
+		// transcript, marked fed back. This line is what says the model
+		// was not asked again.
+		return false, r.failTurn(ctx, n, p, turnFailed{err: err})
+	}
+	return false, nil
 }
 
 // endTurn settles the cap on consecutive failures once every call of a

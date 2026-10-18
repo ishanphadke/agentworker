@@ -62,13 +62,19 @@ type eventLine struct {
 
 // The events an event line records.
 const (
-	// eventToolFailed is a tool call that failed. fed_back says whether
-	// the model was shown the error to correct, or the node failed on it.
+	// eventToolFailed is a tool call that failed. fed_back says the
+	// failure was added to the conversation as that call's result, and
+	// nothing more: the cap on consecutive failed turns is checked once
+	// the turn is settled, so a turn whose failures were all fed back can
+	// still end the node. When it does, a turn_failed line naming the cap
+	// follows, and that line is what says the model was not called again.
+	// fed_back false means the node failed on the call itself.
 	eventToolFailed = "tool_failed"
 
 	// eventTurnFailed is a model turn that produced nothing the loop
-	// could use. reprompted says whether the model was asked again, or
-	// the node failed on it.
+	// could use, or the turn whose refusals took the node past its cap on
+	// consecutive failed turns. reprompted says whether the model was
+	// asked again, or the node failed on it.
 	eventTurnFailed = "turn_failed"
 )
 

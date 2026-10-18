@@ -217,6 +217,49 @@ func TestASuccessResetsTheConsecutiveErrorCount(t *testing.T) {
 	}
 }
 
+// The reset is per turn, not once per run: after a success, more failed
+// turns in a row than the cap allows still fail the node.
+func TestTheCapStillAppliesAfterASuccess(t *testing.T) {
+	_, err, model, _ := runPicky(t, "reset-then-cap", []string{
+		asksFor(10, call("c1", "picky", `{"word":"hello"}`)),
+		asksFor(10, call("c2", "picky", `{}`)),
+		asksFor(10, call("c3", "picky", `{}`)),
+		asksFor(10, call("c4", "picky", `{}`)),
+		asksFor(10, call("c5", "picky", `{}`)),
+		finishes("never reached", 10),
+	})
+	var capped *ErrorCapError
+	if !errors.As(err, &capped) {
+		t.Fatalf("Run err = %v, want an *ErrorCapError: four failed turns after the success", err)
+	}
+	if got := len(model.requests()); got != 5 {
+		t.Errorf("the model was called %d times, want 5", got)
+	}
+}
+
+// A capped stop is said so in the transcript. The capping turn's failures
+// were fed back like any other, and the turn_failed line after them is
+// what says the cap ended the node and the model was not called again.
+func TestTheTranscriptSaysTheCapEndedTheNode(t *testing.T) {
+	dir := t.TempDir()
+	replies := make([]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		replies = append(replies, asksFor(10, call(fmt.Sprintf("c%d", i), "picky", `{}`)))
+	}
+	var capped *ErrorCapError
+	if err := runPickyTranscribed(t, dir, "tx-cap", replies); !errors.As(err, &capped) {
+		t.Fatalf("Run err = %v, want an *ErrorCapError", err)
+	}
+	lines := readLines(t, filepath.Join(dir, "tx-cap.jsonl"))
+	last := lines[len(lines)-1]
+	if last.Event != eventTurnFailed || last.Reprompted || !strings.Contains(last.Error, "max_consecutive_errors of 3") {
+		t.Fatalf("last line = %+v, want a turn_failed naming the cap", last)
+	}
+	if prev := lines[len(lines)-2]; prev.Role != models.RoleTool || prev.ToolCallID != "c3" {
+		t.Errorf("line before the cap = %+v, want c3's fed-back result", prev)
+	}
+}
+
 // The node's own cap replaces the default.
 func TestANodeSetsItsOwnErrorCap(t *testing.T) {
 	_, err, model, _ := runPickyGraph(t, withCap(pickyGraph, 1), "own-cap", []string{
