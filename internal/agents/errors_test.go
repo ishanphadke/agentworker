@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
@@ -131,6 +132,30 @@ func TestAnMCPTransportFailureStillFailsTheNode(t *testing.T) {
 	var invalid *tools.ArgumentError
 	if errors.As(err, &capped) || errors.As(err, &invalid) {
 		t.Errorf("err = %v, want a plain failure, not one the model was offered", err)
+	}
+	if got := len(model.requests()); got != 1 {
+		t.Errorf("the model was called %d times, want 1", got)
+	}
+}
+
+// An abandoned call is not an invitation to make it again, so a timeout
+// still fails the node rather than being shown to the model.
+func TestATimedOutCallStillFailsTheNode(t *testing.T) {
+	slow := picky()
+	slow.Timeout = 10 * time.Millisecond
+	slow.Handler = func(ctx context.Context, args map[string]any) (engine.Writes, error) {
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond)
+		return nil, nil
+	}
+	_, err, model, _ := runPicky(t, "timeout", []string{
+		asksFor(10, call("c1", "picky", `{"word":"hello"}`)),
+		finishes("done", 10),
+	}, slow)
+	var timedOut *tools.TimeoutError
+	var capped *ErrorCapError
+	if !errors.As(err, &timedOut) || errors.As(err, &capped) {
+		t.Fatalf("Run err = %v, want the node failed by the timeout itself", err)
 	}
 	if got := len(model.requests()); got != 1 {
 		t.Errorf("the model was called %d times, want 1", got)
