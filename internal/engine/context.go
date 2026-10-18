@@ -10,6 +10,7 @@ const (
 	ctxKeyAttempt
 	ctxKeyEntry
 	ctxKeyStep
+	ctxKeyPrevious
 )
 
 // ThreadID returns the id of the thread a Runner is executing under. Run
@@ -117,6 +118,48 @@ func Entry(ctx context.Context) (int, bool) {
 func Step(ctx context.Context) (int, bool) {
 	n, ok := ctx.Value(ctxKeyStep).(int)
 	return n, ok
+}
+
+// Previous is the failed attempt that the attempt a Runner is executing
+// follows: a retry, inside the entry or through a later one.
+//
+// Attempt and Entry are that failed attempt's own numbers, what Attempt
+// and Entry reported to it, so node, Entry and Attempt name it within the
+// thread and a Runner can look up what it did, such as the spans its tool
+// calls left (see Attempt for the duplicates a crash can leave).
+//
+// Err is the error it failed with, and is set only when the executor
+// still holds it, which is for a retry inside the same entry and the same
+// step. Nothing persists an attempt's error past the step it failed in
+// unless the run fails outright, so a retry that follows its failure
+// through the error route, a park or a new process gets a nil Err. The
+// text is often a server's and is untrusted.
+type Previous struct {
+	Attempt int
+	Entry   int
+	Err     error
+}
+
+// PreviousAttempt returns the failed attempt the current attempt follows,
+// and false for an attempt that follows no failure: a node's first
+// attempt, or one whose node has run without failing since its last
+// failure, since the attempt before it then succeeded.
+//
+// The executor sets it alongside NodeID. Inside an entry it is the attempt
+// just before. Across entries it is found from the thread's checkpoints:
+// the step that counted the node's latest failure. A thread whose history
+// cannot place that failure, because its checkpoints were pruned or it was
+// forked from another thread, reports false. So does one that crosses a
+// rewind from a branch where the node ran again, which errs towards
+// reporting no failure rather than the wrong one.
+func PreviousAttempt(ctx context.Context) (Previous, bool) {
+	p, ok := ctx.Value(ctxKeyPrevious).(Previous)
+	return p, ok
+}
+
+// withPrevious returns ctx carrying p as what PreviousAttempt reports.
+func withPrevious(ctx context.Context, p Previous) context.Context {
+	return context.WithValue(ctx, ctxKeyPrevious, p)
 }
 
 // withEntry returns ctx carrying entry and step as what Entry and Step

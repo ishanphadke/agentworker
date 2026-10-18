@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -376,7 +377,15 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 			}
 		}
 
-		res, err := e.runNodeIsolated(withEntry(ctx, entries[id], step), n, cur.State, attempts, answer)
+		nctx := withEntry(ctx, entries[id], step)
+		// A person's answer resumes the attempt that parked rather than
+		// starting one, so only a fresh call can be a retry.
+		if answer == nil {
+			if prev, ok := e.previousFailure(ctx, cur, n, entries[id]); ok {
+				nctx = withPrevious(nctx, prev)
+			}
+		}
+		res, err := e.runNodeIsolated(nctx, n, cur.State, attempts, answer)
 		if err != nil {
 			// The node is out of attempts. Its error route decides what
 			// happens next, and a node without one fails the run.
@@ -539,7 +548,16 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 		}
 
 		attempt := attempts[n.ID] + 1
-		res, err := e.runAttempt(withAttempt(ctx, n.ID, attempt), n, given, answer)
+		actx := withAttempt(ctx, n.ID, attempt)
+		if try > 0 {
+			// The attempt before this one failed in this call, so its
+			// error is still in hand, which a retry across entries cannot
+			// say (see Previous).
+			entry, _ := Entry(ctx)
+			last := failed[len(failed)-1]
+			actx = withPrevious(actx, Previous{Attempt: last.attempt, Entry: entry, Err: last.err})
+		}
+		res, err := e.runAttempt(actx, n, given, answer)
 		if err == nil {
 			return res, nil
 		}
@@ -547,6 +565,71 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 		failed = append(failed, attemptError{attempt: attempt, err: err})
 	}
 	return Result{}, fmt.Errorf("node %q failed %d times in one entry: %w", n.ID, perEntry, failed)
+}
+
+// previousFailure finds the failed attempt that n's next attempt, about to
+// start from cur in entry, follows, when that failure happened in an
+// earlier step (see PreviousAttempt). runNode supplies it for a retry
+// inside one call.
+//
+// The count in Attempts only grows along a thread's history, by one for
+// each failure, and a rewind copies an earlier count rather than adding to
+// it. So the step that counted the node's latest failure is the newest
+// checkpoint whose count reached the current one, and the checkpoint
+// before it is the one that step ran from, which says which entry the
+// failing attempt was in: the one it carried, or the step's own. When
+// that step counted fewer failures than the tries it gave the node, a
+// later try in it succeeded, and nothing is reported.
+//
+// Walking back to it, a checkpoint that had n in Next under another entry
+// means n ran there and did not fail, since the count did not move. The
+// attempt about to start then follows a success, not the failure, and
+// none is reported. A park's checkpoints carry the entry the rerun
+// continues, so they do not count as another run.
+//
+// Nothing is reported for a node with no failures, one already out of
+// attempts, which will not run, or a history the walk cannot read back
+// through: a pruned checkpoint, a store error, or the thread's first
+// checkpoint reached with the count already set. That is how a fork
+// starts, and how a thread run without Start records a failure in its
+// first step, and the two cannot be told apart from the checkpoint.
+func (e *Executor) previousFailure(ctx context.Context, cur *Checkpoint, n *Node, entry int) (Previous, bool) {
+	count := cur.Attempts[n.ID]
+	if count == 0 || count >= max(n.Retry.Attempts(), 1) {
+		return Previous{}, false
+	}
+	at := cur
+	for at.Seq > 0 && !at.CreatedAt.IsZero() {
+		before, err := e.Checkpointer.Get(ctx, cur.ThreadID, at.Seq-1)
+		if err != nil {
+			return Previous{}, false
+		}
+		if before.Attempts[n.ID] < count {
+			// An entry fails only once every try runNode gives it in a
+			// step has failed. Fewer failures than that means a later try
+			// in the same step succeeded, which is the attempt this one
+			// follows.
+			if at.Attempts[n.ID]-before.Attempts[n.ID] < max(n.Retry.PerEntry, 1) {
+				return Previous{}, false
+			}
+			failed, ok := before.Entries[n.ID]
+			if !ok {
+				failed = at.Seq
+			}
+			return Previous{Attempt: count, Entry: failed}, true
+		}
+		if slices.Contains(before.Next, n.ID) {
+			ran, ok := before.Entries[n.ID]
+			if !ok {
+				ran = writesAt(before)
+			}
+			if ran != entry {
+				return Previous{}, false
+			}
+		}
+		at = before
+	}
+	return Previous{}, false
 }
 
 // attemptError is one failed attempt at a node, numbered the way Attempt
