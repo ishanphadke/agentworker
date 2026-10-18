@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"time"
 
 	"github.com/goccy/go-yaml"
 
@@ -286,6 +287,21 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	// What this resume sends is resolved afresh rather than inherited: the
+	// models file may be the thread's, but what it says can have changed
+	// while the thread waited. It is printed under the options block, and
+	// a name that now resolves differently from the invocation before is
+	// called out on stderr, so the switch is not something a person only
+	// finds in the history afterwards.
+	resolvedModels := resolveModels(g, aliases, ro.modelURL, embed)
+	history, err := options.Resolutions(ctx, o.thread)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	reportResolved(stdout, resolvedModels)
+	reportResolutionChanges(stderr, o.thread, history, resolvedModels)
+
 	// The document root is the definition's own directory, derived the way
 	// runDefinition derives it, because resume is handed the same
 	// definition path the run was. So a thread parked on a document_extract
@@ -333,6 +349,16 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	if _, err := e.Approve(ctx, o.thread, at, o.route, writes); err != nil {
 		fmt.Fprintf(stderr, "answering thread %s: %v\n", o.thread, err)
 		return 1
+	}
+
+	// Recorded once the answer is accepted, so a refused resume adds no
+	// entry for models that never ran. A failure to record is reported and
+	// the resume goes on, the trade startThread makes for the run's record.
+	res := modelResolution{By: resolvedByResume, At: time.Now().UTC(), Models: resolvedModels}
+	if recorded, err := options.RecordResolution(ctx, o.thread, res); err != nil {
+		fmt.Fprintf(stderr, "%v\nthread %s will not record which models this resume sent\n", err, o.thread)
+	} else if !recorded {
+		fmt.Fprintf(stderr, "thread %s recorded no runtime options, so which models this resume sent is not recorded beside it\n", o.thread)
 	}
 
 	fmt.Fprintf(stdout, "resuming %q as thread %s\n", g.Name, o.thread)
