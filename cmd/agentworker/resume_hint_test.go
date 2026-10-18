@@ -190,7 +190,14 @@ func TestResumeRefusesARouteOnATerminalHumanNode(t *testing.T) {
 // Leaving the route out of an answer to a node that offers one is a usage
 // error, even when it offers only one, and it leaves the thread waiting.
 func TestResumeRequiresARouteWhereTheNodeOffersOne(t *testing.T) {
-	for name, def := range map[string]string{"two routes": humanDef, "one route": onewayDef} {
+	cases := map[string]string{
+		"two routes": humanDef,
+		"one route":  onewayDef,
+		// A tool node declaring no routes still parks on a question with
+		// two answers, approve or deny, so it is not acknowledgeable.
+		"routeless tool node": shoutDef,
+	}
+	for name, def := range cases {
 		t.Run(name, func(t *testing.T) {
 			home := t.TempDir()
 			path, _ := parkAt(t, home, def)
@@ -208,5 +215,21 @@ func TestResumeRequiresARouteWhereTheNodeOffersOne(t *testing.T) {
 				t.Errorf("the refused answer moved the thread:\n%s", list)
 			}
 		})
+	}
+}
+
+// An answer with no route given against an older checkpoint is refused as
+// stale, not as a missing route: the node read to decide whether a route
+// was needed is not the one that answer was about.
+func TestResumeWithoutARouteAtAStaleCheckpointIsStale(t *testing.T) {
+	home := t.TempDir()
+	path, _ := parkAt(t, home, humanDef)
+
+	code, stdout, stderr := resumeCLI(t, home, "--at", "1", path, "t1")
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "stale") {
+		t.Errorf("stderr does not say the answer is stale:\n%s", stderr)
 	}
 }
