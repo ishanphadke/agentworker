@@ -277,8 +277,9 @@ type wireNode struct {
 	Prompt       string         `yaml:"prompt"`
 	OutputSchema map[string]any `yaml:"output_schema"`
 
-	Tools  []string    `yaml:"tools"`
-	Budget *wireBudget `yaml:"budget"`
+	Tools                []string    `yaml:"tools"`
+	Budget               *wireBudget `yaml:"budget"`
+	MaxConsecutiveErrors *int        `yaml:"max_consecutive_errors"`
 
 	Expires string `yaml:"expires"`
 
@@ -331,7 +332,7 @@ var allowedFields = map[NodeKind]map[string]bool{
 	KindFunction: {"fn": true, "args": true},
 	KindTool:     {"tool": true, "args": true},
 	KindModel:    {"model": true, "prompt": true, "inputs": true, "output_schema": true, "outputs": true},
-	KindAgent:    {"model": true, "prompt": true, "tools": true, "budget": true},
+	KindAgent:    {"model": true, "prompt": true, "tools": true, "budget": true, "max_consecutive_errors": true},
 	KindHuman:    {"prompt": true, "expires": true},
 	KindSubgraph: {"source": true, "inputs": true, "outputs": true},
 }
@@ -352,6 +353,7 @@ func (w wireNode) setFields() []string {
 	add("output_schema", w.OutputSchema != nil)
 	add("tools", w.Tools != nil)
 	add("budget", w.Budget != nil)
+	add("max_consecutive_errors", w.MaxConsecutiveErrors != nil)
 	add("expires", w.Expires != "")
 	add("source", w.Source != "")
 	add("inputs", w.Inputs != nil)
@@ -404,6 +406,15 @@ func (w wireNode) toNode(id string) (Node, error) {
 		a := &AgentNode{Model: w.Model, Prompt: w.Prompt, Tools: w.Tools}
 		if w.Budget != nil {
 			a.Budget = Budget{Tokens: w.Budget.Tokens}
+		}
+		if w.MaxConsecutiveErrors != nil {
+			// Zero is how the Go field spells "use the default", so a
+			// zero written in the file would silently mean three. It is
+			// refused here, where set and unset can still be told apart.
+			if *w.MaxConsecutiveErrors < 1 {
+				return Node{}, fmt.Errorf("node %q: max_consecutive_errors is %d, and must be a positive integer", id, *w.MaxConsecutiveErrors)
+			}
+			a.MaxConsecutiveErrors = *w.MaxConsecutiveErrors
 		}
 		n.Agent = a
 	case KindHuman:
