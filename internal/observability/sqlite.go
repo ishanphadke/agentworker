@@ -54,11 +54,20 @@ func (r *SQLiteRecorder) Close() error { return r.db.Close() }
 // the order they arrived, so a database written before any of them still
 // works. A fresh table lists them in the same order, which is what keeps
 // the two shapes identical.
+//
+// error defaults to the empty string, which is what Span.Error holds for
+// no error. node, attempt and duration_ns are nullable instead, so a row
+// written before them reads as "not recorded" rather than as a node named
+// "", an attempt 0 or a call that took no time.
 var addedColumns = []sqlitestore.Column{
 	{Name: "abandoned", Decl: "INTEGER NOT NULL DEFAULT 0"},
 	{Name: "waited_ns", Decl: "INTEGER"},
 	{Name: "outcome", Decl: "TEXT NOT NULL DEFAULT ''"},
 	{Name: "ref", Decl: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "error", Decl: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "node", Decl: "TEXT"},
+	{Name: "attempt", Decl: "INTEGER"},
+	{Name: "duration_ns", Decl: "INTEGER"},
 }
 
 const schemaSQL = `
@@ -76,6 +85,10 @@ CREATE TABLE IF NOT EXISTS tool_spans (
 	waited_ns      INTEGER,
 	outcome        TEXT    NOT NULL DEFAULT '',
 	ref            TEXT    NOT NULL DEFAULT '',
+	error          TEXT    NOT NULL DEFAULT '',
+	node           TEXT,
+	attempt        INTEGER,
+	duration_ns    INTEGER,
 	PRIMARY KEY (session_id, seq)
 );
 `
@@ -83,6 +96,9 @@ CREATE TABLE IF NOT EXISTS tool_spans (
 // Record implements Recorder. Sequence assignment happens inside the same
 // transaction as the insert, so two calls racing on one session cannot be
 // handed the same Seq.
+//
+// An Error longer than MaxErrorBytes is cut to fit, and the stored copy
+// returned holds the cut text, which is what a later read hands back.
 func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 	if err := span.Validate(); err != nil {
 		return Span{}, err
@@ -92,6 +108,7 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 	if stored.Time.IsZero() {
 		stored.Time = nowFunc()
 	}
+	stored.Error = truncateError(stored.Error)
 
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -130,11 +147,28 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 		waited = sql.NullInt64{Int64: int64(stored.Waited), Valid: true}
 	}
 
+	var node sql.NullString
+	if stored.Node != "" {
+		node = sql.NullString{String: stored.Node, Valid: true}
+	}
+	var attempt sql.NullInt64
+	if stored.Attempt != 0 {
+		attempt = sql.NullInt64{Int64: int64(stored.Attempt), Valid: true}
+	}
+	// A call that ran has a duration even when it was too quick to
+	// measure, so the column is set on every span with an Outcome, zero
+	// included, and NULL on every span without one.
+	var duration sql.NullInt64
+	if stored.Outcome != "" {
+		duration = sql.NullInt64{Int64: int64(stored.Duration), Valid: true}
+	}
+
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref, error, node, attempt, duration_ns)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		stored.SessionID, stored.Seq, stored.Time.UnixNano(), stored.Tool, stored.Surface,
-		int(stored.Verdict), rule, askApproved, askLatency, abandoned, waited, string(stored.Outcome), stored.Ref); err != nil {
+		int(stored.Verdict), rule, askApproved, askLatency, abandoned, waited, string(stored.Outcome), stored.Ref,
+		stored.Error, node, attempt, duration); err != nil {
 		return Span{}, err
 	}
 
@@ -149,12 +183,13 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 // off the index the table already has.
 //
 // Every span comes back as it was recorded. Each column is decoded
-// strictly, and a row whose verdict, rule, outcome or ask columns do not
-// form the field they feed is refused with the row named, since a value
-// nothing wrote must not reach the advisor as fact. Validate is not
-// re-run over the result: a row written before a column existed predates
-// the rule that requires it, and refusing that row would hide recorded
-// history from the one reader this package exists for.
+// strictly, and the decoded span is then held to the rules Validate holds
+// Record to, so a row Record would have refused is refused here with the
+// row named: a value nothing wrote must not reach the advisor as fact.
+// The one exemption is an allow that names its rule and records no
+// outcome, which is what every allowed call written before the outcome
+// column existed looks like. Refusing it would hide recorded history from
+// the one reader this package exists for.
 func (r *SQLiteRecorder) Spans(ctx context.Context, f Filter) ([]Span, error) {
 	if f.Limit < 0 {
 		return nil, fmt.Errorf("observability: filter has a negative limit %d", f.Limit)
@@ -188,7 +223,7 @@ func (r *SQLiteRecorder) Spans(ctx context.Context, f Filter) ([]Span, error) {
 		args = append(args, f.Until.UnixNano())
 	}
 
-	query := `SELECT session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref FROM tool_spans`
+	query := `SELECT session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref, error, node, attempt, duration_ns FROM tool_spans`
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -222,56 +257,161 @@ func (r *SQLiteRecorder) Spans(ctx context.Context, f Filter) ([]Span, error) {
 // Record column for column. A NULL rule is a nil Rule and anything else
 // goes through ParseRule, so the value handed back is the one
 // configuration wrote and not a struct assembled from parts.
+//
+// The integer columns are read as whatever SQLite holds rather than
+// scanned straight into Go integers, since SQLite keeps any value in any
+// column and database/sql would otherwise either fail the scan with an
+// error naming no row or turn the text "1" into 1. A flag is 0 or 1, and
+// anything else is a value no build wrote.
 func scanSpan(rows *sql.Rows) (Span, error) {
 	var (
 		s          Span
-		unixNano   int64
-		verdict    int
+		unixNano   any
+		verdict    any
 		rule       sql.NullString
-		askAppr    sql.NullInt64
-		askLatency sql.NullInt64
-		abandoned  int
-		waited     sql.NullInt64
+		askAppr    any
+		askLatency any
+		abandoned  any
+		waited     any
 		outcome    string
+		node       sql.NullString
+		attempt    any
+		duration   any
 	)
 	if err := rows.Scan(&s.SessionID, &s.Seq, &unixNano, &s.Tool, &s.Surface, &verdict, &rule,
-		&askAppr, &askLatency, &abandoned, &waited, &outcome, &s.Ref); err != nil {
+		&askAppr, &askLatency, &abandoned, &waited, &outcome, &s.Ref, &s.Error, &node, &attempt, &duration); err != nil {
 		return Span{}, err
 	}
-	s.Time = time.Unix(0, unixNano)
+	refuse := func(format string, a ...any) error {
+		return fmt.Errorf("observability: span %s seq %d "+format, append([]any{s.SessionID, s.Seq}, a...)...)
+	}
+	integer := func(column string, v any) (int64, bool, error) {
+		switch t := v.(type) {
+		case nil:
+			return 0, false, nil
+		case int64:
+			return t, true, nil
+		}
+		return 0, false, refuse("has %s %v of type %T, which is not an integer", column, v, v)
+	}
+	flag := func(column string, v any) (bool, bool, error) {
+		n, ok, err := integer(column, v)
+		if err != nil || !ok {
+			return false, ok, err
+		}
+		if n != 0 && n != 1 {
+			return false, false, refuse("has %s %d, which is neither 0 nor 1", column, n)
+		}
+		return n == 1, true, nil
+	}
 
-	s.Verdict = permissions.Verdict(verdict)
+	when, ok, err := integer("time", unixNano)
+	if err != nil {
+		return Span{}, err
+	}
+	if !ok {
+		return Span{}, refuse("has no time")
+	}
+	s.Time = time.Unix(0, when)
+
+	v, ok, err := integer("verdict", verdict)
+	if err != nil {
+		return Span{}, err
+	}
+	if !ok {
+		return Span{}, refuse("has no verdict")
+	}
+	s.Verdict = permissions.Verdict(v)
 	switch s.Verdict {
 	case permissions.VerdictDeny, permissions.VerdictAsk, permissions.VerdictAllow:
 	default:
-		return Span{}, fmt.Errorf("observability: span %s seq %d has unknown verdict %v", s.SessionID, s.Seq, s.Verdict)
+		return Span{}, refuse("has unknown verdict %v", s.Verdict)
 	}
 
 	if rule.Valid {
 		parsed, err := permissions.ParseRule(rule.String)
 		if err != nil {
-			return Span{}, fmt.Errorf("observability: span %s seq %d has a rule that does not parse: %w", s.SessionID, s.Seq, err)
+			return Span{}, refuse("has a rule that does not parse: %w", err)
 		}
 		s.Rule = &parsed
 	}
 
+	approved, approvedSet, err := flag("ask_approved", askAppr)
+	if err != nil {
+		return Span{}, err
+	}
+	latency, latencySet, err := integer("ask_latency_ns", askLatency)
+	if err != nil {
+		return Span{}, err
+	}
 	switch {
-	case askAppr.Valid != askLatency.Valid:
-		return Span{}, fmt.Errorf("observability: span %s seq %d has half an ask outcome: approved %v, latency %v", s.SessionID, s.Seq, askAppr, askLatency)
-	case askAppr.Valid:
-		s.Ask = &AskOutcome{Approved: askAppr.Int64 != 0, Latency: time.Duration(askLatency.Int64)}
+	case approvedSet != latencySet:
+		return Span{}, refuse("has half an ask outcome: approved %v, latency %v", askAppr, askLatency)
+	case approvedSet:
+		s.Ask = &AskOutcome{Approved: approved, Latency: time.Duration(latency)}
 	}
 
-	s.Abandoned = abandoned != 0
-	if waited.Valid {
-		s.Waited = time.Duration(waited.Int64)
+	s.Abandoned, ok, err = flag("abandoned", abandoned)
+	if err != nil {
+		return Span{}, err
 	}
+	if !ok {
+		return Span{}, refuse("has no abandoned flag")
+	}
+	wait, waitSet, err := integer("waited_ns", waited)
+	if err != nil {
+		return Span{}, err
+	}
+	// Validate cannot tell a wait of zero from no wait, and the columns
+	// can: Record writes waited_ns exactly when the ask was abandoned.
+	switch {
+	case waitSet && !s.Abandoned:
+		return Span{}, refuse("records a wait but was not abandoned")
+	case !waitSet && s.Abandoned:
+		return Span{}, refuse("was abandoned but records no wait")
+	}
+	s.Waited = time.Duration(wait)
 
 	s.Outcome = Outcome(outcome)
 	switch s.Outcome {
 	case "", OutcomeRan, OutcomeFailed, OutcomeTimedOut:
 	default:
-		return Span{}, fmt.Errorf("observability: span %s seq %d has unknown outcome %q", s.SessionID, s.Seq, s.Outcome)
+		return Span{}, refuse("has unknown outcome %q", s.Outcome)
+	}
+
+	if node.Valid {
+		if node.String == "" {
+			return Span{}, refuse("names an empty node")
+		}
+		s.Node = node.String
+	}
+	n, attemptSet, err := integer("attempt", attempt)
+	if err != nil {
+		return Span{}, err
+	}
+	if attemptSet {
+		if n < 1 {
+			return Span{}, refuse("records attempt %d, but attempts count from 1", n)
+		}
+		s.Attempt = int(n)
+	}
+	d, durationSet, err := integer("duration_ns", duration)
+	if err != nil {
+		return Span{}, err
+	}
+	// Record sets duration_ns on every span with an outcome and on no
+	// other, so a zero here is a measured instant, and Validate, which
+	// cannot see the difference, needs the column read for it.
+	if durationSet && s.Outcome == "" {
+		return Span{}, refuse("records a duration, but nothing ran")
+	}
+	s.Duration = time.Duration(d)
+	if len(s.Error) > MaxErrorBytes {
+		return Span{}, refuse("has a %d-byte error, longer than the %d Record stores", len(s.Error), MaxErrorBytes)
+	}
+
+	if err := s.validate(true); err != nil {
+		return Span{}, refuse("is not a span Record would write: %w", err)
 	}
 	return s, nil
 }

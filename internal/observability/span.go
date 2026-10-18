@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ishanphadke/agentworker/internal/permissions"
 )
@@ -134,6 +135,61 @@ type Span struct {
 	// nothing checked. It is not Surface, which is the string Evaluate
 	// matched against, and is meaningless where nothing was evaluated.
 	Ref string
+
+	// Node and Attempt say where in the run the call was made: the graph
+	// node whose attempt made it, and which attempt at that node, counted
+	// from 1 the way engine.Attempt counts it. Dispatch reads both from
+	// the context the executor hands each attempt, so a call an agent loop
+	// made is attributed to its node without the loop passing anything.
+	// Both are unset on a span recorded outside a node attempt, such as a
+	// call dispatched with no run in front of it. Validate rejects an
+	// Attempt below zero and one with no Node, since an attempt is always
+	// an attempt at some node.
+	Node    string
+	Attempt int
+
+	// Duration is how long a dispatched call ran, from the moment its
+	// Handler was started to the moment it returned or was abandoned. It
+	// is meaningful only beside an Outcome, which is the only span that
+	// ran anything, and Validate rejects it elsewhere and rejects it
+	// negative.
+	Duration time.Duration
+
+	// Error is the error a dispatched call failed with, on an Outcome of
+	// OutcomeFailed or OutcomeTimedOut, and Validate rejects it on any
+	// other span. It is what makes "why did this call fail" answerable
+	// from the trace alone.
+	//
+	// The text is often authored by whatever served the tool, an MCP
+	// server for instance, so it is untrusted: it is stored as it came,
+	// never parsed or acted on, and Record cuts it to MaxErrorBytes so one
+	// verbose server cannot grow the table without bound. Anything that
+	// ever hands spans to a model has to treat this field as crossing a
+	// trust boundary.
+	Error string
+}
+
+// MaxErrorBytes bounds Span.Error as Record stores it, marker included.
+// Two kilobytes holds the whole of every error the dispatcher produces
+// itself and the useful head of a server's, which is where a message that
+// says what to do differently puts it. A longer one is cut at a rune
+// boundary and ends in truncatedMark, so a reader can tell a cut message
+// from a short one.
+const MaxErrorBytes = 2048
+
+const truncatedMark = " [truncated]"
+
+// truncateError cuts msg to MaxErrorBytes, keeping whole runes so a cut
+// never splits a character in two.
+func truncateError(msg string) string {
+	if len(msg) <= MaxErrorBytes {
+		return msg
+	}
+	cut := MaxErrorBytes - len(truncatedMark)
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + truncatedMark
 }
 
 // Outcome is what followed an allowed tool call. The empty value is no
@@ -172,6 +228,16 @@ type AskOutcome struct {
 // database open at all, and a Recorder can reject a malformed span before
 // it becomes a silent gap in the trace instead of a loud error.
 func (s Span) Validate() error {
+	return s.validate(false)
+}
+
+// validate is Validate with one exemption the reader needs. preOutcome
+// waives the outcome an allow naming its rule is required to carry,
+// because a row written before the outcome column existed holds exactly
+// that shape and is recorded history rather than a malformed write.
+// Nothing else is waived, since every other rule here held when every
+// row the reader can meet was written.
+func (s Span) validate(preOutcome bool) error {
 	if s.SessionID == "" {
 		return errors.New("observability: span has no session id")
 	}
@@ -179,6 +245,21 @@ func (s Span) Validate() error {
 	case permissions.VerdictDeny, permissions.VerdictAsk, permissions.VerdictAllow:
 	default:
 		return fmt.Errorf("observability: span has unknown verdict %v", s.Verdict)
+	}
+	// A rule the reader would refuse must not be written in the first
+	// place. Record stores Rule.String() and the reader parses it back, so
+	// a rule whose text does not parse, or parses into another rule, would
+	// be written without complaint and then refuse every read over its
+	// session and over the whole store. A tool name outside ParseRule's
+	// charset, such as a namespaced MCP name, is the likely way in.
+	if s.Rule != nil {
+		parsed, err := permissions.ParseRule(s.Rule.String())
+		if err != nil {
+			return fmt.Errorf("observability: span rule does not parse back: %w", err)
+		}
+		if parsed.String() != s.Rule.String() || parsed.Tool != s.Rule.Tool || parsed.Pattern != s.Rule.Pattern {
+			return fmt.Errorf("observability: span rule %q parses back as a different rule", s.Rule.String())
+		}
 	}
 	if s.Abandoned && s.Verdict != permissions.VerdictAsk {
 		return fmt.Errorf("observability: %v span is marked abandoned, but only an unanswered ask can be", s.Verdict)
@@ -197,7 +278,7 @@ func (s Span) Validate() error {
 		return fmt.Errorf("observability: %v span carries an outcome, but only an allowed call has one", s.Verdict)
 	case s.Outcome != "" && s.Rule == nil:
 		return errors.New("observability: allow span with no rule carries an outcome, but nothing was dispatched")
-	case s.Outcome == "" && s.Verdict == permissions.VerdictAllow && s.Rule != nil:
+	case s.Outcome == "" && s.Verdict == permissions.VerdictAllow && s.Rule != nil && !preOutcome:
 		return errors.New("observability: allowed call records no outcome")
 	}
 	if s.Ref != "" && (s.Verdict != permissions.VerdictAllow || s.Rule != nil) {
@@ -238,6 +319,23 @@ func (s Span) Validate() error {
 		return errors.New("observability: abandoned ask records no wait")
 	case !s.Abandoned && s.Waited != 0:
 		return fmt.Errorf("observability: %v span that was not abandoned records a wait", s.Verdict)
+	}
+
+	// Duration and Error describe a call that ran, so they belong to a
+	// span with an Outcome, and Error to one whose call did not complete.
+	switch {
+	case s.Duration < 0:
+		return fmt.Errorf("observability: span records a negative duration %v", s.Duration)
+	case s.Duration != 0 && s.Outcome == "":
+		return fmt.Errorf("observability: %v span records a duration, but nothing ran", s.Verdict)
+	case s.Error != "" && s.Outcome != OutcomeFailed && s.Outcome != OutcomeTimedOut:
+		return fmt.Errorf("observability: %v span with outcome %q carries an error, but only a failed or timed-out call has one", s.Verdict, s.Outcome)
+	}
+	switch {
+	case s.Attempt < 0:
+		return fmt.Errorf("observability: span records attempt %d, but attempts count from 1", s.Attempt)
+	case s.Attempt != 0 && s.Node == "":
+		return fmt.Errorf("observability: span records attempt %d at no node", s.Attempt)
 	}
 	return nil
 }
