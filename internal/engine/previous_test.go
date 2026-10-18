@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -319,5 +320,67 @@ edges:
 	}
 	if got := r.seen[1]; got.node != "work" || got.ok {
 		t.Errorf("work's retry over a pruned history saw %v, want no previous attempt", got)
+	}
+}
+
+// priorScript answers each call to a node from a script of results, in
+// order, and records what PreviousAttempt reported on every call.
+type priorScript struct {
+	script map[string][]Result
+	seen   []prior
+}
+
+func (r *priorScript) Run(ctx context.Context, n *Node, _ *State) (Result, error) {
+	attempt, _ := Attempt(ctx)
+	p := prior{node: n.ID, attempt: attempt}
+	if prev, ok := PreviousAttempt(ctx); ok {
+		p.ok, p.prev, p.entry = true, prev.Attempt, prev.Entry
+		if prev.Err != nil {
+			p.err = prev.Err.Error()
+		}
+	}
+	r.seen = append(r.seen, p)
+	next := r.script[n.ID][0]
+	r.script[n.ID] = r.script[n.ID][1:]
+	if next.Route == "fail" {
+		return Result{}, errors.New("failed while continuing")
+	}
+	return next, nil
+}
+
+// An attempt that continues across steps with More and then fails was in
+// the entry it began, not the step it failed in, and the retry is told
+// that entry, since that is what its spans carry.
+func TestPreviousAttemptNamesTheEntryAContinuingAttemptBegan(t *testing.T) {
+	const def = `
+version: v1
+name: previous-continuing
+entry: work
+nodes:
+  work:
+    kind: tool
+    tool: web_fetch
+    retry: { max_entries: 2 }
+edges:
+  work:
+    error: work
+`
+	r := &priorScript{script: map[string][]Result{
+		"work": {{More: true}, {Route: "fail"}, {}},
+	}}
+	e, _ := newExec(t, def, r)
+	if _, err := e.Start(context.Background(), "t1", nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := e.Run(context.Background(), "t1"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := []prior{
+		{node: "work", attempt: 1},
+		{node: "work", attempt: 1},
+		{node: "work", attempt: 2, ok: true, prev: 1, entry: 1},
+	}
+	if !reflect.DeepEqual(r.seen, want) {
+		t.Errorf("attempts saw\n  %v\nwant\n  %v", r.seen, want)
 	}
 }

@@ -370,3 +370,51 @@ func TestRetryNoteSaysWhenTheCallsCouldNotBeRead(t *testing.T) {
 		"| database is locked",
 	)
 }
+
+// A retry in a later step has no error from the engine, so it is shown the
+// last call of the attempt the spans recorded as failing: the one with the
+// highest Seq, which after a lost checkpoint is the rerun's.
+func TestRetryNoteShowsTheLastFailedCallWhenTheErrorIsGone(t *testing.T) {
+	allow := &permissions.Rule{Tool: "add"}
+	failed := func(seq int, msg string) observability.Span {
+		return observability.Span{
+			SessionID: "t", Seq: seq, Tool: "add", Surface: "x+3",
+			Verdict: permissions.VerdictAllow, Rule: allow, Outcome: observability.OutcomeFailed, Error: msg,
+			Node: "work", Attempt: 1, Entry: 2, Step: 2,
+		}
+	}
+	r := &Runner{Spans: fixedReader{spans: []observability.Span{failed(1, "older failure"), failed(6, "newer failure")}}}
+	ctx := engine.WithThreadID(context.Background(), "t")
+	note := r.retryNote(ctx, &engine.Node{ID: "work"}, engine.Previous{Attempt: 1, Entry: 2})
+	mustContain(t, "the note", note,
+		"The runtime no longer holds attempt 1's error",
+		"The last tool call recorded as failing on attempt 1 was add \"x+3\", with this error:\n| newer failure",
+		"No tool call of attempt 1 is recorded as having succeeded.",
+	)
+	if strings.Contains(note, "older failure") {
+		t.Errorf("the note shows a failure older than the last:\n%s", note)
+	}
+
+	denied := observability.Span{SessionID: "t", Seq: 9, Tool: "add", Surface: "1+1", Verdict: permissions.VerdictDeny, Node: "work", Attempt: 1, Entry: 2, Step: 2}
+	r = &Runner{Spans: fixedReader{spans: []observability.Span{failed(1, "older failure"), denied}}}
+	note = r.retryNote(ctx, &engine.Node{ID: "work"}, engine.Previous{Attempt: 1, Entry: 2})
+	mustContain(t, "the note", note, "was add \"1+1\", which the permission rules denied.")
+}
+
+// An attempt with no thread id is not looked up: an empty session in a
+// span filter means every session, and another run's calls would be
+// listed as this one's.
+func TestRetryNoteReadsNothingWithoutAThread(t *testing.T) {
+	allow := &permissions.Rule{Tool: "uppercase"}
+	other := observability.Span{
+		SessionID: "", Seq: 0, Tool: "uppercase", Surface: "someone else's",
+		Verdict: permissions.VerdictAllow, Rule: allow, Outcome: observability.OutcomeRan,
+		Node: "work", Attempt: 1, Entry: 1, Step: 1,
+	}
+	r := &Runner{Spans: fixedReader{spans: []observability.Span{other}}}
+	note := r.retryNote(context.Background(), &engine.Node{ID: "work"}, engine.Previous{Attempt: 1, Entry: 1, Err: errors.New("boom")})
+	if strings.Contains(note, "someone else's") {
+		t.Errorf("a retry with no thread listed calls from the whole store:\n%s", note)
+	}
+	mustContain(t, "the note", note, "could not be read")
+}
