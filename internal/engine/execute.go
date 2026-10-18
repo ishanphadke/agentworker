@@ -479,7 +479,7 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 			given = pristine.Clone()
 		}
 
-		res, err := e.runAttempt(ctx, n, given, answer)
+		res, err := e.runAttempt(withAttempt(ctx, n.ID, attempts[n.ID]+1), n, given, answer)
 		if err == nil {
 			return res, nil
 		}
