@@ -291,7 +291,7 @@ func TestSQLiteRecorderSpansRefusesEveryShapeRecordWouldRefuse(t *testing.T) {
 		{"a TEXT entry", `UPDATE tool_spans SET node = 'n', attempt = 1, entry = 'first', step = 4 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
 		{"outcome on a denied ask", `UPDATE tool_spans SET ask_approved = 0, outcome = 'ran', duration_ns = 0 WHERE session_id = 'a' AND seq = 1`, "a seq 1"},
 		{"outcome on an approved human review node", `UPDATE tool_spans SET tool = '', surface = '', outcome = 'ran', duration_ns = 0 WHERE session_id = 'a' AND seq = 1`, "a seq 1"},
-		{"an empty node", `UPDATE tool_spans SET node = '' WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
+		{"an empty node", `UPDATE tool_spans SET node = '', attempt = 0, entry = 0, step = 0 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
 		{"negative duration", `UPDATE tool_spans SET duration_ns = -1 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
 		{"duration where nothing ran", `UPDATE tool_spans SET duration_ns = 5 WHERE session_id = 'a' AND seq = 2`, "a seq 2"},
 		{"a zero duration where nothing ran", `UPDATE tool_spans SET duration_ns = 0 WHERE session_id = 'a' AND seq = 2`, "a seq 2"},
