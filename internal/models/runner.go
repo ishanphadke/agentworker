@@ -527,7 +527,7 @@ func (r *Runner) systemPrompt(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("reading the app-wide system prompt: %w", err)
 	}
 	threadID, _ := engine.ThreadID(ctx)
-	if _, err := r.Recorder.Record(ctx, observability.Span{
+	if _, err := r.Recorder.Record(context.WithoutCancel(ctx), observability.Span{
 		SessionID: threadID,
 		Tool:      spanToolSystemPrompt,
 		Verdict:   permissions.VerdictAllow,

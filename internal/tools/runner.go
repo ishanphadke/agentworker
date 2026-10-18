@@ -586,8 +586,15 @@ func (tr *ToolRunner) executeTraced(ctx context.Context, tool Tool, surface stri
 // records passes through here, so a call an agent loop dispatched is placed
 // the same way one a tool node made is, with nothing passed down but the
 // context the executor built.
+//
+// The write ignores ctx's cancellation and keeps its values. A run
+// cancelled while a handler ran, by Ctrl-C or by the daemon, still has a
+// call whose side effect happened, and a recorder refusing the write on a
+// dead context would leave that call untraced, which is the one outcome
+// this package exists to rule out. internal/mcp's server records the same
+// way for the same reason.
 func (tr *ToolRunner) record(ctx context.Context, span observability.Span) error {
-	_, err := tr.Recorder.Record(ctx, span.At(engine.Where(ctx)))
+	_, err := tr.Recorder.Record(context.WithoutCancel(ctx), span.At(engine.Where(ctx)))
 	return err
 }
 
