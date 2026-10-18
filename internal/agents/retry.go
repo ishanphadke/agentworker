@@ -47,17 +47,18 @@ func (r *Runner) opening(ctx context.Context, n *engine.Node, prompt string) str
 // blind is what let a retry in the #128 trial repeat the failure its first
 // attempt had set up.
 //
-// Both halves come from wherever they are actually held:
-//   - The error comes from the engine (engine.Previous.Err), which holds
-//     it only for a retry inside the step the failure happened in. A retry
-//     in a later step, through the error route or after a park or a
-//     restart, is told the error is not held, and is shown instead the
-//     last failed call of that attempt the spans recorded, when there is
-//     one.
+// The two halves come from two records:
+//   - The error comes from the engine (engine.Previous.Error), which keeps
+//     every node's last failure on the checkpoint, so a retry in the same
+//     step, one through the error route, and one after a park or a restart
+//     are all told it, a node-level failure such as a spent budget
+//     included.
 //   - The calls come from the spans dispatch recorded, looked up by node,
-//     entry and attempt (see previousCalls), which works the same in a
-//     later step or a later process as in the same one. With no span
-//     reader the note says the calls are unknown.
+//     entry and attempt (see previousCalls). So does the last call of the
+//     attempt recorded as failing, shown beside the error since the two
+//     can differ: a node that stopped on its error cap names the cap, and
+//     the call names what the model last got wrong. With no span reader
+//     the note says the calls are unknown.
 //
 // Everything quoted in it is untrusted: an error is often a server's text
 // and a surface is built from the model's own arguments. It is bounded,
@@ -73,14 +74,14 @@ func (r *Runner) retryNote(ctx context.Context, n *engine.Node, prev engine.Prev
 
 	calls, lastFailed, err := r.previousCalls(ctx, n, prev)
 
-	if prev.Err != nil {
+	if prev.Error != "" {
 		fmt.Fprintf(&b, "Attempt %d failed with this error:\n", prev.Attempt)
-		quote(&b, textlimit.Truncate(prev.Err.Error()))
+		quote(&b, textlimit.Truncate(prev.Error))
 	} else {
-		fmt.Fprintf(&b, "The runtime no longer holds attempt %d's error: that attempt failed in an earlier step of the run, and an attempt's error is not kept past the step it failed in.\n", prev.Attempt)
-		if lastFailed != nil {
-			describeFailed(&b, prev.Attempt, *lastFailed)
-		}
+		fmt.Fprintf(&b, "The runtime recorded no error text for attempt %d.\n", prev.Attempt)
+	}
+	if lastFailed != nil {
+		describeFailed(&b, prev.Attempt, *lastFailed)
 	}
 	b.WriteString("\n")
 
@@ -106,9 +107,8 @@ func (r *Runner) retryNote(ctx context.Context, n *engine.Node, prev engine.Prev
 }
 
 // describeFailed names the last call of attempt the spans recorded as
-// failing, which is a retry's nearest record of what went wrong once the
-// attempt's own error is gone. It is not necessarily what ended the
-// attempt, and the wording says only that it failed.
+// failing. It is not necessarily what ended the attempt, and the wording
+// says only that it failed.
 func describeFailed(b *strings.Builder, attempt int, s observability.Span) {
 	switch {
 	case s.Verdict == permissions.VerdictDeny:
