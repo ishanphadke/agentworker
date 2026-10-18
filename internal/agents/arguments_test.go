@@ -64,13 +64,20 @@ nodes:
 // makes, over a graph whose one tool is the one under test.
 func runPicky(t *testing.T, threadID string, replies []string, registered ...tools.Tool) (*engine.Checkpoint, error, *scriptedModel, *spyRecorder) {
 	t.Helper()
+	return runPickyGraph(t, pickyGraph, threadID, replies, registered...)
+}
+
+// runPickyGraph is runPicky over a graph of the caller's, for the tests
+// that set the node's fields differently.
+func runPickyGraph(t *testing.T, def, threadID string, replies []string, registered ...tools.Tool) (*engine.Checkpoint, error, *scriptedModel, *spyRecorder) {
+	t.Helper()
 	if len(registered) == 0 {
 		registered = []tools.Tool{picky()}
 	}
 	model := &scriptedModel{replies: replies}
 	rec := &spyRecorder{}
 	r := newRunnerWith(t, model.start(t), mustRuleSet(t, nil, nil, []string{"picky"}), rec, registered...)
-	e := newExecutor(t, pickyGraph, r, engine.NewMemoryCheckpointer())
+	e := newExecutor(t, def, r, engine.NewMemoryCheckpointer())
 	if _, err := e.Start(context.Background(), threadID, nil); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -180,16 +187,17 @@ func (brokenRecorder) Record(ctx context.Context, span observability.Span) (obse
 	return observability.Span{}, errors.New("the span store is closed")
 }
 
-// Nothing bounds how many corrections a loop may be offered except the
-// node's budget, which is the bound the loop already has. A model that
-// never gets the arguments right spends the budget and the node fails
-// with a *BudgetError rather than going round forever.
+// The node's budget still bounds corrections when its cap on consecutive
+// failures is set higher than the budget will reach. A model that never
+// gets the arguments right spends the budget and the node fails with a
+// *BudgetError rather than going round forever.
 func TestAModelThatNeverGetsTheArgumentsRightRunsOutOfBudget(t *testing.T) {
 	replies := make([]string, 0, 40)
 	for i := 0; i < 40; i++ {
 		replies = append(replies, asksFor(100, call(fmt.Sprintf("c%d", i), "picky", `{}`)))
 	}
-	_, err, model, _ := runPicky(t, "forever", replies)
+	def := strings.Replace(pickyGraph, "    budget:", "    max_consecutive_errors: 100\n    budget:", 1)
+	_, err, model, _ := runPickyGraph(t, def, "forever", replies)
 	var budget *BudgetError
 	if !errors.As(err, &budget) {
 		t.Fatalf("Run err = %v, want a *BudgetError", err)
