@@ -261,7 +261,8 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 
 	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints, Enter: o.live.enter}
 
-	if !startThread(ctx, e, stores, threadID, initial, o, home, ": pass a different --thread", o.path, stderr) {
+	resolved := resolveModels(g, aliases, o.modelURL, embed)
+	if !startThread(ctx, e, stores, threadID, initial, o, resolved, home, ": pass a different --thread", o.path, stderr) {
 		return 1
 	}
 
@@ -328,10 +329,14 @@ func (s *runStores) Close() {
 // What it costs is inheritance, which is why the report says so rather
 // than only naming the error.
 //
+// resolved is the models the run sends, recorded beside the options as the
+// run's entry in the thread's resolution history (see modelResolution). A
+// failure there is reported the same way and costs only the record.
+//
 // hint is what to add when the thread id is already in use, which only a
 // caller whose id came from a flag has advice about, and what names the
 // run in the report of any other failure to start.
-func startThread(ctx context.Context, e *engine.Executor, stores *runStores, threadID string, initial engine.Writes, o runOptions, home, hint, what string, stderr io.Writer) bool {
+func startThread(ctx context.Context, e *engine.Executor, stores *runStores, threadID string, initial engine.Writes, o runOptions, resolved []resolvedModel, home, hint, what string, stderr io.Writer) bool {
 	if _, err := e.Start(ctx, threadID, initial); err != nil {
 		if errors.Is(err, engine.ErrThreadExists) {
 			fmt.Fprintf(stderr, "thread %q already ran in %s, and starting it again would bury it%s\n", threadID, home, hint)
@@ -342,6 +347,11 @@ func startThread(ctx context.Context, e *engine.Executor, stores *runStores, thr
 	}
 	if err := stores.options.Save(ctx, threadID, optionsOf(o)); err != nil {
 		fmt.Fprintf(stderr, "%v\nresuming thread %s will fall back to this build's defaults rather than inheriting these flags\n", err, threadID)
+		return true
+	}
+	res := modelResolution{By: resolvedByRun, At: time.Now().UTC(), Models: resolved}
+	if _, err := stores.options.RecordResolution(ctx, threadID, res); err != nil {
+		fmt.Fprintf(stderr, "%v\nthread %s will not record which models its run sent\n", err, threadID)
 	}
 	return true
 }

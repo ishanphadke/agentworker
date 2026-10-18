@@ -183,6 +183,15 @@ func TestRunDreamingConsolidatesAGroupThroughTheSharedRegistry(t *testing.T) {
 	if want := (threadOptions{ModelURL: url, MemoryDir: dir, MemoryGroup: "notes"}); got != want {
 		t.Errorf("stored options = %+v, want %+v", got, want)
 	}
+	history, err := store.Resolutions(context.Background(), thread)
+	if err != nil || len(history) != 1 || history[0].By != resolvedByRun || len(history[0].Models) == 0 {
+		t.Fatalf("Resolutions(%s) = %+v, %v; want the dream's models recorded as its run", thread, history, err)
+	}
+	for _, m := range history[0].Models {
+		if m.Endpoint != url {
+			t.Errorf("the dream recorded %q as sent to %q, want %q", m.Name, m.Endpoint, url)
+		}
+	}
 
 	spans := dreamSpans(t, home, thread)
 	if len(spans) != 3 {

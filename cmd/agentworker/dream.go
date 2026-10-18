@@ -183,7 +183,7 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: stores.checkpoints}
 	// No hint about choosing another thread id: a dream's is generated,
 	// so there is no flag for an operator to change.
-	if !startThread(ctx, e, stores, threadID, nil, o, home, "", "dreaming", stderr) {
+	if !startThread(ctx, e, stores, threadID, nil, o, resolveModels(g, aliases, o.modelURL, embed), home, "", "dreaming", stderr) {
 		return 1
 	}
 

@@ -3,11 +3,18 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"path/filepath"
+	"sort"
+	"time"
 
+	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/memory"
+	"github.com/ishanphadke/agentworker/internal/models"
 	"github.com/ishanphadke/agentworker/internal/sqlitestore"
 )
 
@@ -208,16 +215,22 @@ CREATE TABLE IF NOT EXISTS thread_options (
 	memory_dir   TEXT NOT NULL DEFAULT '',
 	memory_group TEXT NOT NULL DEFAULT '',
 	rules        TEXT NOT NULL DEFAULT '',
-	models       TEXT NOT NULL DEFAULT ''
+	models       TEXT NOT NULL DEFAULT '',
+	resolved_models TEXT NOT NULL DEFAULT ''
 );
 `
 
+// addedOptionColumns are the columns thread_options gained after its first
+// release. CREATE TABLE IF NOT EXISTS does nothing to a table an older
+// build wrote, so each needs its own step, and a thread that build parked
+// still reads: the missing column reads as its empty default, which means
+// nothing was recorded.
+var addedOptionColumns = []sqlitestore.Column{
+	{Name: "resolved_models", Decl: "TEXT NOT NULL DEFAULT ''"},
+}
+
 // openOptions opens the option store in home, creating its table the first
-// time. The table is created rather than migrated because every column it
-// has is in the CREATE TABLE above. The day a new runtime flag needs one,
-// it needs a sqlitestore.MigrateColumns step as well, since CREATE TABLE
-// IF NOT EXISTS does nothing to a table that is already there: see
-// addedColumns in internal/engine/sqlite.go for the pattern.
+// time and adding any column an older build's table lacks.
 func openOptions(home string) (*optionStore, error) {
 	db, err := sqlitestore.Open(filepath.Join(home, checkpointsName))
 	if err != nil {
@@ -226,6 +239,10 @@ func openOptions(home string) (*optionStore, error) {
 	if _, err := db.Exec(optionSchemaSQL); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("creating the runtime option schema: %w", err)
+	}
+	if err := sqlitestore.MigrateColumns(db, "thread_options", addedOptionColumns); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrating the runtime option schema: %w", err)
 	}
 	return &optionStore{db: db}, nil
 }
@@ -241,7 +258,8 @@ func (s *optionStore) Close() error { return s.db.Close() }
 // The write replaces rather than refusing a second one. Start already
 // guarantees one run per thread id, so a row is only ever there again on a
 // store somebody has edited or pruned by hand, and failing a run over
-// bookkeeping it can simply correct would be the wrong trade.
+// bookkeeping it can simply correct would be the wrong trade. A replaced
+// row loses the resolutions it held, since those were another run's.
 func (s *optionStore) Save(ctx context.Context, thread string, o threadOptions) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT OR REPLACE INTO thread_options (thread_id, model_url, memory_dir, memory_group, rules, models)
@@ -269,4 +287,234 @@ func (s *optionStore) Load(ctx context.Context, thread string) (threadOptions, b
 		return threadOptions{}, false, fmt.Errorf("reading thread %q's runtime options: %w", thread, err)
 	}
 	return o, true, nil
+}
+
+// resolvedModel is one model name an invocation sends and what it was sent
+// as: the concrete model the alias table turned it into, and the endpoint
+// the request went to.
+//
+// Name is what the definition, or the memory store's embedding index,
+// says. Aliased says whether the table mapped it. A name the table does
+// not hold is recorded too, with Model equal to Name, because it is still
+// a model that ran and the record is of what ran.
+//
+// Endpoint is the server's base URL with userinfo, query and fragment
+// removed (see endpointOf). It is never a credential: the API key travels
+// in a header read from the environment, which nothing here sees.
+type resolvedModel struct {
+	Name     string `json:"name"`
+	Model    string `json:"model"`
+	Endpoint string `json:"endpoint"`
+	Aliased  bool   `json:"aliased"`
+}
+
+// modelResolution is what one invocation of a thread resolved: the run
+// that started it, or one resume of it. By is resolvedByRun or
+// resolvedByResume.
+//
+// A resume records its own resolution rather than leaning on the run's,
+// because it resolves again. It reads models.yaml afresh, and a table
+// edited while the thread waited sends the rest of the run to a different
+// model. The history is of what each half actually sent, so a thread whose
+// halves disagree says so.
+//
+// This is kept apart from threadOptions on purpose. threadOptions is what
+// a resume inherits and is written once per run, while this is appended to
+// by every invocation and is never inherited: a resume always resolves for
+// itself. It is also the start of record provenance for agentworker-k7e,
+// which needs to know which model wrote something.
+type modelResolution struct {
+	By     string          `json:"by"`
+	At     time.Time       `json:"at"`
+	Models []resolvedModel `json:"models"`
+}
+
+const (
+	resolvedByRun    = "run"
+	resolvedByResume = "resume"
+)
+
+// resolveModels is every model name g and the store's embedding index will
+// send, resolved through aliases and paired with the endpoint modelURL
+// names, sorted by name with each name once.
+//
+// The names are read off the graph rather than caught as requests go out,
+// so the record is written before the first node runs and does not depend
+// on which branches the run happens to take. A subgraph's nodes are inlined
+// at load, so they are in g.Nodes like any other.
+func resolveModels(g *engine.Graph, aliases models.Aliases, modelURL string, embed memory.Embedder) []resolvedModel {
+	endpoint := endpointOf(modelURL)
+	seen := map[string]bool{}
+	var out []resolvedModel
+	add := func(name string) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		model, aliased := aliases.Resolve(name)
+		out = append(out, resolvedModel{Name: name, Model: model, Endpoint: endpoint, Aliased: aliased})
+	}
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		switch {
+		case n.Model != nil:
+			add(n.Model.Model)
+		case n.Agent != nil:
+			add(n.Agent.Model)
+		}
+	}
+	if e, ok := embed.(modelEmbedder); ok {
+		add(e.index.Model)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// endpointOf is the base URL a model request goes to, in the form it is
+// recorded: the default when the flag is unset, and with userinfo, query
+// and fragment dropped. A key put in the URL rather than in the
+// environment would otherwise be written into the database and printed by
+// every resume. Dropping those parts loses nothing the record is for,
+// since none of them say where the request went.
+func endpointOf(modelURL string) string {
+	if modelURL == "" {
+		modelURL = models.DefaultBaseURL
+	}
+	u, err := url.Parse(modelURL)
+	if err != nil {
+		return "(an endpoint that does not parse as a URL)"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+// RecordResolution appends what one invocation resolved to its thread's
+// row. recorded is false when the thread has no row, which is a thread
+// parked by a build that stored no options. There is nothing to attach the
+// resolution to, and inventing a row would make a later resume report
+// options inherited "from the thread" that the thread never recorded.
+func (s *optionStore) RecordResolution(ctx context.Context, thread string, r modelResolution) (recorded bool, err error) {
+	wrap := func(err error) error {
+		return fmt.Errorf("recording thread %q's resolved models: %w", thread, err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, wrap(err)
+	}
+	defer tx.Rollback()
+
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT resolved_models FROM thread_options WHERE thread_id = ?`, thread).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, wrap(err)
+	}
+	history, err := decodeResolutions(raw)
+	if err != nil {
+		return false, wrap(err)
+	}
+	data, err := json.Marshal(append(history, r))
+	if err != nil {
+		return false, wrap(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE thread_options SET resolved_models = ? WHERE thread_id = ?`, string(data), thread); err != nil {
+		return false, wrap(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, wrap(err)
+	}
+	return true, nil
+}
+
+// Resolutions returns what each invocation of a thread resolved, oldest
+// first. A thread with no row, or one recorded before resolutions were,
+// has none.
+func (s *optionStore) Resolutions(ctx context.Context, thread string) ([]modelResolution, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT resolved_models FROM thread_options WHERE thread_id = ?`, thread).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading thread %q's resolved models: %w", thread, err)
+	}
+	history, err := decodeResolutions(raw)
+	if err != nil {
+		return nil, fmt.Errorf("reading thread %q's resolved models: %w", thread, err)
+	}
+	return history, nil
+}
+
+func decodeResolutions(raw string) ([]modelResolution, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var history []modelResolution
+	if err := json.Unmarshal([]byte(raw), &history); err != nil {
+		return nil, err
+	}
+	return history, nil
+}
+
+// reportResolved says which model each name the resume sends resolves to,
+// beneath the runtime options it inherited. The models file is one of
+// those options, and what it resolves to is the part a person cannot read
+// off the flag.
+func reportResolved(w io.Writer, resolved []resolvedModel) {
+	fmt.Fprintln(w, "models resolved for this resume")
+	if len(resolved) == 0 {
+		fmt.Fprintln(w, "  (the definition names no model)")
+		return
+	}
+	width := 0
+	for _, r := range resolved {
+		if len(r.Name) > width {
+			width = len(r.Name)
+		}
+	}
+	for _, r := range resolved {
+		model := r.Model
+		if !r.Aliased {
+			model += " (not an alias)"
+		}
+		fmt.Fprintf(w, "  %-*s  %s at %s\n", width, r.Name, model, r.Endpoint)
+	}
+}
+
+// reportResolutionChanges says, one line per name, where this resume
+// resolves a name differently from the invocation before it: another
+// model, or the same model at another endpoint. A name only one of the two
+// sends is a change to the definition rather than to the resolution, so it
+// is left out.
+//
+// It says nothing for a thread with no earlier resolution, which is one
+// recorded before resolutions were. There is nothing to compare against,
+// and reportResolved has already said what runs now.
+func reportResolutionChanges(w io.Writer, thread string, prev []modelResolution, now []resolvedModel) {
+	if len(prev) == 0 {
+		return
+	}
+	last := prev[len(prev)-1]
+	who := "the run"
+	if last.By == resolvedByResume {
+		who = "the last resume"
+	}
+	before := make(map[string]resolvedModel, len(last.Models))
+	for _, m := range last.Models {
+		before[m.Name] = m
+	}
+	for _, m := range now {
+		b, ok := before[m.Name]
+		if !ok || (b.Model == m.Model && b.Endpoint == m.Endpoint) {
+			continue
+		}
+		fmt.Fprintf(w, "thread %s: model %q now resolves to %q at %s, where %s resolved it to %q at %s\n",
+			thread, m.Name, m.Model, m.Endpoint, who, b.Model, b.Endpoint)
+	}
 }
