@@ -20,10 +20,51 @@ import (
 	"github.com/ishanphadke/agentworker/internal/tools"
 )
 
-// readTranscript reads one thread's transcript back the way the file
-// promises to be readable: every line is one JSON message, and the file
-// ends at a line boundary. A partial line fails here.
+// readTranscript reads the conversation back out of one thread's
+// transcript, skipping the event lines, the way the file promises to be
+// readable. See readLines.
 func readTranscript(t *testing.T, path string) []models.Message {
+	t.Helper()
+	var out []models.Message
+	for _, l := range readLines(t, path) {
+		if l.Event == "" {
+			out = append(out, l.Message)
+		}
+	}
+	return out
+}
+
+// readEvents reads only the event lines of one thread's transcript.
+func readEvents(t *testing.T, path string) []transcriptLine {
+	t.Helper()
+	var out []transcriptLine
+	for _, l := range readLines(t, path) {
+		if l.Event != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// transcriptLine is either kind of line, decoded into one value: a
+// message line has a role and no event, an event line the reverse.
+type transcriptLine struct {
+	models.Message
+	Node         string        `json:"node"`
+	NodeStart    bool          `json:"node_start"`
+	Event        string        `json:"event"`
+	Tool         string        `json:"tool"`
+	FedBack      bool          `json:"fed_back"`
+	Reprompted   bool          `json:"reprompted"`
+	Error        string        `json:"error"`
+	FinishReason string        `json:"finish_reason"`
+	Usage        *models.Usage `json:"usage"`
+}
+
+// readLines reads every line of one thread's transcript: each is one JSON
+// object naming its node, carrying a role or an event and never both, and
+// the file ends at a line boundary. A partial line fails here.
+func readLines(t *testing.T, path string) []transcriptLine {
 	t.Helper()
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -32,13 +73,19 @@ func readTranscript(t *testing.T, path string) []models.Message {
 	if !bytes.HasSuffix(raw, []byte("\n")) {
 		t.Fatalf("the transcript does not end at a line boundary:\n%s", raw)
 	}
-	var out []models.Message
+	var out []transcriptLine
 	for i, line := range bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n")) {
-		var m models.Message
-		if err := json.Unmarshal(line, &m); err != nil {
-			t.Fatalf("line %d of the transcript is not one JSON message: %v\n%s", i+1, err, line)
+		var l transcriptLine
+		if err := json.Unmarshal(line, &l); err != nil {
+			t.Fatalf("line %d of the transcript is not one JSON object: %v\n%s", i+1, err, line)
 		}
-		out = append(out, m)
+		if l.Node == "" {
+			t.Errorf("line %d names no node:\n%s", i+1, line)
+		}
+		if (l.Role == "") == (l.Event == "") {
+			t.Errorf("line %d has role %q and event %q, want exactly one:\n%s", i+1, l.Role, l.Event, line)
+		}
+		out = append(out, l)
 	}
 	return out
 }

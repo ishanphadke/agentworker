@@ -339,11 +339,24 @@ func ExactPattern(surface string) string {
 // resultWrites turns what the server answered into the one channel write
 // a mounted tool produces, on the channel named after the tool.
 //
-// A result the server flagged as an error fails the call, with the text
-// the server gave as the reason, so it fails the way a builtin's handler
-// error does and the span records that it failed rather than ran. The
-// SDK's own guidance is that a tool's errors travel inside the result
-// with isError set, which is why this is checked before content is.
+// A result the server flagged as an error fails the call as a
+// *tools.ArgumentError, with the text the server gave as the reason, and
+// the span records that the call failed rather than ran. The MCP spec
+// puts a tool's execution errors inside the result with isError set
+// precisely so the model that made the call can read them and correct it,
+// and keeps transport and protocol failures, a server that died or a
+// request that timed out, as errors of the request itself. isError is
+// therefore the server declaring the failure correctable by the caller,
+// which is the declaration an *tools.ArgumentError carries: only the tool
+// knows, and here the tool has said. It is made through tools.Reportedf,
+// so the message says the tool reported the error rather than claiming
+// the arguments caused it, which the server did not say. An agent loop
+// shows the text to the model, as it does a builtin's refusal, and a tool
+// node fails on it the way it fails on any error, since nothing in a run
+// can change a tool node's arguments. Everything else the Handler can fail
+// with, a session
+// that broke or a call that was abandoned, stays fatal. This is checked
+// before content is, since an error result's content is the message.
 //
 // Structured content wins when present: it is the result the server
 // meant a program to read, and the text beside it is its rendering. Text
@@ -354,7 +367,7 @@ func ExactPattern(surface string) string {
 // that no node can act on and no rule can see.
 func resultWrites(channel string, res *sdk.CallToolResult) (engine.Writes, error) {
 	if res.IsError {
-		return nil, fmt.Errorf("the server reported an error: %s", textOf(res.Content))
+		return nil, tools.Reportedf("%s", textOf(res.Content))
 	}
 	if res.StructuredContent != nil {
 		return engine.Writes{channel: res.StructuredContent}, nil

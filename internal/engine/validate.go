@@ -188,6 +188,9 @@ func validateNode(n Node, channels map[string]bool, errs *[]error) {
 		if n.Agent.Budget.Tokens < 1 {
 			add("node %q has no token budget, which is required on agent nodes", n.ID)
 		}
+		if n.Agent.MaxConsecutiveErrors < 0 {
+			add("node %q has max_consecutive_errors %d, which must be a positive integer", n.ID, n.Agent.MaxConsecutiveErrors)
+		}
 	case KindHuman:
 		if n.Human.Prompt == "" {
 			add("node %q has no prompt to show the person approving it", n.ID)

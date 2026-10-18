@@ -30,10 +30,15 @@ const (
 // treat that as a failure rather than as a call that cost nothing: a
 // budget fed a zero never decrements, and a loop counting down against it
 // would never end.
+//
+// FinishReason is the server's reason for stopping, empty when it gave
+// none. It is recorded, not acted on: an answer is read from Content and
+// ToolCalls whatever the server says about why it ended.
 type Turn struct {
-	Content   string
-	ToolCalls []ToolCall
-	Usage     *Usage
+	Content      string
+	ToolCalls    []ToolCall
+	Usage        *Usage
+	FinishReason string
 }
 
 // Assistant renders the turn as the message that goes back into the
@@ -92,5 +97,5 @@ func (r *Runner) Converse(ctx context.Context, model string, conversation []Mess
 	if err != nil {
 		return Turn{}, fmt.Errorf("models: %w", err)
 	}
-	return Turn{Content: c.content, ToolCalls: c.toolCalls, Usage: c.usage}, nil
+	return Turn{Content: c.content, ToolCalls: c.toolCalls, Usage: c.usage, FinishReason: c.finishReason}, nil
 }

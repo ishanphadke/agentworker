@@ -195,11 +195,39 @@ type ModelNode struct {
 // Prompt is the task, and it is the whole of what the loop starts from: an
 // agent node declares no inputs, so unlike ModelNode there is no channel
 // whose contents precede it.
+//
+// MaxConsecutiveErrors bounds how many of the model's turns in a row may
+// fail, with every failure shown to the model to correct, before the node
+// fails instead. It is written max_consecutive_errors in YAML, must be a
+// positive integer when set, and zero means DefaultMaxConsecutiveErrors.
+// A turn counts once, however many of its calls failed, when its calls
+// failed and none succeeded. A failure here is a denied call, a call whose
+// arguments a tool refused, or a tool result an MCP server flagged as an
+// error. An empty turn that gets the one re-prompt counts once too. A turn
+// with any successful call resets the count. Consecutive rather than
+// total, so a model that fails, corrects itself and later fails at
+// something unrelated is not penalised for the first.
 type AgentNode struct {
-	Model  string
-	Prompt string
-	Tools  []string
-	Budget Budget
+	Model                string
+	Prompt               string
+	Tools                []string
+	Budget               Budget
+	MaxConsecutiveErrors int
+}
+
+// DefaultMaxConsecutiveErrors is the AgentNode.MaxConsecutiveErrors an
+// agent node that sets none gets. Three is enough for a model to read an
+// error, try a fix, and try another, and few enough that one which never
+// reads the error stops well before its token budget would stop it.
+const DefaultMaxConsecutiveErrors = 3
+
+// ErrorCap is the node's MaxConsecutiveErrors, or the default when it sets
+// none.
+func (a *AgentNode) ErrorCap() int {
+	if a.MaxConsecutiveErrors > 0 {
+		return a.MaxConsecutiveErrors
+	}
+	return DefaultMaxConsecutiveErrors
 }
 
 // HumanNode is a pause the author placed deliberately, as opposed to a

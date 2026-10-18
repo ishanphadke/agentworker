@@ -635,13 +635,7 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 	if err != nil {
 		return completion{}, err
 	}
-	usage := envelope.Usage
-	if usage != nil && *usage == (Usage{}) {
-		// A server that counted nothing at all is a server that does not
-		// count, whatever shape it said so in. See completion.
-		usage = nil
-	}
-	return completion{content: content, usage: usage, toolCalls: calls}, nil
+	return completion{content: content, usage: counted(envelope.Usage), toolCalls: calls, finishReason: envelope.finishReason()}, nil
 }
 
 // post sends one chat completion request and hands back the open

@@ -13,8 +13,81 @@ import (
 	"github.com/ishanphadke/agentworker/internal/models"
 )
 
+// A thread's transcript is one JSON object per line, appended and never
+// rewritten, and every line names the node that wrote it, since every node
+// and every retry of one in a thread share the file. There are two kinds
+// of line:
+//
+//   - A message line is one models.Message of the conversation, decodable
+//     as one, with what the loop knew about it beside the message's own
+//     fields: node_start on the prompt that opens a run of the node, and
+//     usage and finish_reason on each assistant turn.
+//   - An event line records something the conversation does not hold. It
+//     has an "event" field and no "role": a tool call that failed, with
+//     its error and whether the model was shown it, or a model turn that
+//     failed, with its error and what the server said about why it ended.
+//
+// Read in order, the message lines are the conversation and nothing else,
+// so a reader that wants only the conversation skips the lines carrying an
+// event.
+//
+// An attempt number belongs beside node on both kinds once the engine
+// supplies one: the engine is gaining a per-run attempt count (#128, D1
+// and D4) that does not exist yet, and when it does it is read from the
+// context in lineNode, the one place a line's header is built, the way
+// transcribe reads the thread id. Until then a retry is told apart by the
+// node_start line it opens with.
+
+// messageLine is a message line. See the comment above.
+type messageLine struct {
+	models.Message
+	Node         string        `json:"node"`
+	NodeStart    bool          `json:"node_start,omitempty"`
+	Usage        *models.Usage `json:"usage,omitempty"`
+	FinishReason string        `json:"finish_reason,omitempty"`
+}
+
+// eventLine is an event line. See the comment above.
+type eventLine struct {
+	Node         string        `json:"node"`
+	Event        string        `json:"event"`
+	Tool         string        `json:"tool,omitempty"`
+	ToolCallID   string        `json:"tool_call_id,omitempty"`
+	FedBack      bool          `json:"fed_back,omitempty"`
+	Reprompted   bool          `json:"reprompted,omitempty"`
+	Error        string        `json:"error"`
+	FinishReason string        `json:"finish_reason,omitempty"`
+	Usage        *models.Usage `json:"usage,omitempty"`
+}
+
+// The events an event line records.
+const (
+	// eventToolFailed is a tool call that failed. fed_back says the
+	// failure was added to the conversation as that call's result, and
+	// nothing more: the cap on consecutive failed turns is checked once
+	// the turn is settled, so a turn whose failures were all fed back can
+	// still end the node. When it does, a turn_failed line naming the cap
+	// follows, and that line is what says the model was not called again.
+	// fed_back false means the node failed on the call itself.
+	eventToolFailed = "tool_failed"
+
+	// eventTurnFailed is a model turn that produced nothing the loop
+	// could use, or the turn whose refusals took the node past its cap on
+	// consecutive failed turns. reprompted says whether the model was
+	// asked again, or the node failed on it.
+	eventTurnFailed = "turn_failed"
+)
+
+// lineNode is the node a line names. See the comment above for the
+// attempt number that will join it here.
+func lineNode(ctx context.Context, n *engine.Node) string {
+	return n.ID
+}
+
 // transcribe appends to the thread's transcript whatever the conversation
-// holds that the file does not yet, and moves p.Transcribed past it.
+// holds that the file does not yet, and moves p.Transcribed past it. note,
+// when not nil, annotates the last of those messages: the loop calls this
+// as each message is added, so the last one is the one it knows about.
 //
 // The loop calls it as it goes rather than when the run ends. A crashed,
 // killed or hung process reaches neither terminal state, and those are
@@ -27,22 +100,52 @@ import (
 // span that cannot be recorded does (see settle): carrying on from a
 // message the file does not hold would leave a transcript claiming less
 // happened than did.
-func (r *Runner) transcribe(ctx context.Context, n *engine.Node, p *Park) error {
+func (r *Runner) transcribe(ctx context.Context, n *engine.Node, p *Park, note func(*messageLine)) error {
 	if r.Transcripts == "" || p.Transcribed == len(p.Conversation) {
 		return nil
 	}
 	if p.Transcribed > len(p.Conversation) {
 		return fmt.Errorf("agents: node %q: the park says %d messages are transcribed and its conversation holds %d, so the transcript cannot be continued from it", n.ID, p.Transcribed, len(p.Conversation))
 	}
+	fresh := p.Conversation[p.Transcribed:]
+	lines := make([]any, len(fresh))
+	for i, m := range fresh {
+		line := messageLine{Message: m, Node: lineNode(ctx, n)}
+		if note != nil && i == len(fresh)-1 {
+			note(&line)
+		}
+		lines[i] = line
+	}
+	if err := r.appendLines(ctx, n, lines); err != nil {
+		return err
+	}
+	p.Transcribed = len(p.Conversation)
+	return nil
+}
+
+// event appends one event line, after first writing out any message the
+// file does not yet hold, so the event lands where it happened.
+func (r *Runner) event(ctx context.Context, n *engine.Node, p *Park, line eventLine) error {
+	if r.Transcripts == "" {
+		return nil
+	}
+	if err := r.transcribe(ctx, n, p, nil); err != nil {
+		return err
+	}
+	line.Node = lineNode(ctx, n)
+	return r.appendLines(ctx, n, []any{line})
+}
+
+// appendLines appends lines to the thread's transcript.
+func (r *Runner) appendLines(ctx context.Context, n *engine.Node, lines []any) error {
 	threadID, _ := engine.ThreadID(ctx)
 	path, err := transcriptPath(r.Transcripts, threadID)
 	if err != nil {
 		return fmt.Errorf("agents: node %q: %w", n.ID, err)
 	}
-	if err := appendTranscript(path, p.Conversation[p.Transcribed:]); err != nil {
+	if err := appendTranscript(path, lines); err != nil {
 		return fmt.Errorf("agents: node %q: %w", n.ID, err)
 	}
-	p.Transcribed = len(p.Conversation)
 	return nil
 }
 
@@ -60,7 +163,7 @@ func transcriptPath(dir, threadID string) (string, error) {
 	return filepath.Join(dir, threadID+".jsonl"), nil
 }
 
-// appendTranscript puts msgs at the end of the file at path, one JSON
+// appendTranscript puts lines at the end of the file at path, one JSON
 // object per line, creating the file and its directory the first time.
 //
 // The lines go down in one write call, so a process that dies between two
@@ -72,14 +175,14 @@ func transcriptPath(dir, threadID string) (string, error) {
 // 0o700 and 0o600 for the reason the home directory is: a transcript is
 // the model's words and the tools' results, the user's data and nobody
 // else's business.
-func appendTranscript(path string, msgs []models.Message) error {
+func appendTranscript(path string, lines []any) error {
 	var buf bytes.Buffer
-	for _, m := range msgs {
-		line, err := json.Marshal(m)
+	for _, l := range lines {
+		encoded, err := json.Marshal(l)
 		if err != nil {
-			return fmt.Errorf("encoding a %s message for the transcript: %w", m.Role, err)
+			return fmt.Errorf("encoding a transcript line: %w", err)
 		}
-		buf.Write(line)
+		buf.Write(encoded)
 		buf.WriteByte('\n')
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
