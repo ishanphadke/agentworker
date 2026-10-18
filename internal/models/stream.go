@@ -206,10 +206,15 @@ type chatChunk struct {
 		// choice are rightly the same value here.
 		Index int `json:"index"`
 		Delta struct {
-			Content   string             `json:"content"`
-			Refusal   string             `json:"refusal"`
-			ToolCalls []toolCallFragment `json:"tool_calls"`
+			Content          string             `json:"content"`
+			Refusal          string             `json:"refusal"`
+			ToolCalls        []toolCallFragment `json:"tool_calls"`
+			Reasoning        string             `json:"reasoning"`
+			ReasoningContent string             `json:"reasoning_content"`
 		} `json:"delta"`
+		// FinishReason arrives once, on the choice's last chunk, and is
+		// null on every chunk before it.
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *Usage         `json:"usage"`
 	Error *responseError `json:"error"`
@@ -254,15 +259,22 @@ type toolCallFragment struct {
 // path in the package, to be bug-compatible with a server that has left
 // the format. Measured against the Ollama this package defaults to, 38
 // emoji arrived as 38 whole chunks with no lone surrogate on the wire.
+//
+// Reasoning is assembled beside the content and never sent to a
+// consumer, since it is not the answer. It is kept for what an empty
+// answer can say about itself, the same as the whole-response path's
+// (see EmptyResponseError).
 type streamAccumulator struct {
-	content   strings.Builder
-	refusal   strings.Builder
-	calls     []toolCallEnvelope
-	arguments []*strings.Builder
-	usage     *Usage
-	failure   *responseError
-	sawChoice bool
-	sentDelta bool
+	content      strings.Builder
+	refusal      strings.Builder
+	reasoning    strings.Builder
+	calls        []toolCallEnvelope
+	arguments    []*strings.Builder
+	usage        *Usage
+	failure      *responseError
+	finishReason string
+	sawChoice    bool
+	sentDelta    bool
 }
 
 // add folds one chunk in, handing any text to onDelta.
@@ -295,8 +307,13 @@ func (a *streamAccumulator) add(payload string, onDelta DeltaFunc) error {
 	}
 	a.sawChoice = true
 
+	if choice.FinishReason != "" {
+		a.finishReason = choice.FinishReason
+	}
 	delta := choice.Delta
 	a.refusal.WriteString(delta.Refusal)
+	a.reasoning.WriteString(delta.Reasoning)
+	a.reasoning.WriteString(delta.ReasoningContent)
 	if delta.Content != "" {
 		a.content.WriteString(delta.Content)
 		// One accumulator reads one call, so the first fragment it
@@ -370,10 +387,14 @@ func (a *streamAccumulator) response() chatResponse {
 	for i := range a.calls {
 		a.calls[i].Function.Arguments = json.RawMessage(a.arguments[i].String())
 	}
-	out.Choices = []chatChoice{{Message: chatMessage{
-		Content:   a.content.String(),
-		Refusal:   a.refusal.String(),
-		ToolCalls: a.calls,
-	}}}
+	out.Choices = []chatChoice{{
+		Message: chatMessage{
+			Content:   a.content.String(),
+			Refusal:   a.refusal.String(),
+			ToolCalls: a.calls,
+			Reasoning: a.reasoning.String(),
+		},
+		FinishReason: a.finishReason,
+	}}
 	return out
 }

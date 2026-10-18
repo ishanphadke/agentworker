@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"unicode/utf8"
 )
 
 // chatResponse is the subset of the OpenAI chat completions response body
@@ -21,14 +22,101 @@ type chatResponse struct {
 	Error   *responseError `json:"error"`
 }
 
+// FinishReason is why the server stopped generating. It is read for what
+// an answer that came back empty can say about itself (see
+// EmptyResponseError) and for the agent loop's transcript, never to decide
+// whether an answer that has content is one.
 type chatChoice struct {
-	Message chatMessage `json:"message"`
+	Message      chatMessage `json:"message"`
+	FinishReason string      `json:"finish_reason"`
 }
 
+// Reasoning and ReasoningContent are the two names OpenAI-compatible
+// servers use for a reasoning model's thinking: Ollama sends "reasoning"
+// and vLLM and DeepSeek send "reasoning_content". Both are decoded and
+// neither is ever part of the answer. They are read only to say what a
+// response held when it held no answer.
 type chatMessage struct {
-	Content   string             `json:"content"`
-	Refusal   string             `json:"refusal"`
-	ToolCalls []toolCallEnvelope `json:"tool_calls"`
+	Content          string             `json:"content"`
+	Refusal          string             `json:"refusal"`
+	ToolCalls        []toolCallEnvelope `json:"tool_calls"`
+	Reasoning        string             `json:"reasoning"`
+	ReasoningContent string             `json:"reasoning_content"`
+}
+
+// EmptyResponseError reports that a response carried no content and no
+// tool call, with what it did carry instead, so a failure says which of
+// the usual shapes it was:
+//
+//   - A reasoning model spent its turn thinking and stopped: FinishReason
+//     is "stop" and ReasoningChars is not zero.
+//   - The server cut the answer off at its length limit: FinishReason is
+//     "length".
+//   - The model emitted a tool call the server could not parse into one:
+//     FinishReason is "tool_calls" with no call beside it.
+//
+// The counts are characters rather than bytes, since that is what a person
+// comparing them against a model's output would count. Usage is what the
+// server said the empty turn cost, under the rule completion.usage follows,
+// because a reasoning-only turn can cost thousands of tokens and a caller
+// with a budget still has to count them.
+type EmptyResponseError struct {
+	FinishReason   string
+	ContentChars   int
+	ReasoningChars int
+	Usage          *Usage
+}
+
+func (e *EmptyResponseError) Error() string {
+	reason := "finish_reason not reported"
+	if e.FinishReason != "" {
+		reason = "finish_reason=" + e.FinishReason
+	}
+	return fmt.Sprintf("response has empty content (%s, %d content chars, %d reasoning chars)", reason, e.ContentChars, e.ReasoningChars)
+}
+
+// LengthCutoff reports whether the server stopped the turn at its length
+// limit, which a second attempt at the same request would hit again.
+func (e *EmptyResponseError) LengthCutoff() bool { return e.FinishReason == "length" }
+
+// UnparsedToolCall reports whether the response said it stopped to make a
+// tool call and carried none, which is a parsing failure between the model
+// and the server rather than anything the model can be asked to fix.
+// "function_call" is the older spelling of the same reason.
+func (e *EmptyResponseError) UnparsedToolCall() bool {
+	return e.FinishReason == "tool_calls" || e.FinishReason == "function_call"
+}
+
+// ThoughtOnly reports whether the model ended its turn normally having
+// only reasoned. Some local reasoning models end a turn that way, and it
+// is the one empty shape that asking again can fix.
+func (e *EmptyResponseError) ThoughtOnly() bool {
+	return e.FinishReason == "stop" && e.ReasoningChars > 0
+}
+
+// emptyResponse describes the first choice of r, which content and reply
+// have both just found empty.
+func (r chatResponse) emptyResponse() *EmptyResponseError {
+	c := r.Choices[0]
+	reasoning := c.Message.Reasoning
+	if reasoning == "" {
+		reasoning = c.Message.ReasoningContent
+	}
+	return &EmptyResponseError{
+		FinishReason:   c.FinishReason,
+		ContentChars:   utf8.RuneCountInString(c.Message.Content),
+		ReasoningChars: utf8.RuneCountInString(reasoning),
+		Usage:          counted(r.Usage),
+	}
+}
+
+// finishReason is the first choice's reason for stopping, or empty for an
+// envelope with no choices.
+func (r chatResponse) finishReason() string {
+	if len(r.Choices) == 0 {
+		return ""
+	}
+	return r.Choices[0].FinishReason
 }
 
 type responseError struct {
@@ -66,10 +154,23 @@ type Usage struct {
 // request that offered it no tools. A model node offers none, so the
 // field is the agent loop's to read: it is what the loop dispatches and
 // then feeds back.
+//
+// finishReason is the server's reason for stopping, empty when it gave
+// none, carried for the agent loop's transcript.
 type completion struct {
-	content   string
-	usage     *Usage
-	toolCalls []ToolCall
+	content      string
+	usage        *Usage
+	toolCalls    []ToolCall
+	finishReason string
+}
+
+// counted applies completion's usage rule: a usage object with every count
+// at zero is a server that does not count, and reads as no usage at all.
+func counted(u *Usage) *Usage {
+	if u == nil || *u == (Usage{}) {
+		return nil
+	}
+	return u
 }
 
 // content pulls the assistant's raw text out of an envelope, or explains
@@ -92,7 +193,7 @@ func (r chatResponse) content() (string, error) {
 		return "", fmt.Errorf("model refused: %s", msg.Refusal)
 	}
 	if msg.Content == "" {
-		return "", fmt.Errorf("response has empty content")
+		return "", r.emptyResponse()
 	}
 	return msg.Content, nil
 }
@@ -117,10 +218,10 @@ func (r chatResponse) reply() (string, []ToolCall, error) {
 	}
 	calls, err := parseToolCalls(msg.ToolCalls)
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("the response's tool call could not be parsed: %w", err)
 	}
 	if len(calls) == 0 && msg.Content == "" {
-		return "", nil, fmt.Errorf("response has empty content")
+		return "", nil, r.emptyResponse()
 	}
 	return msg.Content, calls, nil
 }
