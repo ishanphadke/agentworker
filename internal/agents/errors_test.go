@@ -459,8 +459,17 @@ func TestAThoughtOnlyTurnIsRepromptedOnce(t *testing.T) {
 			if len(reqs) != 3 {
 				t.Fatalf("the model was called %d times, want 3", len(reqs))
 			}
+			// The re-prompt alternates: prompt, the empty turn as an
+			// assistant message carrying none of its reasoning, then the
+			// nudge.
+			if got, want := strings.Join(reqs[1].roles(), " "), "user assistant user"; got != want {
+				t.Fatalf("the re-prompt's roles = %q, want %q", got, want)
+			}
 			msgs := reqs[1].Messages
-			if last := msgs[len(msgs)-1]; last.Role != models.RoleUser || last.Content != nudge {
+			if empty := msgs[1]; empty.Content != "" || len(empty.ToolCalls) != 0 {
+				t.Errorf("the empty turn went back as %+v, want no content and no calls", empty)
+			}
+			if last := msgs[2]; last.Content != nudge {
 				t.Errorf("the re-prompt ended with %+v, want the nudge", last)
 			}
 		})
@@ -585,7 +594,7 @@ func TestTheTranscriptRecordsFailuresUsageAndFinishReason(t *testing.T) {
 			shape = append(shape, l.Role)
 		}
 	}
-	want := []string{"user", "assistant", "tool_failed", "tool", "turn_failed", "user", "assistant", "tool", "assistant"}
+	want := []string{"user", "assistant", "tool_failed", "tool", "turn_failed", "assistant", "user", "assistant", "tool", "assistant"}
 	if strings.Join(shape, " ") != strings.Join(want, " ") {
 		t.Fatalf("transcript = %v, want %v", shape, want)
 	}
@@ -603,13 +612,13 @@ func TestTheTranscriptRecordsFailuresUsageAndFinishReason(t *testing.T) {
 	if l := lines[4]; !l.Reprompted || l.FinishReason != "stop" || l.Usage == nil || l.Usage.TotalTokens != 7 || !strings.Contains(l.Error, "3 reasoning chars") {
 		t.Errorf("empty turn = %+v, want it recorded as re-prompted with its finish reason and usage", l)
 	}
-	if lines[5].Content != nudge {
-		t.Errorf("line 6 = %q, want the nudge", lines[5].Content)
+	if lines[6].Content != nudge {
+		t.Errorf("line 7 = %q, want the nudge", lines[6].Content)
 	}
 	if l := lines[1]; l.Usage == nil || l.Usage.TotalTokens != 10 {
 		t.Errorf("first turn = %+v, want its usage", l)
 	}
-	if l := lines[8]; l.Usage == nil || l.Usage.TotalTokens != 12 || l.FinishReason != "stop" {
+	if l := lines[9]; l.Usage == nil || l.Usage.TotalTokens != 12 || l.FinishReason != "stop" {
 		t.Errorf("last turn = %+v (usage %+v), want its usage and finish_reason", l, l.Usage)
 	}
 

@@ -612,7 +612,13 @@ func (r *Runner) emptyTurn(ctx context.Context, n *engine.Node, p *Park, empty *
 		if txErr := r.event(ctx, n, p, line); txErr != nil {
 			return txErr
 		}
-		p.Conversation = append(p.Conversation, models.Message{Role: models.RoleUser, Content: nudge})
+		// The empty turn goes in as itself before the nudge, so the
+		// conversation still alternates: some chat templates refuse two
+		// user turns in a row. Its reasoning stays out, as every turn's
+		// does.
+		p.Conversation = append(p.Conversation,
+			models.Message{Role: models.RoleAssistant},
+			models.Message{Role: models.RoleUser, Content: nudge})
 		return nil
 	}
 	return r.failTurn(ctx, n, p, t)
