@@ -198,6 +198,11 @@
           "model": { "type": "string" },
           "prompt": { "type": "string" },
           "tools": { "type": "array", "items": { "type": "string" } },
+          "outputs": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Keyed by the channel a tool writes (a mounted MCP tool writes one named after itself), valued by the graph channel its results go to. The only source of writes: a tool result this does not name reaches the model and the transcript and is not stored. Every call's result is folded in turn, so an append channel collects them and a replace channel holds the last. Two keys may not name one replace channel."
+          },
           "budget": {
             "type": "object",
             "required": ["tokens"],

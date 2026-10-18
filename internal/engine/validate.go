@@ -73,6 +73,7 @@ func Validate(g *Graph) error {
 
 	for _, n := range g.Nodes {
 		validateNode(n, channels, &errs)
+		validateAgentOutputs(g, n, &errs)
 	}
 
 	edges := map[string]bool{}
@@ -269,6 +270,41 @@ func validateModelIO(n Node, channels map[string]bool, errs *[]error) {
 			continue
 		}
 		claimed[channel] = prop
+	}
+}
+
+// validateAgentOutputs checks an agent node's outputs against the graph,
+// the half of the mapping that needs no runner: every channel it names is
+// declared, and no replace channel is the target of two keys.
+//
+// Two keys on one replace channel are two tools' results competing for one
+// slot, and which survives would be whichever the model happened to call
+// last. That is the agent node's version of two model outputs aimed at one
+// channel, which validateModelIO refuses for the same reason. An append
+// channel is the supported way to collect several results, as it is for
+// several writers in one super-step.
+//
+// Whether a key names a channel one of the node's tools writes needs the
+// tool registry, so the agents runner checks it in ValidateContracts. So
+// is the add reducer, which a tool's absolute write cannot feed: see
+// validateModelIO for why the write-reducer pairing is left to Contract.
+func validateAgentOutputs(g *Graph, n Node, errs *[]error) {
+	if n.Kind != KindAgent || n.Agent == nil {
+		return
+	}
+	claimed := map[string]string{}
+	for _, key := range sortedMapKeys(n.Agent.Outputs) {
+		channel := n.Agent.Outputs[key]
+		ch, declared := g.Channel(channel)
+		if !declared {
+			*errs = append(*errs, fmt.Errorf("node %q writes tool result %q to channel %q, which the graph does not declare", n.ID, key, channel))
+			continue
+		}
+		if first, taken := claimed[channel]; taken && ch.Reducer == ReducerReplace {
+			*errs = append(*errs, fmt.Errorf("node %q maps tool results %q and %q to the same replace channel %q, so which one it holds would depend on the order the model calls them in: declare it with the append reducer, or map each to its own channel", n.ID, first, key, channel))
+			continue
+		}
+		claimed[channel] = key
 	}
 }
 

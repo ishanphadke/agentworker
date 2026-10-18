@@ -106,6 +106,40 @@ type Describer interface {
 	Describes(n *Node) bool
 }
 
+// Diagnoser reports what a Runner can check about a node that is neither
+// an argument it reads nor a channel it writes.
+//
+// An agent node is the case it exists for. Its outputs map is keyed by the
+// channels its tools write, and only the tool registry knows which those
+// are, so whether a key names anything is a question for the runner that
+// holds the registry. That runner may also be unable to answer: a tool
+// mounted over MCP is in the registry a run builds and not in the one
+// validate builds, and a key that only such a tool could write is one it
+// can warn about and cannot refuse.
+//
+// Optional and checked by type assertion, the way Contract is. Registry
+// implements it by delegating to the backend for the node's kind.
+type Diagnoser interface {
+	Diagnose(n *Node) []Diagnostic
+}
+
+var _ Diagnoser = (*Registry)(nil)
+
+// Diagnose implements Diagnoser, dispatching the way Writes does. It lives
+// beside the interface rather than with Registry's other delegations so
+// the one optional check this file adds is read in one place.
+func (r *Registry) Diagnose(n *Node) []Diagnostic {
+	backend, err := r.backend(n)
+	if err != nil {
+		return nil
+	}
+	d, ok := backend.(Diagnoser)
+	if !ok {
+		return nil
+	}
+	return d.Diagnose(n)
+}
+
 // Severity separates a problem the author can fix from one they may not be
 // able to yet.
 type Severity int
@@ -170,6 +204,7 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 		return nil
 	}
 	describer, _ := r.(Describer)
+	diagnoser, _ := r.(Diagnoser)
 
 	var out []Diagnostic
 	add := func(s Severity, id, format string, args ...any) {
@@ -178,6 +213,9 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 
 	for i := range g.Nodes {
 		n := &g.Nodes[i]
+		if diagnoser != nil {
+			out = append(out, diagnoser.Diagnose(n)...)
+		}
 
 		required, writes := c.RequiredArgs(n), c.Writes(n)
 		if required == nil && writes == nil {
