@@ -295,7 +295,8 @@ func TestAFedBackErrorIsBounded(t *testing.T) {
 }
 
 func TestBoundedCutsAtACharacterBoundary(t *testing.T) {
-	s := strings.Repeat("é", maxFedBack)
+	// The leading byte puts the cut in the middle of a two-byte character.
+	s := "a" + strings.Repeat("é", maxFedBack)
 	got := bounded(s)
 	if !utf8.ValidString(got) {
 		t.Fatalf("bounded cut a character in half")
