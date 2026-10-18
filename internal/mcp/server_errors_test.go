@@ -113,6 +113,55 @@ func TestMemoryServerSendsADenialJoinedByASettlingFailureAsProtocolError(t *test
 	}
 }
 
+// A write that conflicted with another writer's is the caller's to fix:
+// read the group again and retry. It arrives through the client as a
+// reported ArgumentError carrying settle's advice, not as a protocol
+// error. The collision is built by hand, as TestSettleDiscardsAConflicting
+// Branch explains: a branch under this connection's session holds a block
+// write, and the group moves the same block before the next call settles.
+func TestMemoryServerSendsAMergeConflictInTheResult(t *testing.T) {
+	ctx := context.Background()
+	store := openStore(t)
+	s := serve(t, store, allowAll(t), nil)
+
+	// One call to learn the session id the server keys this connection by.
+	if err := throughClient(t, s, "load_memory", map[string]any{"group": group}); err != nil {
+		t.Fatalf("first load_memory: %v", err)
+	}
+	spans := s.rec.all()
+	if len(spans) == 0 {
+		t.Fatal("no span recorded the session")
+	}
+	session := spans[0].SessionID
+
+	connRun, err := store.Fork(ctx, group, session)
+	if err != nil {
+		t.Fatalf("forking the connection's run: %v", err)
+	}
+	if _, err := store.PutBlock(ctx, connRun, memory.Origin{Thread: session}, "persona", "from the connection"); err != nil {
+		t.Fatalf("PutBlock on the connection's branch: %v", err)
+	}
+	otherRun, err := store.Fork(ctx, group, "other")
+	if err != nil {
+		t.Fatalf("forking the other run: %v", err)
+	}
+	if _, err := store.PutBlock(ctx, otherRun, memory.Origin{Thread: "other"}, "persona", "from elsewhere"); err != nil {
+		t.Fatalf("PutBlock on the other branch: %v", err)
+	}
+	if err := store.Merge(ctx, otherRun); err != nil {
+		t.Fatalf("merging the other run: %v", err)
+	}
+
+	err = throughClient(t, s, "load_memory", map[string]any{"group": group})
+	var invalid *tools.ArgumentError
+	if !errors.As(err, &invalid) || !invalid.Reported {
+		t.Fatalf("err = %v, want a reported *tools.ArgumentError the loop shows the model", err)
+	}
+	if !strings.Contains(err.Error(), "read the group again and retry") {
+		t.Errorf("err = %q, want settle's advice carried to the model", err)
+	}
+}
+
 func TestCorrectableReadsTheType(t *testing.T) {
 	cases := map[string]struct {
 		err  error

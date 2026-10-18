@@ -141,18 +141,18 @@ func (nopCloser) Close() error { return nil }
 // arguments, names the session, dispatches, settles the connection's
 // memory branch, and renders the outcome.
 //
-// A failed call is split by who can fix it. A failure the caller fixes by
-// changing the call, a denial or arguments a tool refused, is returned
-// inside the result with isError set, which is the protocol's way of
-// handing a tool's error to the model that made the call, and this
-// package's own client shows that to an agent loop as correctable.
-// Everything else is a protocol error: a timeout, a handler that failed
-// at its own work such as a closed store, a merge conflict, a branch that
-// could not be merged or discarded, and arguments that are not a JSON
-// object. Put in isError, a timeout would reach the model as an
-// invitation to make the same abandoned call again, which is the opposite
-// of what tools.TimeoutError is for. As protocol errors they fail the
-// call the way a server that died does.
+// A failed call is split by who can fix it. A failure the caller can fix,
+// a denial, arguments a tool refused, or a write that conflicted with
+// another writer's (see settle), is returned inside the result with
+// isError set, which is the protocol's way of handing a tool's error to
+// the model that made the call, and this package's own client shows that
+// to an agent loop as correctable. Everything else is a protocol error: a
+// timeout, a handler that failed at its own work such as a closed store,
+// a branch that could not be merged or discarded for any other reason,
+// and arguments that are not a JSON object. Put in isError, a timeout
+// would reach the model as an invitation to make the same abandoned call
+// again, which is the opposite of what tools.TimeoutError is for. As
+// protocol errors they fail the call the way a server that died does.
 func (s *MemoryServer) handle(name string) sdk.ToolHandler {
 	return func(ctx context.Context, req *sdk.CallToolRequest) (*sdk.CallToolResult, error) {
 		args, err := decodeArguments(req.Params.Arguments)
@@ -170,9 +170,11 @@ func (s *MemoryServer) handle(name string) sdk.ToolHandler {
 
 		writes, callErr := s.dispatch(ctx, req.Session, tools.Call{Tool: name, Args: args})
 		if err := s.settle(ctx, session, callErr); err != nil {
-			// Only the call's own error, unjoined by a settling failure,
-			// can be the caller's to fix.
-			if err != callErr || !correctable(err) {
+			// A failed call's own error is the caller's to fix only when
+			// settling added nothing to it. A call that succeeded can still
+			// fail here, and settle marks the one such failure the caller
+			// can fix, a merge conflict.
+			if (callErr != nil && err != callErr) || !correctable(err) {
 				return nil, err
 			}
 			return &sdk.CallToolResult{
@@ -382,7 +384,14 @@ func (s *MemoryServer) settle(ctx context.Context, session string, callErr error
 			if derr := s.store.Discard(ctx, run); derr != nil {
 				return errors.Join(err, fmt.Errorf("discarding the conflicting branch %s: %w", run.Branch, derr))
 			}
-			return fmt.Errorf("the write conflicts with what group %q accumulated meanwhile, so it was discarded; read the group again and retry: %w", run.Group, err)
+			// The one settling failure the caller can fix. Another writer
+			// moved the group first, and what fixes it is what the
+			// message says: read the group again and retry the write,
+			// which a model can do. Reportedf puts it in isError, and the
+			// agent loop's cap on consecutive failed turns bounds a
+			// model that keeps colliding. Every other settling failure
+			// is the store's, and stays a protocol error.
+			return tools.Reportedf("the write conflicts with what group %q accumulated meanwhile, so it was discarded; read the group again and retry: %w", run.Group, err)
 		default:
 			return fmt.Errorf("merging the write into group %q, so the write is on branch %s and not in the group: %w", run.Group, run.Branch, err)
 		}
