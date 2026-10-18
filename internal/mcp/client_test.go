@@ -292,10 +292,11 @@ func TestMountedToolStructuredContentWins(t *testing.T) {
 	}
 }
 
-// A result the server flags as an error fails the call the way a
-// builtin's handler error does: the span says the allowed call failed,
-// and the error is not a denial, so an agent loop does not read it as an
-// invitation to retry with other arguments.
+// A result the server flags as an error fails the call: the span says the
+// allowed call failed, and the error is not a denial. It is an
+// *tools.ArgumentError, the server having said through isError that the
+// caller can see and correct it, so an agent loop shows it to the model
+// rather than failing the node.
 func TestMountedToolErrorResultFailsTheCall(t *testing.T) {
 	m, _ := mountFake(t, "fake")
 	rec := &spanLog{}
@@ -310,12 +311,37 @@ func TestMountedToolErrorResultFailsTheCall(t *testing.T) {
 	if errors.As(err, &denied) {
 		t.Errorf("a failed call came back as a denial: %v", err)
 	}
+	var invalid *tools.ArgumentError
+	if !errors.As(err, &invalid) || invalid.Tool != mcptest.Fail {
+		t.Errorf("err = %#v, want an *tools.ArgumentError stamped with the tool, so a loop shows the model what the server said", err)
+	}
 	if writes != nil {
 		t.Errorf("writes = %v, want none", writes)
 	}
 	spans := rec.all()
 	if len(spans) != 1 || spans[0].Verdict != permissions.VerdictAllow || spans[0].Outcome != observability.OutcomeFailed {
 		t.Errorf("spans = %+v, want one allow span whose outcome is failed", spans)
+	}
+}
+
+// A call that never got a result, here because the server is gone, is a
+// transport failure the model cannot fix, so it must not come back as the
+// correctable kind an isError result does.
+func TestMountedToolTransportFailureIsNotCorrectable(t *testing.T) {
+	m, _ := mountFake(t, "fake")
+	tr := runnerOver(t, m.Tools(), rules(t, nil, nil, []string{mcptest.Echo}), &spanLog{})
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	ctx := engine.WithThreadID(context.Background(), "t1")
+
+	_, _, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Echo, Args: map[string]any{"text": "hi"}})
+	if err == nil {
+		t.Fatal("Dispatch on a closed session succeeded")
+	}
+	var invalid *tools.ArgumentError
+	if errors.As(err, &invalid) {
+		t.Errorf("err = %v, want a transport failure to stay fatal rather than read as correctable", err)
 	}
 }
 
