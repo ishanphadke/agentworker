@@ -290,33 +290,16 @@ func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *
 		// with goes on the span as its Outcome, never as a different
 		// verdict: a Deny here would name the allowing rule as the one
 		// that refused the call.
-		started := time.Now()
-		writes, err := tr.execute(ctx, tool, surface, call.Args)
-		took := time.Since(started)
-		outcome := observability.OutcomeRan
-		var timedOut *TimeoutError
-		switch {
-		case errors.As(err, &timedOut):
-			outcome = observability.OutcomeTimedOut
-		case err != nil:
-			outcome = observability.OutcomeFailed
-		}
-		// The error goes on the span as text and nothing reads it back
-		// to decide anything: a server wrote it, and the Recorder bounds
-		// it (see observability.Span.Error).
-		var reason string
-		if err != nil {
-			reason = err.Error()
-		}
+		writes, ran, err := tr.executeTraced(ctx, tool, surface, call.Args)
 		if recErr := tr.record(ctx, observability.Span{
 			SessionID: threadID,
 			Tool:      tool.Name,
 			Surface:   surface,
 			Verdict:   permissions.VerdictAllow,
 			Rule:      decision.Rule,
-			Outcome:   outcome,
-			Duration:  took,
-			Error:     reason,
+			Outcome:   ran.Outcome,
+			Duration:  ran.Duration,
+			Error:     ran.Error,
 		}); recErr != nil {
 			return nil, nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 		}
@@ -406,7 +389,11 @@ func (tr *ToolRunner) Finish(ctx context.Context, call Call, ask Ask, outcome ob
 	// An approved call runs under the same timeout an allowed one does.
 	// The wait for a person is not part of it: the deadline starts here,
 	// when the tool starts, not when the question was raised.
-	writes, err := tr.execute(ctx, tool, ask.Surface, call.Args)
+	//
+	// What followed goes on the ask span the way it goes on an allow's,
+	// since the approved call ran and could fail like any other.
+	writes, ran, err := tr.executeTraced(ctx, tool, ask.Surface, call.Args)
+	span.Outcome, span.Duration, span.Error = ran.Outcome, ran.Duration, ran.Error
 	if recErr := tr.record(ctx, span); recErr != nil {
 		return nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 	}
@@ -567,18 +554,34 @@ func (tr *ToolRunner) execute(ctx context.Context, tool Tool, surface string, ar
 	return o.writes, nil
 }
 
-// record traces span, attributed to the node attempt ctx belongs to. Every
-// span this package records passes through here, so a call an agent loop
-// dispatched names its node and attempt the same way one a tool node made
-// does, with nothing passed down but the context the executor built.
-func (tr *ToolRunner) record(ctx context.Context, span observability.Span) error {
-	if node, ok := engine.NodeID(ctx); ok {
-		span.Node = node
-		if attempt, ok := engine.Attempt(ctx); ok {
-			span.Attempt = attempt
-		}
+// record traces span, attributed by engine.LocateSpan to the node attempt
+// ctx belongs to. Every span this package records passes through here, so
+// a call an agent loop dispatched is located the same way one a tool node
+// made is, with nothing passed down but the context the executor built.
+// executeTraced is execute, also reporting what followed in the shape a
+// span records it: the outcome, how long the call ran, and the error text
+// of a call that did not complete. The text goes on the span as it is and
+// nothing reads it back to decide anything: a server wrote it, and the
+// Recorder bounds it (see observability.Span.Error).
+func (tr *ToolRunner) executeTraced(ctx context.Context, tool Tool, surface string, args map[string]any) (engine.Writes, observability.Span, error) {
+	started := time.Now()
+	writes, err := tr.execute(ctx, tool, surface, args)
+	ran := observability.Span{Outcome: observability.OutcomeRan, Duration: time.Since(started)}
+	var timedOut *TimeoutError
+	switch {
+	case errors.As(err, &timedOut):
+		ran.Outcome = observability.OutcomeTimedOut
+	case err != nil:
+		ran.Outcome = observability.OutcomeFailed
 	}
-	_, err := tr.Recorder.Record(ctx, span)
+	if err != nil {
+		ran.Error = err.Error()
+	}
+	return writes, ran, err
+}
+
+func (tr *ToolRunner) record(ctx context.Context, span observability.Span) error {
+	_, err := tr.Recorder.Record(ctx, engine.LocateSpan(ctx, span))
 	return err
 }
 

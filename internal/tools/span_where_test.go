@@ -140,3 +140,63 @@ func TestDispatchOutsideANodeNamesNoNode(t *testing.T) {
 		t.Errorf("span node %q attempt %d, want neither outside a node", s.Node, s.Attempt)
 	}
 }
+
+// A call that went through a person's approval and then ran says what
+// followed, the way an allowed call does: an approved call that succeeded
+// records ran, one that failed records failed and why, and a denied one
+// ran nothing and records no outcome.
+func TestFinishRecordsWhatFollowedAnApprovedCall(t *testing.T) {
+	flip := Tool{
+		Name:     "flip",
+		Channels: []string{"result"},
+		Timeout:  time.Second,
+		Surface:  func(args map[string]any) string { return "flip " + args["mode"].(string) },
+		Handler: func(_ context.Context, args map[string]any) (engine.Writes, error) {
+			time.Sleep(time.Millisecond)
+			if args["mode"] == "fail" {
+				return nil, errors.New("the disk is full")
+			}
+			return engine.Writes{"result": "ok"}, nil
+		},
+	}
+	rec := &spyRecorder{}
+	reg := NewRegistry()
+	mustRegister(t, reg, flip)
+	tr, err := NewToolRunner(reg, mustRuleSet(t, nil, []string{"flip"}, nil), rec)
+	if err != nil {
+		t.Fatalf("NewToolRunner: %v", err)
+	}
+	ctx := threadContext(t, "t1")
+
+	cases := []struct {
+		mode     string
+		approved bool
+		outcome  observability.Outcome
+		err      string
+	}{
+		{"ok", true, observability.OutcomeRan, ""},
+		{"fail", true, observability.OutcomeFailed, "the disk is full"},
+		{"ok", false, "", ""},
+	}
+	for i, c := range cases {
+		call := Call{Tool: "flip", Args: map[string]any{"mode": c.mode}}
+		_, ask, err := tr.Dispatch(ctx, call)
+		if err != nil || ask == nil {
+			t.Fatalf("case %d: Dispatch = %v, %v, want an ask", i, ask, err)
+		}
+		tr.Finish(ctx, call, *ask, observability.AskOutcome{Approved: c.approved, Latency: time.Second})
+		got := rec.all()[i]
+		if got.Outcome != c.outcome || !strings.Contains(got.Error, c.err) || (c.err == "") != (got.Error == "") {
+			t.Errorf("case %d (%s, approved %v): outcome %q error %q, want %q carrying %q", i, c.mode, c.approved, got.Outcome, got.Error, c.outcome, c.err)
+		}
+		if c.approved && got.Duration <= 0 {
+			t.Errorf("case %d: approved call records duration %v, want the time it ran", i, got.Duration)
+		}
+		if !c.approved && got.Duration != 0 {
+			t.Errorf("case %d: denied call records duration %v, want none", i, got.Duration)
+		}
+		if got.Node != "work" || got.Attempt != 1 {
+			t.Errorf("case %d: node %q attempt %d, want work attempt 1", i, got.Node, got.Attempt)
+		}
+	}
+}
