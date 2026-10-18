@@ -8,9 +8,10 @@ import (
 
 // hintArgs finds the "answer it with" line a parked run printed and turns
 // it into the arguments run takes, the way a person pasting it into a
-// shell would: split on whitespace, the placeholder filled with the
-// definition they ran, and the home this test uses added after the
-// subcommand, since the real one is the default the hint relies on.
+// POSIX shell would: split into words (see shellSplit), the placeholder
+// filled with the definition they ran, and the home this test uses added
+// after the subcommand, since the real one is the default the hint relies
+// on.
 func hintArgs(t *testing.T, stdout, home, path string) []string {
 	t.Helper()
 	const prefix = "answer it with: "
@@ -19,7 +20,7 @@ func hintArgs(t *testing.T, stdout, home, path string) []string {
 		if !ok {
 			continue
 		}
-		fields := strings.Fields(hint)
+		fields := shellSplit(t, hint)
 		if len(fields) < 3 || fields[0] != "agentworker" || fields[1] != "agent" || fields[2] != "resume" {
 			t.Fatalf("hint is not an agent resume line: %q", hint)
 		}
@@ -36,23 +37,121 @@ func hintArgs(t *testing.T, stdout, home, path string) []string {
 	return nil
 }
 
+// shellSplit splits a line into words the way a POSIX shell does for the
+// subset a hint can print: blanks separate words, single quotes keep
+// everything up to the next one literally, and a backslash outside quotes
+// keeps the next byte literally. Anything else a shell would expand is
+// refused, since a hint holding it would not paste as printed.
+func shellSplit(t *testing.T, line string) []string {
+	t.Helper()
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == ' ' || c == '\t':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		case c == '\'':
+			end := strings.IndexByte(line[i+1:], '\'')
+			if end < 0 {
+				t.Fatalf("unterminated single quote in %q", line)
+			}
+			cur.WriteString(line[i+1 : i+1+end])
+			i += end + 1
+			inWord = true
+		case c == '\\':
+			if i+1 == len(line) {
+				t.Fatalf("trailing backslash in %q", line)
+			}
+			i++
+			cur.WriteByte(line[i])
+			inWord = true
+		case strings.IndexByte("\"$`;&|()*?[]#~!{}", c) >= 0:
+			t.Fatalf("hint %q holds %q unquoted, which a shell would not pass through as printed", line, c)
+		default:
+			cur.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words
+}
+
+// diagnoseDef is an agent node with routes of its own that parks mid-loop
+// on a permission ask. Its answer is the ask's approve or deny, never one
+// of the routes the node finishes on.
+const diagnoseDef = `
+version: v1
+name: diagnose
+entry: work
+
+state:
+  result: string
+  digest: string
+
+nodes:
+  work:
+    kind: agent
+    model: smart
+    prompt: Upper-case the word hello, then say what you found.
+    tools: [uppercase]
+    routes: [diagnosed, inconclusive]
+    budget:
+      tokens: 1000
+
+  done:
+    kind: function
+    fn: record_empty_window
+
+  shrug:
+    kind: function
+    fn: record_empty_window
+
+edges:
+  work:
+    diagnosed: done
+    inconclusive: shrug
+`
+
 // The hint a parked run prints is the line a person is told to type, so it
 // has to work when typed exactly as printed.
 func TestResumeHintRoundTripsThroughTheCLI(t *testing.T) {
 	cases := []struct {
-		name string
-		def  string
-		set  string
+		name   string
+		def    string
+		thread string
+		// args builds the run's flags beyond --thread, given the test.
+		args func(t *testing.T) []string
 	}{
-		{name: "human node", def: humanDef, set: `parts=["ok"]`},
-		{name: "tool node", def: shoutDef, set: `parts=["hello, world"]`},
+		{name: "human node", def: humanDef, thread: "t1", args: setParts(`["ok"]`)},
+		{name: "tool node", def: shoutDef, thread: "t1", args: setParts(`["hello, world"]`)},
+		{name: "agent node on a permission ask", def: diagnoseDef, thread: "t1", args: func(t *testing.T) []string {
+			// No rules, so the loop's uppercase call is an ask and the run
+			// parks inside the agent node. The finish after the resume
+			// takes one of the node's own routes.
+			model := &scriptedModel{replies: []string{
+				toolCallReply("call_1", "uppercase", `{"text":"hello"}`, 40, 10),
+				toolCallReply("call_2", "finish", `{"route":"diagnosed"}`, 60, 8),
+			}}
+			return []string{"--model-url", model.start(t)}
+		}},
+		{name: "thread with a space and a quote", def: humanDef, thread: "night shift's run", args: setParts(`["ok"]`)},
+		{name: "thread beginning with a dash", def: humanDef, thread: "-t1", args: setParts(`["ok"]`)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			path := write(t, "def.yaml", tc.def)
 
-			code, stdout, stderr := runCLI(t, home, "--thread", "t1", "--set", tc.set, path)
+			runArgs := append([]string{"--thread", tc.thread}, tc.args(t)...)
+			code, stdout, stderr := runCLI(t, home, append(runArgs, path)...)
 			if code != exitParked {
 				t.Fatalf("run exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
 			}
@@ -62,11 +161,15 @@ func TestResumeHintRoundTripsThroughTheCLI(t *testing.T) {
 			if code := run(args, &out, &errs); code != 0 {
 				t.Fatalf("pasting the hint %q exited %d, want 0\nstdout:\n%s\nstderr:\n%s", args, code, out.String(), errs.String())
 			}
-			if !strings.Contains(out.String(), "thread t1 succeeded") {
+			if !strings.Contains(out.String(), "thread "+tc.thread+" succeeded") {
 				t.Errorf("the pasted hint did not finish the thread:\n%s", out.String())
 			}
 		})
 	}
+}
+
+func setParts(value string) func(t *testing.T) []string {
+	return func(*testing.T) []string { return []string{"--set", "parts=" + value} }
 }
 
 // takeoverDef ends on a human node that declares no routes: the graph's

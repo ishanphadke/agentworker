@@ -436,7 +436,7 @@ func drive(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID 
 			discardRunMemory(ctx, mem, threadID, stderr)
 			return 1
 		}
-		reportParked(stdout, g, final)
+		reportParked(stdout, g, e.Runner, final)
 		return exitParked
 
 	default:
@@ -1162,22 +1162,26 @@ func writeState(w io.Writer, g *engine.Graph, s *engine.State) {
 // is a pause its author placed, and its routes are the answers they wrote
 // down. Any other kind parked from inside its Runner, and the routes on the
 // node are what it will emit once it finishes rather than what a person
-// picks between: for a tool node that is internal/tools' own approve or
-// deny.
-func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
+// picks between. Its choices are what that Runner declares through
+// engine.Asker, the source engine.Pending and Approve's own guard read, so
+// an agent node offers approve or deny however many routes it declares.
+func reportParked(w io.Writer, g *engine.Graph, r engine.Runner, cp *engine.Checkpoint) {
 	kind := "unknown"
 	prompt := ""
 	var choices []string
 
 	if n, found := g.Node(cp.Node); found {
 		kind = n.Kind.String()
-		choices = n.Routes
-		switch {
-		case n.Kind == engine.KindHuman && n.Human != nil:
-			prompt = strings.TrimSpace(n.Human.Prompt)
-		case n.Kind == engine.KindTool && n.Tool != nil:
+		if n.Kind == engine.KindHuman {
+			choices = n.Routes
+			if n.Human != nil {
+				prompt = strings.TrimSpace(n.Human.Prompt)
+			}
+		} else if asker, ok := r.(engine.Asker); ok {
+			choices = asker.AskRoutes(n)
+		}
+		if n.Kind == engine.KindTool && n.Tool != nil {
 			kind = fmt.Sprintf("tool %s", n.Tool.Tool)
-			choices = []string{tools.RouteApprove, tools.RouteDeny}
 		}
 	}
 
@@ -1190,15 +1194,30 @@ func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
 // flag package stops at the first positional and would read a trailing
 // --at as two more. A human node that declares no routes is answered with
 // none, so its line names none.
+//
+// The thread and route are quoted for a POSIX shell when they need it,
+// since "agent run --thread" takes any string. No "--" is needed for one
+// that begins with a dash: the <definition> placeholder is the first
+// positional, and the flag package stops parsing there.
 func resumeHint(g *engine.Graph, cp *engine.Checkpoint, choices []string) string {
-	hint := fmt.Sprintf("agentworker agent resume --at %d <definition> %s", cp.Seq, cp.ThreadID)
+	hint := fmt.Sprintf("agentworker agent resume --at %d <definition> %s", cp.Seq, shellWord(cp.ThreadID))
 	switch {
 	case len(choices) > 0:
-		return hint + " " + choices[0]
+		return hint + " " + shellWord(choices[0])
 	case acknowledgeable(g, cp.Node):
 		return hint
 	}
 	return hint + " <route>"
+}
+
+// shellWord returns s as one POSIX shell word: as it is when every byte is
+// one no shell treats specially, and single-quoted otherwise, with each
+// single quote inside closed, escaped and reopened.
+func shellWord(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.,/:=@+%") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // reportUnanswerable says why a park nobody can answer is the run
