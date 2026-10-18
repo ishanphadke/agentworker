@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/ishanphadke/agentworker/internal/observability"
 )
 
 // DefaultMaxSteps bounds how many super-steps one run may take. A cycle
@@ -320,6 +322,15 @@ func (e *Executor) seed(threadID string, initial Writes) (*Checkpoint, error) {
 // computed.
 func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string]string) (_ *Checkpoint, _ map[string]string, stepErr error) {
 	attempts := cloneAttempts(cur.Attempts)
+	step := writesAt(cur)
+	entries := make(map[string]int, len(cur.Next))
+	for _, id := range cur.Next {
+		entry, ok := cur.Entries[id]
+		if !ok {
+			entry = step
+		}
+		entries[id] = entry
+	}
 	defer func() {
 		if stepErr != nil {
 			stepErr = &spentAttempts{attempts: attempts, err: stepErr}
@@ -365,7 +376,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 			}
 		}
 
-		res, err := e.runNodeIsolated(ctx, n, cur.State, attempts, answer)
+		res, err := e.runNodeIsolated(withEntry(ctx, entries[id], step), n, cur.State, attempts, answer)
 		if err != nil {
 			// The node is out of attempts. Its error route decides what
 			// happens next, and a node without one fails the run.
@@ -394,7 +405,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 			// whatever side effect it had, but its Result is discarded
 			// here and it runs again on resume; see internal/tools' README
 			// for why that is a known limitation rather than a solved one.
-			parked, err := e.park(ctx, cur, id, res.ParkPayload, res.ParkSurface)
+			parked, err := e.park(ctx, cur, id, res.ParkPayload, res.ParkSurface, attempts, entries)
 			return parked, nil, err
 		}
 
@@ -426,12 +437,24 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 		return nil, nil, err
 	}
 
+	// A node continuing an agent loop is still in the entry it began, so
+	// its entry carries to the step that continues it. Every other node in
+	// next is entered by the step that runs it.
+	var carried map[string]int
+	for id := range continuing {
+		if carried == nil {
+			carried = map[string]int{}
+		}
+		carried[id] = entries[id]
+	}
+
 	out := &Checkpoint{
 		ThreadID:  cur.ThreadID,
 		Status:    StatusRunning,
 		State:     state,
 		Next:      next,
 		Attempts:  attempts,
+		Entries:   carried,
 		Settled:   settled,
 		Fired:     fired,
 		Abandoned: abandoned,
@@ -448,6 +471,20 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 
 	saved, err := e.save(ctx, out)
 	return saved, nextEntered, err
+}
+
+// writesAt is the Seq of the checkpoint the super-step starting from cur
+// will write, which is what engine.Step reports. Run always steps from the
+// thread's newest checkpoint, and a store gives the next one the Seq after
+// it. The one exception is a thread's first step when nothing seeded it:
+// cur is then the unsaved seed, which holds Seq 0 without having been
+// written, and the step's checkpoint is the thread's first, at 0. A store
+// stamps every checkpoint it saves, so a zero CreatedAt is that seed.
+func writesAt(cur *Checkpoint) int {
+	if cur.CreatedAt.IsZero() {
+		return 0
+	}
+	return cur.Seq + 1
 }
 
 // runNode runs one node, retrying inside the entry until it succeeds or the
@@ -526,6 +563,12 @@ type attemptError struct {
 // consequence of retrying on top of what the first left behind, so
 // reporting only the last can hide the one worth reading.
 //
+// Each attempt's message is cut to observability.MaxErrorBytes, the limit
+// a span's error is held to. It is usually text a server wrote, it is what
+// Checkpoint.Error stores, and five attempts each failing with a 100 KB
+// message would otherwise store half a megabyte on one checkpoint. The
+// errors themselves are kept whole.
+//
 // Unwrap hands back every attempt's error, so errors.As still finds a
 // typed error whichever attempt raised it.
 type attemptErrors []attemptError
@@ -533,7 +576,7 @@ type attemptErrors []attemptError
 func (a attemptErrors) Error() string {
 	parts := make([]string, len(a))
 	for i, f := range a {
-		parts[i] = fmt.Sprintf("attempt %d: %v", f.attempt, f.err)
+		parts[i] = fmt.Sprintf("attempt %d: %s", f.attempt, observability.TruncateError(f.err.Error()))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -834,18 +877,28 @@ func (e *Executor) parkedOn(active []string) string {
 // park saves a checkpoint that stops the run at id and waits for a person,
 // mirroring the status and Node a human node produces via parkedOn. Unlike
 // that case, cur here is a super-step already partway through: State,
-// Next, Attempts, Settled, Fired, and Abandoned are exactly what cur held
+// Next, Settled, Fired, and Abandoned are exactly what cur held
 // before this step began (Clone carries them over untouched), because
 // nothing this step computed is trustworthy once one of its nodes could
-// not finish. Approve is what turns this back into a running checkpoint,
-// by attaching an Answer for id and handing the step to Run again.
+// not finish. Attempts and Entries are the exceptions, and are this
+// step's: see the body. Approve is what turns this back into a running
+// checkpoint, by attaching an Answer for id and handing the step to Run
+// again.
 //
 // payload is the Runner's own bookkeeping for the parked call, kept here
 // so it can be handed back on the Answer (see Result.ParkPayload), and
 // surface is what the call would do, kept for whoever renders the wait
 // (see Result.ParkSurface).
-func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload json.RawMessage, surface string) (*Checkpoint, error) {
+func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload json.RawMessage, surface string, attempts, entries map[string]int) (*Checkpoint, error) {
 	out := cur.Clone()
+	// The failures this step
+	// already counted stay counted, or resuming would refund them and run
+	// the next attempt under a number an earlier attempt already used. And
+	// every node the rerun step will run is partway through the entry this
+	// step gave it, so the rerun continues that entry rather than starting
+	// one.
+	out.Attempts = attempts
+	out.Entries = entries
 	out.Status = StatusAwaitingApproval
 	out.Node = id
 	out.ParkPayload = payload
@@ -912,6 +965,7 @@ func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus
 	out := cur.Clone()
 	out.Status = status
 	out.Next = nil
+	out.Entries = nil
 	// A terminal checkpoint marks the end of the run, not another turn of an
 	// agent loop, so it must not be counted as one.
 	out.Depth = 0
@@ -924,6 +978,7 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 	out := cur.Clone()
 	out.Status = StatusFailed
 	out.Next = nil
+	out.Entries = nil
 	out.Depth = 0
 	out.Error = cause.Error()
 	// Cleared so the store stamps when the run failed. cur carries the

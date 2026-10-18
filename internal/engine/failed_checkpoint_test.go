@@ -188,7 +188,7 @@ func TestSQLiteOpensACheckpointStoreFromV010(t *testing.T) {
 		t.Fatalf("v0.1.0 rows read back as %+v, want the two rows as written with no error", rows)
 	}
 
-	if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "new", Status: StatusFailed, Node: "work", Error: "attempt 1: boom", State: NewState(nil)}); err != nil {
+	if _, err := cp.Save(ctx, &Checkpoint{ThreadID: "new", Status: StatusFailed, Node: "work", Error: "attempt 1: boom", Entries: map[string]int{"work": 3}, State: NewState(nil)}); err != nil {
 		t.Fatalf("Save after migration: %v", err)
 	}
 	got, err := cp.Latest(ctx, "new")
@@ -197,5 +197,11 @@ func TestSQLiteOpensACheckpointStoreFromV010(t *testing.T) {
 	}
 	if got.Error != "attempt 1: boom" {
 		t.Errorf("Error = %q after migrating, want attempt 1: boom", got.Error)
+	}
+	if want := map[string]int{"work": 3}; !reflect.DeepEqual(got.Entries, want) {
+		t.Errorf("Entries = %v after migrating, want %v", got.Entries, want)
+	}
+	if listed, err := cp.List(ctx, "new"); err != nil || !reflect.DeepEqual(listed[0].Entries, map[string]int{"work": 3}) {
+		t.Errorf("List reads Entries as %v (err %v), want work: 3", listed, err)
 	}
 }

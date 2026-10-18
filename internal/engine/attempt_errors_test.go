@@ -4,8 +4,56 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+
+	"github.com/ishanphadke/agentworker/internal/observability"
 )
+
+// Each attempt's message is cut to the limit a span's error is held to, so
+// a verbose server cannot make a node failure, or the failed checkpoint
+// that stores it, grow with every retry. The errors underneath are still
+// whole.
+func TestExecuteNodeFailureCapsEachAttemptsMessage(t *testing.T) {
+	const def = `
+version: v1
+name: verbose
+entry: work
+nodes:
+  work:
+    kind: tool
+    tool: web_fetch
+    retry: { per_entry: 3, max_entries: 1 }
+`
+	huge := strings.Repeat("x", 100*1024)
+	r := RunnerFunc(func(ctx context.Context, n *Node, _ *State) (Result, error) {
+		return Result{}, errors.New(huge)
+	})
+	e, cp := newExec(t, def, r)
+	_, err := e.Run(context.Background(), "t1")
+	if err == nil {
+		t.Fatal("every attempt failed, so the run should have")
+	}
+	if limit := 3*observability.MaxErrorBytes + 200; len(err.Error()) > limit {
+		t.Errorf("node failure is %d bytes, over the %d three capped attempts allow", len(err.Error()), limit)
+	}
+	for i := 1; i <= 3; i++ {
+		if !strings.Contains(err.Error(), fmt.Sprintf("attempt %d: xxx", i)) {
+			t.Errorf("node failure does not carry attempt %d's message", i)
+		}
+	}
+	got, lerr := cp.Latest(context.Background(), "t1")
+	if lerr != nil {
+		t.Fatalf("Latest: %v", lerr)
+	}
+	if got.Error != err.Error() {
+		t.Errorf("failed checkpoint holds a %d-byte error, want the %d-byte one Run returned", len(got.Error), len(err.Error()))
+	}
+	var attempts attemptErrors
+	if !errors.As(err, &attempts) || len(attempts) != 3 || len(attempts[0].err.Error()) != len(huge) {
+		t.Errorf("the attempts' own errors were not kept whole")
+	}
+}
 
 // errFirst is a typed error the first attempt fails with, so the test can
 // show errors.As still reaching it behind the attempt that came after.
