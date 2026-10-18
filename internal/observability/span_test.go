@@ -143,8 +143,17 @@ func TestSpanValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "answered ask carrying an outcome",
-			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Outcome: OutcomeRan},
+			name: "approved ask carrying what followed the call",
+			span: Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Outcome: OutcomeFailed, Error: "boom", Duration: time.Second},
+		},
+		{
+			name:    "denied ask carrying an outcome",
+			span:    Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: false, Latency: time.Second}, Outcome: OutcomeRan},
+			wantErr: true,
+		},
+		{
+			name:    "approved human review node carrying an outcome",
+			span:    Span{SessionID: "s1", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Outcome: OutcomeRan},
 			wantErr: true,
 		},
 		{

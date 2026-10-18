@@ -81,6 +81,12 @@ func diffSpan(want, got Span) []string {
 	if got.Error != want.Error {
 		add("Error", want.Error, got.Error)
 	}
+	if got.Entry != want.Entry {
+		add("Entry", want.Entry, got.Entry)
+	}
+	if got.Step != want.Step {
+		add("Step", want.Step, got.Step)
+	}
 	return diffs
 }
 

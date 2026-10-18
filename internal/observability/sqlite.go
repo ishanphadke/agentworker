@@ -56,9 +56,10 @@ func (r *SQLiteRecorder) Close() error { return r.db.Close() }
 // the two shapes identical.
 //
 // error defaults to the empty string, which is what Span.Error holds for
-// no error. node, attempt and duration_ns are nullable instead, so a row
-// written before them reads as "not recorded" rather than as a node named
-// "", an attempt 0 or a call that took no time.
+// no error. node, attempt, duration_ns, entry and step are nullable
+// instead, so a row written before them reads as "not recorded" rather
+// than as a node named "", an attempt 0, a call that took no time, or seq
+// 0. node, attempt, entry and step are written together or not at all.
 var addedColumns = []sqlitestore.Column{
 	{Name: "abandoned", Decl: "INTEGER NOT NULL DEFAULT 0"},
 	{Name: "waited_ns", Decl: "INTEGER"},
@@ -68,6 +69,8 @@ var addedColumns = []sqlitestore.Column{
 	{Name: "node", Decl: "TEXT"},
 	{Name: "attempt", Decl: "INTEGER"},
 	{Name: "duration_ns", Decl: "INTEGER"},
+	{Name: "entry", Decl: "INTEGER"},
+	{Name: "step", Decl: "INTEGER"},
 }
 
 const schemaSQL = `
@@ -89,6 +92,8 @@ CREATE TABLE IF NOT EXISTS tool_spans (
 	node           TEXT,
 	attempt        INTEGER,
 	duration_ns    INTEGER,
+	entry          INTEGER,
+	step           INTEGER,
 	PRIMARY KEY (session_id, seq)
 );
 `
@@ -108,7 +113,7 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 	if stored.Time.IsZero() {
 		stored.Time = nowFunc()
 	}
-	stored.Error = truncateError(stored.Error)
+	stored.Error = TruncateError(stored.Error)
 
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -148,12 +153,12 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 	}
 
 	var node sql.NullString
+	var attempt, entry, step sql.NullInt64
 	if stored.Node != "" {
 		node = sql.NullString{String: stored.Node, Valid: true}
-	}
-	var attempt sql.NullInt64
-	if stored.Attempt != 0 {
 		attempt = sql.NullInt64{Int64: int64(stored.Attempt), Valid: true}
+		entry = sql.NullInt64{Int64: int64(stored.Entry), Valid: true}
+		step = sql.NullInt64{Int64: int64(stored.Step), Valid: true}
 	}
 	// A call that ran has a duration even when it was too quick to
 	// measure, so the column is set on every span with an Outcome, zero
@@ -164,11 +169,11 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 	}
 
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref, error, node, attempt, duration_ns)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO tool_spans (session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref, error, node, attempt, duration_ns, entry, step)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		stored.SessionID, stored.Seq, stored.Time.UnixNano(), stored.Tool, stored.Surface,
 		int(stored.Verdict), rule, askApproved, askLatency, abandoned, waited, string(stored.Outcome), stored.Ref,
-		stored.Error, node, attempt, duration); err != nil {
+		stored.Error, node, attempt, duration, entry, step); err != nil {
 		return Span{}, err
 	}
 
@@ -223,7 +228,7 @@ func (r *SQLiteRecorder) Spans(ctx context.Context, f Filter) ([]Span, error) {
 		args = append(args, f.Until.UnixNano())
 	}
 
-	query := `SELECT session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref, error, node, attempt, duration_ns FROM tool_spans`
+	query := `SELECT session_id, seq, time, tool, surface, verdict, rule, ask_approved, ask_latency_ns, abandoned, waited_ns, outcome, ref, error, node, attempt, duration_ns, entry, step FROM tool_spans`
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -277,9 +282,11 @@ func scanSpan(rows *sql.Rows) (Span, error) {
 		node       sql.NullString
 		attempt    any
 		duration   any
+		entry      any
+		step       any
 	)
 	if err := rows.Scan(&s.SessionID, &s.Seq, &unixNano, &s.Tool, &s.Surface, &verdict, &rule,
-		&askAppr, &askLatency, &abandoned, &waited, &outcome, &s.Ref, &s.Error, &node, &attempt, &duration); err != nil {
+		&askAppr, &askLatency, &abandoned, &waited, &outcome, &s.Ref, &s.Error, &node, &attempt, &duration, &entry, &step); err != nil {
 		return Span{}, err
 	}
 	refuse := func(format string, a ...any) error {
@@ -389,12 +396,20 @@ func scanSpan(rows *sql.Rows) (Span, error) {
 	if err != nil {
 		return Span{}, err
 	}
-	if attemptSet {
-		if n < 1 {
-			return Span{}, refuse("records attempt %d, but attempts count from 1", n)
-		}
-		s.Attempt = int(n)
+	e, entrySet, err := integer("entry", entry)
+	if err != nil {
+		return Span{}, err
 	}
+	st, stepSet, err := integer("step", step)
+	if err != nil {
+		return Span{}, err
+	}
+	// Record writes the four together or not at all, and Validate cannot
+	// see a NULL: an entry or step of 0 is a real seq.
+	if attemptSet != node.Valid || entrySet != node.Valid || stepSet != node.Valid {
+		return Span{}, refuse("has node %v, attempt %v, entry %v, step %v, but they are written together or not at all", node.Valid, attemptSet, entrySet, stepSet)
+	}
+	s.Attempt, s.Entry, s.Step = int(n), int(e), int(st)
 	d, durationSet, err := integer("duration_ns", duration)
 	if err != nil {
 		return Span{}, err

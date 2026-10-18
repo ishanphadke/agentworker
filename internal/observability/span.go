@@ -83,12 +83,19 @@ type Span struct {
 	// cannot recover from. Outcome is what lets the advisor tell a rule
 	// that allows calls that hang from one that allows calls that work.
 	//
-	// It is set exactly on a dispatched allow, which is an Allow that
-	// names its Rule: permissions.Evaluate names the rule on every allow,
-	// so an Allow with a nil Rule is the runner's own system prompt read
-	// (see the type comment), which nothing dispatched. Validate requires
-	// it there and rejects it everywhere else, so a span can no longer
-	// say allow and mean nothing about what followed.
+	// It is set on a dispatched allow, which is an Allow that names its
+	// Rule: permissions.Evaluate names the rule on every allow, so an
+	// Allow with a nil Rule is the runner's own system prompt read (see
+	// the type comment), which nothing dispatched. Validate requires it
+	// there, so a span can no longer say allow and mean nothing about what
+	// followed.
+	//
+	// It may also be set on an Ask a person approved about a tool call,
+	// since the call then ran and could fail like any other. Validate
+	// permits it there without requiring it, because asks recorded before
+	// it was permitted have none, and an answered human review node has
+	// no call to have run. It rejects it everywhere else, a denied ask
+	// included.
 	Outcome Outcome
 
 	// Ask carries the human's resolution of an answered VerdictAsk call:
@@ -136,26 +143,36 @@ type Span struct {
 	// matched against, and is meaningless where nothing was evaluated.
 	Ref string
 
-	// Node and Attempt say where in the run the call was made: the graph
-	// node whose attempt made it, and which attempt at that node, counted
-	// from 1 the way engine.Attempt counts it. Dispatch reads both from
-	// the context the executor hands each attempt, so a call an agent loop
-	// made is attributed to its node without the loop passing anything.
-	// Both are unset on a span recorded outside a node attempt, such as a
-	// call dispatched with no run in front of it. Validate rejects an
-	// Attempt below zero and one with no Node, since an attempt is always
-	// an attempt at some node.
+	// Node, Attempt, Entry and Step say where in the run the call was
+	// made: the graph node whose attempt made it, which attempt at that
+	// node, which entry into the node it belonged to, and which super-step
+	// it ran in. Each is what engine.NodeID, engine.Attempt, engine.Entry
+	// and engine.Step report, stamped from the context the executor hands
+	// each attempt by engine.LocateSpan, so a call an agent loop made is
+	// attributed without the loop passing anything.
+	//
+	// Attempt alone repeats (see engine.Attempt). Within a session, Node,
+	// Entry and Attempt name one failed attempt, which is the lookup a
+	// retry's memory of its previous attempt needs, and Node, Step and
+	// Attempt name one run of any attempt.
+	//
+	// The four are set together or not at all. They are unset on a span
+	// recorded outside a node attempt, such as a call dispatched with no
+	// run in front of it, and Validate rejects any of them set without
+	// Node, an Attempt below 1 beside a Node, and an Entry that is
+	// negative or later than its Step.
 	Node    string
 	Attempt int
+	Entry   int
+	Step    int
 
-	// Duration is how long a dispatched call ran, from the moment its
-	// Handler was started to the moment it returned or was abandoned. It
-	// is meaningful only beside an Outcome, which is the only span that
-	// ran anything, and Validate rejects it elsewhere and rejects it
-	// negative.
+	// Duration is how long a call ran, from the moment its Handler was
+	// started to the moment it returned or was abandoned. It is meaningful
+	// only beside an Outcome, which is the only span that ran anything,
+	// and Validate rejects it elsewhere and rejects it negative.
 	Duration time.Duration
 
-	// Error is the error a dispatched call failed with, on an Outcome of
+	// Error is the error a call failed with, on an Outcome of
 	// OutcomeFailed or OutcomeTimedOut, and Validate rejects it on any
 	// other span. It is what makes "why did this call fail" answerable
 	// from the trace alone.
@@ -179,9 +196,11 @@ const MaxErrorBytes = 2048
 
 const truncatedMark = " [truncated]"
 
-// truncateError cuts msg to MaxErrorBytes, keeping whole runes so a cut
-// never splits a character in two.
-func truncateError(msg string) string {
+// TruncateError cuts msg to MaxErrorBytes, keeping whole runes so a cut
+// never splits a character in two. Record applies it to Span.Error, and
+// internal/engine to each attempt's message in a node failure, which is
+// where Checkpoint.Error comes from: both hold text a server wrote.
+func TruncateError(msg string) string {
 	if len(msg) <= MaxErrorBytes {
 		return msg
 	}
@@ -272,13 +291,16 @@ func (s Span) validate(preOutcome bool) error {
 	}
 	// A dispatched allow names its rule, and the runner's own read is the
 	// only allow that names none (see Span). The first has to say what
-	// followed, and nothing else checked what followed anything.
+	// followed. An approved ask about a tool call ran too and may say,
+	// and nothing else ran anything.
+	dispatched := s.Verdict == permissions.VerdictAllow && s.Rule != nil
+	approved := s.Verdict == permissions.VerdictAsk && s.Ask != nil && s.Ask.Approved && s.Tool != ""
 	switch {
-	case s.Outcome != "" && s.Verdict != permissions.VerdictAllow:
-		return fmt.Errorf("observability: %v span carries an outcome, but only an allowed call has one", s.Verdict)
-	case s.Outcome != "" && s.Rule == nil:
+	case s.Outcome != "" && s.Verdict == permissions.VerdictAllow && s.Rule == nil:
 		return errors.New("observability: allow span with no rule carries an outcome, but nothing was dispatched")
-	case s.Outcome == "" && s.Verdict == permissions.VerdictAllow && s.Rule != nil && !preOutcome:
+	case s.Outcome != "" && !dispatched && !approved:
+		return fmt.Errorf("observability: %v span carries an outcome, but only an allowed or approved call ran", s.Verdict)
+	case s.Outcome == "" && dispatched && !preOutcome:
 		return errors.New("observability: allowed call records no outcome")
 	}
 	if s.Ref != "" && (s.Verdict != permissions.VerdictAllow || s.Rule != nil) {
@@ -332,10 +354,12 @@ func (s Span) validate(preOutcome bool) error {
 		return fmt.Errorf("observability: %v span with outcome %q carries an error, but only a failed or timed-out call has one", s.Verdict, s.Outcome)
 	}
 	switch {
-	case s.Attempt < 0:
+	case s.Node == "" && (s.Attempt != 0 || s.Entry != 0 || s.Step != 0):
+		return fmt.Errorf("observability: span records attempt %d, entry %d, step %d at no node", s.Attempt, s.Entry, s.Step)
+	case s.Node != "" && s.Attempt < 1:
 		return fmt.Errorf("observability: span records attempt %d, but attempts count from 1", s.Attempt)
-	case s.Attempt != 0 && s.Node == "":
-		return fmt.Errorf("observability: span records attempt %d at no node", s.Attempt)
+	case s.Node != "" && (s.Entry < 0 || s.Step < s.Entry):
+		return fmt.Errorf("observability: span records entry %d and step %d, but an entry begins at or before the steps in it", s.Entry, s.Step)
 	}
 	return nil
 }

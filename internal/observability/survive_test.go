@@ -2,6 +2,7 @@ package observability
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -105,7 +106,7 @@ func TestSQLiteRecorderReadsADatabaseWrittenByV010(t *testing.T) {
 	}
 
 	stored, err := r.Record(ctx, Span{SessionID: "trial", Tool: "write_file", Surface: "x", Verdict: permissions.VerdictAllow, Rule: allow,
-		Outcome: OutcomeFailed, Error: "boom", Node: "design", Attempt: 2, Duration: time.Second})
+		Outcome: OutcomeFailed, Error: "boom", Node: "design", Attempt: 2, Entry: 3, Step: 5, Duration: time.Second})
 	if err != nil {
 		t.Fatalf("Record into a migrated v0.1.0 database: %v", err)
 	}
@@ -125,12 +126,14 @@ func TestSQLiteRecorderRoundTripsWhereACallFailed(t *testing.T) {
 	ctx := context.Background()
 	rule := &permissions.Rule{Tool: "write_file", Pattern: "*"}
 	cases := []Span{
-		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAllow, Rule: rule, Outcome: OutcomeFailed, Error: "Retry with an explicit mode", Node: "design", Attempt: 1, Duration: 1500 * time.Millisecond},
-		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAllow, Rule: rule, Outcome: OutcomeTimedOut, Error: "timed out after 30s", Node: "design", Attempt: 2, Duration: 30 * time.Second},
-		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAllow, Rule: rule, Outcome: OutcomeRan, Node: "design", Attempt: 3},
+		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAllow, Rule: rule, Outcome: OutcomeFailed, Error: "Retry with an explicit mode", Node: "design", Attempt: 1, Entry: 0, Step: 0, Duration: 1500 * time.Millisecond},
+		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAllow, Rule: rule, Outcome: OutcomeTimedOut, Error: "timed out after 30s", Node: "design", Attempt: 2, Entry: 0, Step: 4, Duration: 30 * time.Second},
+		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAllow, Rule: rule, Outcome: OutcomeRan, Node: "design", Attempt: 3, Entry: 7, Step: 9},
 		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAllow, Rule: rule, Outcome: OutcomeFailed},
-		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictDeny, Rule: rule, Node: "review", Attempt: 1},
-		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Node: "review"},
+		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictDeny, Rule: rule, Node: "review", Attempt: 1, Entry: 2, Step: 2},
+		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Node: "review", Attempt: 1, Entry: 2, Step: 3},
+		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Outcome: OutcomeFailed, Error: "disk full", Duration: time.Millisecond},
+		{Tool: "write_file", Surface: "a", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Outcome: OutcomeRan, Duration: 0},
 	}
 	for i := range cases {
 		cases[i].SessionID = "s"
@@ -206,6 +209,17 @@ func TestSpanValidateRefusesWhatTheReaderRefuses(t *testing.T) {
 		{"error on a deny", func(s *Span) { s.Verdict, s.Outcome, s.Error = permissions.VerdictDeny, "", "boom" }},
 		{"negative attempt", func(s *Span) { s.Node, s.Attempt = "n", -1 }},
 		{"attempt at no node", func(s *Span) { s.Attempt = 1 }},
+		{"entry at no node", func(s *Span) { s.Entry = 1 }},
+		{"step at no node", func(s *Span) { s.Step = 1 }},
+		{"node with no attempt", func(s *Span) { s.Node = "n" }},
+		{"negative entry", func(s *Span) { s.Node, s.Attempt, s.Entry, s.Step = "n", 1, -1, 0 }},
+		{"entry after its step", func(s *Span) { s.Node, s.Attempt, s.Entry, s.Step = "n", 1, 5, 4 }},
+		{"outcome on a denied ask", func(s *Span) {
+			s.Verdict, s.Rule, s.Ask, s.Outcome = permissions.VerdictAsk, nil, &AskOutcome{Approved: false, Latency: time.Second}, OutcomeRan
+		}},
+		{"outcome on an approved human review node", func(s *Span) {
+			s.Verdict, s.Rule, s.Tool, s.Surface, s.Ask, s.Outcome = permissions.VerdictAsk, nil, "", "", &AskOutcome{Approved: true, Latency: time.Second}, OutcomeRan
+		}},
 		{"negative duration", func(s *Span) { s.Duration = -time.Second }},
 		{"duration where nothing ran", func(s *Span) { s.Verdict, s.Outcome, s.Duration = permissions.VerdictDeny, "", time.Second }},
 	}
@@ -226,7 +240,7 @@ func TestSpanValidateRefusesWhatTheReaderRefuses(t *testing.T) {
 		t.Fatalf("the base span is meant to be valid: %v", err)
 	}
 	withAll := ok
-	withAll.Error, withAll.Node, withAll.Attempt, withAll.Duration = "boom", "n", 1, time.Second
+	withAll.Error, withAll.Node, withAll.Attempt, withAll.Entry, withAll.Step, withAll.Duration = "boom", "n", 1, 3, 4, time.Second
 	if err := withAll.Validate(); err != nil {
 		t.Errorf("Validate refused a failed call carrying every new field: %v", err)
 	}
@@ -267,9 +281,16 @@ func TestSQLiteRecorderSpansRefusesEveryShapeRecordWouldRefuse(t *testing.T) {
 		{"error on a call that ran", `UPDATE tool_spans SET error = 'boom' WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
 		{"error on a deny", `UPDATE tool_spans SET error = 'boom' WHERE session_id = 'a' AND seq = 2`, "a seq 2"},
 		{"error longer than Record stores", fmt.Sprintf(`UPDATE tool_spans SET outcome = 'failed', error = '%s' WHERE session_id = 'a' AND seq = 0`, strings.Repeat("x", MaxErrorBytes+1)), "a seq 0"},
-		{"attempt 0", `UPDATE tool_spans SET node = 'n', attempt = 0 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
-		{"negative attempt", `UPDATE tool_spans SET node = 'n', attempt = -3 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
+		{"attempt 0", `UPDATE tool_spans SET node = 'n', attempt = 0, entry = 0, step = 0 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
+		{"negative attempt", `UPDATE tool_spans SET node = 'n', attempt = -3, entry = 0, step = 0 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
 		{"attempt at no node", `UPDATE tool_spans SET attempt = 1 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
+		{"entry and step at no node", `UPDATE tool_spans SET entry = 0, step = 0 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
+		{"node with no entry", `UPDATE tool_spans SET node = 'n', attempt = 1, step = 0 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
+		{"node with no step", `UPDATE tool_spans SET node = 'n', attempt = 1, entry = 0 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
+		{"entry after its step", `UPDATE tool_spans SET node = 'n', attempt = 1, entry = 5, step = 4 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
+		{"a TEXT entry", `UPDATE tool_spans SET node = 'n', attempt = 1, entry = 'first', step = 4 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
+		{"outcome on a denied ask", `UPDATE tool_spans SET ask_approved = 0, outcome = 'ran', duration_ns = 0 WHERE session_id = 'a' AND seq = 1`, "a seq 1"},
+		{"outcome on an approved human review node", `UPDATE tool_spans SET tool = '', surface = '', outcome = 'ran', duration_ns = 0 WHERE session_id = 'a' AND seq = 1`, "a seq 1"},
 		{"an empty node", `UPDATE tool_spans SET node = '' WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
 		{"negative duration", `UPDATE tool_spans SET duration_ns = -1 WHERE session_id = 'a' AND seq = 0`, "a seq 0"},
 		{"duration where nothing ran", `UPDATE tool_spans SET duration_ns = 5 WHERE session_id = 'a' AND seq = 2`, "a seq 2"},
@@ -358,5 +379,47 @@ func TestSQLiteRecorderSpansFiltersMatchExactly(t *testing.T) {
 				t.Errorf("Spans(%+v) = %q, want %q", c.filter, keys(got), c.want)
 			}
 		})
+	}
+}
+
+// duration_ns is written on every span with an Outcome, a measured zero
+// included, and on no other, which is what lets the reader tell an instant
+// call from a span where nothing ran. Read as a column, since Span.Duration
+// is zero in both cases.
+func TestSQLiteRecorderWritesDurationExactlyBesideAnOutcome(t *testing.T) {
+	r := openTestRecorder(t)
+	ctx := context.Background()
+	rule := &permissions.Rule{Tool: "t"}
+	for _, s := range []Span{
+		{SessionID: "s", Tool: "t", Verdict: permissions.VerdictAllow, Rule: rule, Outcome: OutcomeRan},
+		{SessionID: "s", Tool: "t", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}, Outcome: OutcomeRan},
+		{SessionID: "s", Tool: "t", Verdict: permissions.VerdictDeny, Rule: rule},
+		{SessionID: "s", Tool: "t", Verdict: permissions.VerdictAsk, Ask: &AskOutcome{Approved: true, Latency: time.Second}},
+	} {
+		if _, err := r.Record(ctx, s); err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+	}
+	rows, err := r.db.Query(`SELECT seq, duration_ns FROM tool_spans WHERE session_id = 's' ORDER BY seq`)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+	want := []string{"0:0", "1:0", "2:NULL", "3:NULL"}
+	var got []string
+	for rows.Next() {
+		var seq int
+		var d sql.NullInt64
+		if err := rows.Scan(&seq, &d); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		v := "NULL"
+		if d.Valid {
+			v = fmt.Sprint(d.Int64)
+		}
+		got = append(got, fmt.Sprintf("%d:%s", seq, v))
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("duration_ns by seq = %v, want %v", got, want)
 	}
 }
