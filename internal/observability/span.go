@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ishanphadke/agentworker/internal/permissions"
+	"github.com/ishanphadke/agentworker/internal/textlimit"
 )
 
 // Span is one record of a permission verdict. Dispatch in internal/tools
@@ -148,8 +148,9 @@ type Span struct {
 	// node, which entry into the node it belonged to, and which super-step
 	// it ran in. Each is what engine.NodeID, engine.Attempt, engine.Entry
 	// and engine.Step report, stamped from the context the executor hands
-	// each attempt by engine.LocateSpan, so a call an agent loop made is
-	// attributed without the loop passing anything.
+	// each attempt, placed on the span by At with engine.Where's values, so
+	// a call an agent loop made is attributed without the loop passing
+	// anything.
 	//
 	// Attempt alone repeats (see engine.Attempt). Within a session, Node,
 	// Entry and Attempt name one failed attempt, which is the lookup a
@@ -187,28 +188,21 @@ type Span struct {
 }
 
 // MaxErrorBytes bounds Span.Error as Record stores it, marker included.
-// Two kilobytes holds the whole of every error the dispatcher produces
-// itself and the useful head of a server's, which is where a message that
-// says what to do differently puts it. A longer one is cut at a rune
-// boundary and ends in truncatedMark, so a reader can tell a cut message
-// from a short one.
-const MaxErrorBytes = 2048
+// It is textlimit.MaxBytes, the one limit internal/engine also cuts each
+// attempt's message in a node failure to, so the error a span carries and
+// the one a failed checkpoint carries are cut alike.
+const MaxErrorBytes = textlimit.MaxBytes
 
-const truncatedMark = " [truncated]"
-
-// TruncateError cuts msg to MaxErrorBytes, keeping whole runes so a cut
-// never splits a character in two. Record applies it to Span.Error, and
-// internal/engine to each attempt's message in a node failure, which is
-// where Checkpoint.Error comes from: both hold text a server wrote.
-func TruncateError(msg string) string {
-	if len(msg) <= MaxErrorBytes {
-		return msg
-	}
-	cut := MaxErrorBytes - len(truncatedMark)
-	for cut > 0 && !utf8.RuneStart(msg[cut]) {
-		cut--
-	}
-	return msg[:cut] + truncatedMark
+// At returns s placed at an attempt: the node, the attempt at it, the
+// entry into it and the super-step, as the fields of the same names
+// document. It is the one stamping rule every producer of a span inside a
+// node attempt uses, with engine.Where supplying the four values, so a
+// producer cannot stamp a node and forget the entry. Called with a node of
+// "" and zeros, which is what engine.Where reports outside an attempt, it
+// leaves s unplaced, which Validate requires of a span with no node.
+func (s Span) At(node string, attempt, entry, step int) Span {
+	s.Node, s.Attempt, s.Entry, s.Step = node, attempt, entry, step
+	return s
 }
 
 // Outcome is what followed an allowed tool call. The empty value is no

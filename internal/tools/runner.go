@@ -554,8 +554,8 @@ func (tr *ToolRunner) execute(ctx context.Context, tool Tool, surface string, ar
 	return o.writes, nil
 }
 
-// record traces span, attributed by engine.LocateSpan to the node attempt
-// ctx belongs to. Every span this package records passes through here, so
+// record traces span, placed at the node attempt ctx belongs to by
+// observability.Span.At with engine.Where's values. Every span this package records passes through here, so
 // a call an agent loop dispatched is located the same way one a tool node
 // made is, with nothing passed down but the context the executor built.
 // executeTraced is execute, also reporting what followed in the shape a
@@ -581,7 +581,7 @@ func (tr *ToolRunner) executeTraced(ctx context.Context, tool Tool, surface stri
 }
 
 func (tr *ToolRunner) record(ctx context.Context, span observability.Span) error {
-	_, err := tr.Recorder.Record(ctx, engine.LocateSpan(ctx, span))
+	_, err := tr.Recorder.Record(ctx, span.At(engine.Where(ctx)))
 	return err
 }
 

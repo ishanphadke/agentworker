@@ -11,6 +11,7 @@ import (
 
 	"github.com/ishanphadke/agentworker/internal/permissions"
 	"github.com/ishanphadke/agentworker/internal/sqlitestore"
+	"github.com/ishanphadke/agentworker/internal/textlimit"
 )
 
 // v010Schema is tool_spans exactly as v0.1.0 shipped it, before error,
@@ -173,7 +174,7 @@ func TestSQLiteRecorderTruncatesALongError(t *testing.T) {
 	if len(stored.Error) < MaxErrorBytes-utf8.UTFMax {
 		t.Errorf("stored error is %d bytes, cut further than a rune boundary needs", len(stored.Error))
 	}
-	if !utf8.ValidString(stored.Error) || !strings.HasSuffix(stored.Error, truncatedMark) || !strings.HasPrefix(long, strings.TrimSuffix(stored.Error, truncatedMark)) {
+	if !utf8.ValidString(stored.Error) || !strings.HasSuffix(stored.Error, textlimit.Marker) || !strings.HasPrefix(long, strings.TrimSuffix(stored.Error, textlimit.Marker)) {
 		t.Errorf("stored error %q is not a valid, marked prefix of the original", stored.Error)
 	}
 	got, err := r.Spans(ctx, Filter{})

@@ -167,7 +167,7 @@ type Checkpoint struct {
 	// that checkpoint, kept because the caller that printed it may be long
 	// gone by the time someone opens the thread to ask why it stopped.
 	// A node failure lists every attempt's message, each cut to
-	// observability.MaxErrorBytes, so the field is bounded by the retry
+	// textlimit.MaxBytes, so the field is bounded by the retry
 	// budget rather than by what a server chose to send. It is untrusted
 	// text all the same, and anything handing it to a model has to treat
 	// it that way.

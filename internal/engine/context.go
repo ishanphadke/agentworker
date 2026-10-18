@@ -1,10 +1,6 @@
 package engine
 
-import (
-	"context"
-
-	"github.com/ishanphadke/agentworker/internal/observability"
-)
+import "context"
 
 type ctxKey int
 
@@ -127,24 +123,22 @@ func withAttempt(ctx context.Context, node string, attempt int) context.Context 
 	return context.WithValue(ctx, ctxKeyAttempt, attempt)
 }
 
-// LocateSpan returns span stamped with where in the run ctx says it was
-// recorded: Node, Attempt, Entry and Step, from NodeID, Attempt, Entry and
-// Step. Outside a node attempt ctx carries none of them and span comes back
-// unchanged, which is the "set together or not at all" observability.Span
-// requires.
+// Where returns all four of NodeID, Attempt, Entry and Step at once, in
+// the order observability.Span.At takes them, so a producer recording a
+// span from inside a Runner places it in one line,
+// span.At(engine.Where(ctx)), and every producer places spans by one rule.
+// Outside a node attempt it returns "" and zeros, which At leaves as an
+// unplaced span.
 //
-// Every producer that records a span from inside a Runner calls this
-// rather than reading the accessors itself, so no producer can stamp a
-// node and forget the entry, and a span recorded inside a node attempt is
-// attributed the same way whichever package recorded it.
-func LocateSpan(ctx context.Context, span observability.Span) observability.Span {
+// It returns plain values rather than a span because the engine depends
+// on no package that defines one (see README.md).
+func Where(ctx context.Context) (node string, attempt, entry, step int) {
 	node, ok := NodeID(ctx)
 	if !ok {
-		return span
+		return "", 0, 0, 0
 	}
-	span.Node = node
-	span.Attempt, _ = Attempt(ctx)
-	span.Entry, _ = Entry(ctx)
-	span.Step, _ = Step(ctx)
-	return span
+	attempt, _ = Attempt(ctx)
+	entry, _ = Entry(ctx)
+	step, _ = Step(ctx)
+	return node, attempt, entry, step
 }

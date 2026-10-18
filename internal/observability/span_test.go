@@ -222,3 +222,22 @@ func TestSpanCarriesDecisionDirectly(t *testing.T) {
 		t.Errorf("span.Rule = %v, want the matching rule", span.Rule)
 	}
 }
+
+// At places a span at an attempt and nothing else, and with the "" and
+// zeros engine.Where reports outside an attempt it leaves the span
+// unplaced and valid.
+func TestSpanAtPlacesTheSpan(t *testing.T) {
+	base := Span{SessionID: "s1", Tool: "shell", Verdict: permissions.VerdictDeny}
+	got := base.At("work", 2, 3, 5)
+	want := base
+	want.Node, want.Attempt, want.Entry, want.Step = "work", 2, 3, 5
+	if got != want {
+		t.Errorf("At = %+v, want %+v", got, want)
+	}
+	if err := got.Validate(); err != nil {
+		t.Errorf("placed span does not validate: %v", err)
+	}
+	if unplaced := base.At("", 0, 0, 0); unplaced != base || unplaced.Validate() != nil {
+		t.Errorf("At with no node = %+v, want the span unchanged and valid", unplaced)
+	}
+}

@@ -527,12 +527,12 @@ func (r *Runner) systemPrompt(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("reading the app-wide system prompt: %w", err)
 	}
 	threadID, _ := engine.ThreadID(ctx)
-	if _, err := r.Recorder.Record(ctx, engine.LocateSpan(ctx, observability.Span{
+	if _, err := r.Recorder.Record(ctx, observability.Span{
 		SessionID: threadID,
 		Tool:      spanToolSystemPrompt,
 		Verdict:   permissions.VerdictAllow,
 		Ref:       ref,
-	})); err != nil {
+	}.At(engine.Where(ctx))); err != nil {
 		return "", fmt.Errorf("recording the system prompt read: %w", err)
 	}
 	return prompt, nil

@@ -5,9 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
-
-	"github.com/ishanphadke/agentworker/internal/observability"
-	"github.com/ishanphadke/agentworker/internal/permissions"
 )
 
 // seen is what one Runner call found on its context.
@@ -183,7 +180,7 @@ edges:
 }
 
 // Outside a node attempt none is set, so a Runner or a dispatcher can tell
-// "no node" from a node named "", and LocateSpan leaves a span unplaced.
+// "no node" from a node named "", and Where reports "" and zeros.
 func TestNodeIDAndAttemptAreUnsetOutsideAnAttempt(t *testing.T) {
 	ctx := WithThreadID(context.Background(), "t1")
 	if id, ok := NodeID(ctx); ok {
@@ -198,21 +195,15 @@ func TestNodeIDAndAttemptAreUnsetOutsideAnAttempt(t *testing.T) {
 	if n, ok := Step(ctx); ok {
 		t.Errorf("Step = %d, true on a context no attempt built", n)
 	}
-	span := observability.Span{SessionID: "t1", Tool: "x", Verdict: permissions.VerdictDeny}
-	if got := LocateSpan(ctx, span); got != span {
-		t.Errorf("LocateSpan outside an attempt = %+v, want the span unchanged", got)
+	if node, attempt, entry, step := Where(ctx); node != "" || attempt != 0 || entry != 0 || step != 0 {
+		t.Errorf("Where outside an attempt = %q, %d, %d, %d, want nothing", node, attempt, entry, step)
 	}
 }
 
-// Inside an attempt LocateSpan stamps all four, and the span it returns is
-// one Validate accepts.
-func TestLocateSpanStampsEveryField(t *testing.T) {
+// Inside an attempt Where reports all four, in At's order.
+func TestWhereReportsEveryField(t *testing.T) {
 	ctx := withAttempt(withEntry(WithThreadID(context.Background(), "t1"), 3, 5), "work", 2)
-	got := LocateSpan(ctx, observability.Span{SessionID: "t1", Tool: "x", Verdict: permissions.VerdictDeny})
-	if got.Node != "work" || got.Attempt != 2 || got.Entry != 3 || got.Step != 5 {
-		t.Errorf("LocateSpan = node %q attempt %d entry %d step %d, want work, 2, 3, 5", got.Node, got.Attempt, got.Entry, got.Step)
-	}
-	if err := got.Validate(); err != nil {
-		t.Errorf("located span does not validate: %v", err)
+	if node, attempt, entry, step := Where(ctx); node != "work" || attempt != 2 || entry != 3 || step != 5 {
+		t.Errorf("Where = %q, %d, %d, %d, want work, 2, 3, 5", node, attempt, entry, step)
 	}
 }

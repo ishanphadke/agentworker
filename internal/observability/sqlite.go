@@ -9,6 +9,7 @@ import (
 
 	"github.com/ishanphadke/agentworker/internal/permissions"
 	"github.com/ishanphadke/agentworker/internal/sqlitestore"
+	"github.com/ishanphadke/agentworker/internal/textlimit"
 )
 
 // SQLiteRecorder stores spans in one SQLite file, the local-first default
@@ -113,7 +114,7 @@ func (r *SQLiteRecorder) Record(ctx context.Context, span Span) (Span, error) {
 	if stored.Time.IsZero() {
 		stored.Time = nowFunc()
 	}
-	stored.Error = TruncateError(stored.Error)
+	stored.Error = textlimit.Truncate(stored.Error)
 
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -4,7 +4,7 @@ import "testing"
 
 // The system prompt read happens inside a model node's attempt, and its
 // span says so the way a dispatched tool call's does: node, attempt,
-// entry and step, stamped by engine.LocateSpan. runModelGraph seeds the
+// entry and step, placed by Span.At with engine.Where's values. runModelGraph seeds the
 // thread with Start, so the seed is seq 0 and the node's one step, and so
 // its entry, writes seq 1.
 func TestSystemPromptSpanNamesTheNodeAttemptItWasReadIn(t *testing.T) {

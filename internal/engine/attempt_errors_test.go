@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/textlimit"
 )
 
 // Each attempt's message is cut to the limit a span's error is held to, so
@@ -34,7 +34,7 @@ nodes:
 	if err == nil {
 		t.Fatal("every attempt failed, so the run should have")
 	}
-	if limit := 3*observability.MaxErrorBytes + 200; len(err.Error()) > limit {
+	if limit := 3*textlimit.MaxBytes + 200; len(err.Error()) > limit {
 		t.Errorf("node failure is %d bytes, over the %d three capped attempts allow", len(err.Error()), limit)
 	}
 	for i := 1; i <= 3; i++ {

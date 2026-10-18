@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ishanphadke/agentworker/internal/observability"
+	"github.com/ishanphadke/agentworker/internal/textlimit"
 )
 
 // DefaultMaxSteps bounds how many super-steps one run may take. A cycle
@@ -563,8 +563,8 @@ type attemptError struct {
 // consequence of retrying on top of what the first left behind, so
 // reporting only the last can hide the one worth reading.
 //
-// Each attempt's message is cut to observability.MaxErrorBytes, the limit
-// a span's error is held to. It is usually text a server wrote, it is what
+// Each attempt's message is cut by textlimit.Truncate, the limit a span's
+// error is held to. It is usually text a server wrote, it is what
 // Checkpoint.Error stores, and five attempts each failing with a 100 KB
 // message would otherwise store half a megabyte on one checkpoint. The
 // errors themselves are kept whole.
@@ -576,7 +576,7 @@ type attemptErrors []attemptError
 func (a attemptErrors) Error() string {
 	parts := make([]string, len(a))
 	for i, f := range a {
-		parts[i] = fmt.Sprintf("attempt %d: %s", f.attempt, observability.TruncateError(f.err.Error()))
+		parts[i] = fmt.Sprintf("attempt %d: %s", f.attempt, textlimit.Truncate(f.err.Error()))
 	}
 	return strings.Join(parts, "; ")
 }
