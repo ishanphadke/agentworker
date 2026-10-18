@@ -2,6 +2,59 @@
 
 An open-source agentic framework for local enthusiasts running their own intelligent workers. Local-first: one Go binary, one SQLite file, your own models via Ollama or any OpenAI-compatible endpoint.
 
+## Install
+
+Every `vX.Y.Z` tag publishes a GitHub release with one archive per platform and a SHA-256 checksums file:
+
+```
+agentworker_<version>_darwin_arm64.tar.gz    macOS, Apple silicon
+agentworker_<version>_darwin_amd64.tar.gz    macOS, Intel
+agentworker_<version>_linux_amd64.tar.gz     Linux, x86-64
+agentworker_<version>_linux_arm64.tar.gz     Linux, ARM64
+agentworker_<version>_checksums.txt
+```
+
+`<version>` is the tag, leading `v` included. The macOS binaries need macOS 12 Monterey or later, the oldest release Go 1.26 supports. The Linux binaries are statically linked against musl, so they run on any distribution with no libc requirement.
+
+The repository is private, so its release assets are only downloadable by an authenticated GitHub user with access to it. A plain `curl` of the asset URL will not work. Use the GitHub CLI, signed in with `gh auth login`:
+
+```bash
+VERSION=v0.2.0    # the release you want
+PLATFORM=darwin_arm64    # or darwin_amd64, linux_amd64, linux_arm64
+
+gh release download "$VERSION" --repo ishanphadke/agentworker \
+  --pattern "agentworker_${VERSION}_${PLATFORM}.tar.gz" \
+  --pattern "agentworker_${VERSION}_checksums.txt"
+```
+
+Verify the archive against the checksums file. `--ignore-missing` skips the platforms you did not download.
+
+```bash
+# macOS
+shasum -a 256 --check --ignore-missing "agentworker_${VERSION}_checksums.txt"
+
+# Linux
+sha256sum --check --ignore-missing "agentworker_${VERSION}_checksums.txt"
+```
+
+Each should print `OK` for your archive. Then extract the binary and put it on your `PATH`:
+
+```bash
+tar -xzf "agentworker_${VERSION}_${PLATFORM}.tar.gz"
+sudo install -m 755 agentworker /usr/local/bin/agentworker
+agentworker --help
+```
+
+To install without `sudo`, copy it to a directory you own that is already on your `PATH`, such as `~/.local/bin`.
+
+On macOS, the binary is not signed or notarized. As a consequence, if the archive reached your Mac through a browser or another app that marks downloads as quarantined, Gatekeeper refuses to run it. Remove the quarantine attribute from the extracted binary before running it:
+
+```bash
+xattr -d com.apple.quarantine ./agentworker
+```
+
+If `xattr` answers `No such xattr`, the binary was never quarantined and there is nothing to remove.
+
 ## Layout
 
 ```
