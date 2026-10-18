@@ -339,3 +339,25 @@ func TestSQLiteMigratesAStoreWrittenBeforeFailures(t *testing.T) {
 		t.Errorf("after migrating, List carries failures %+v, want %+v", listed[0].Failures, want)
 	}
 }
+
+// A run that fails outright keeps the step's records on its failed
+// checkpoint, the way it keeps the step's count, so the checkpoint says
+// which attempt failed last and with what.
+func TestAFailedCheckpointCarriesTheFailureRecord(t *testing.T) {
+	const def = `
+version: v1
+name: fails
+entry: work
+nodes:
+  work: { kind: tool, tool: web_fetch, retry: { per_entry: 2 } }
+`
+	r := newPriorRunner(map[string]int{"work": 5}, nil)
+	e, _ := newExec(t, def, r)
+	final, err := e.Run(context.Background(), "t1")
+	if err == nil || final.Status != StatusFailed {
+		t.Fatalf("Run ended %v, %v, want a failed run", final, err)
+	}
+	if got, want := final.Failures["work"], (Failure{Attempt: 2, Entry: 0, Error: "work failure 2"}); got != want {
+		t.Errorf("the failed checkpoint records %+v, want %+v", got, want)
+	}
+}
