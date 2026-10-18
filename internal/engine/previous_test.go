@@ -40,10 +40,7 @@ func (r *priorRunner) Run(ctx context.Context, n *Node, _ *State) (Result, error
 	attempt, _ := Attempt(ctx)
 	p := prior{node: n.ID, attempt: attempt}
 	if prev, ok := PreviousAttempt(ctx); ok {
-		p.ok, p.prev, p.entry = true, prev.Attempt, prev.Entry
-		if prev.Err != nil {
-			p.err = prev.Err.Error()
-		}
+		p.ok, p.prev, p.entry, p.err = true, prev.Attempt, prev.Entry, prev.Error
 	}
 	r.seen = append(r.seen, p)
 	r.calls[n.ID]++
@@ -64,11 +61,10 @@ func newPriorRunner(fail map[string]int, routes map[string][]string) *priorRunne
 	return &priorRunner{fail: fail, routes: routes, calls: map[string]int{}}
 }
 
-// A retry inside an entry is told the attempt before it and its error. A
-// retry in a later entry, through the error route, is told which failed
-// attempt it follows and in which entry, and not the error, which the
-// executor no longer holds. A first attempt, and a node that never failed,
-// are told nothing.
+// A retry inside an entry and a retry in a later entry, through the error
+// route, are both told which failed attempt they follow, in which entry,
+// and its error. A first attempt, and a node that never failed, are told
+// nothing.
 func TestPreviousAttemptInsideAndAcrossEntries(t *testing.T) {
 	const def = `
 version: v1
@@ -97,7 +93,7 @@ edges:
 	want := []prior{
 		{node: "work", attempt: 1},
 		{node: "work", attempt: 2, ok: true, prev: 1, entry: 1, err: "work failure 1"},
-		{node: "work", attempt: 3, ok: true, prev: 2, entry: 1},
+		{node: "work", attempt: 3, ok: true, prev: 2, entry: 1, err: "work failure 2"},
 		{node: "work", attempt: 4, ok: true, prev: 3, entry: 2, err: "work failure 3"},
 		{node: "after", attempt: 1},
 	}
@@ -155,7 +151,7 @@ edges:
 		t.Fatalf("Run after approve: %v", err)
 	}
 	want := []prior{
-		{node: "work", attempt: 2, ok: true, prev: 1, entry: 1},
+		{node: "work", attempt: 2, ok: true, prev: 1, entry: 1, err: "work failure 1"},
 		{node: "after", attempt: 1},
 	}
 	if !reflect.DeepEqual(second.seen, want) {
@@ -204,7 +200,7 @@ edges:
 	}
 	want := []prior{
 		{node: "work", attempt: 1},
-		{node: "work", attempt: 2, ok: true, prev: 1, entry: 1},
+		{node: "work", attempt: 2, ok: true, prev: 1, entry: 1, err: "work failure 1"},
 		{node: "check", attempt: 1},
 		{node: "work", attempt: 2},
 		{node: "check", attempt: 1},
@@ -265,10 +261,10 @@ edges:
 	}
 }
 
-// A history the walk cannot read back through reports no failure rather
-// than guessing at one: here the checkpoint the failing step ran from has
-// been pruned.
-func TestPreviousAttemptReportsNothingItCannotPlace(t *testing.T) {
+// The record travels on the checkpoints, so nothing earlier in the
+// history needs to survive for a retry to be told what failed: here the
+// checkpoint the failing step ran from has been pruned.
+func TestPreviousAttemptSurvivesAPrunedHistory(t *testing.T) {
 	const def = `
 version: v1
 name: previous-pruned
@@ -318,8 +314,9 @@ edges:
 	if _, err := e.Run(ctx, "t1"); err != nil {
 		t.Fatalf("Run after approve: %v", err)
 	}
-	if got := r.seen[1]; got.node != "work" || got.ok {
-		t.Errorf("work's retry over a pruned history saw %v, want no previous attempt", got)
+	want := prior{node: "work", attempt: 2, ok: true, prev: 1, entry: 1, err: "work failure 1"}
+	if got := r.seen[1]; got != want {
+		t.Errorf("work's retry over a pruned history saw %v, want %v", got, want)
 	}
 }
 
@@ -334,10 +331,7 @@ func (r *priorScript) Run(ctx context.Context, n *Node, _ *State) (Result, error
 	attempt, _ := Attempt(ctx)
 	p := prior{node: n.ID, attempt: attempt}
 	if prev, ok := PreviousAttempt(ctx); ok {
-		p.ok, p.prev, p.entry = true, prev.Attempt, prev.Entry
-		if prev.Err != nil {
-			p.err = prev.Err.Error()
-		}
+		p.ok, p.prev, p.entry, p.err = true, prev.Attempt, prev.Entry, prev.Error
 	}
 	r.seen = append(r.seen, p)
 	next := r.script[n.ID][0]
@@ -378,7 +372,7 @@ edges:
 	want := []prior{
 		{node: "work", attempt: 1},
 		{node: "work", attempt: 1},
-		{node: "work", attempt: 2, ok: true, prev: 1, entry: 1},
+		{node: "work", attempt: 2, ok: true, prev: 1, entry: 1, err: "failed while continuing"},
 	}
 	if !reflect.DeepEqual(r.seen, want) {
 		t.Errorf("attempts saw\n  %v\nwant\n  %v", r.seen, want)

@@ -128,30 +128,24 @@ func Step(ctx context.Context) (int, bool) {
 // thread and a Runner can look up what it did, such as the spans its tool
 // calls left (see Attempt for the duplicates a crash can leave).
 //
-// Err is the error it failed with, and is set only when the executor
-// still holds it, which is for a retry inside the same entry and the same
-// step. Nothing persists an attempt's error past the step it failed in
-// unless the run fails outright, so a retry that follows its failure
-// through the error route, a park or a new process gets a nil Err. The
-// text is often a server's and is untrusted.
+// Error is the error it failed with, cut by textlimit.Truncate. It is
+// often a server's text and is untrusted.
 type Previous struct {
 	Attempt int
 	Entry   int
-	Err     error
+	Error   string
 }
 
 // PreviousAttempt returns the failed attempt the current attempt follows,
 // and false for an attempt that follows no failure: a node's first
-// attempt, or one whose node has run without failing since its last
-// failure, since the attempt before it then succeeded.
+// attempt, or one whose node's last attempt succeeded.
 //
-// The executor sets it alongside NodeID. Inside an entry it is the attempt
-// just before. Across entries it is found from the thread's checkpoints:
-// the step that counted the node's latest failure. A thread whose history
-// cannot place that failure, because its checkpoints were pruned or it was
-// forked from another thread, reports false. So does one that crosses a
-// rewind from a branch where the node ran again, which errs towards
-// reporting no failure rather than the wrong one.
+// The executor sets it alongside NodeID, from the node's record in
+// Checkpoint.Failures, which travels with every checkpoint. So a retry
+// inside an entry, one through the error route, and one in a process that
+// resumed the thread after a park or a restart are all told the same
+// thing. A thread whose checkpoints predate the record, and a fork, which
+// starts without one, report false.
 func PreviousAttempt(ctx context.Context) (Previous, bool) {
 	p, ok := ctx.Value(ctxKeyPrevious).(Previous)
 	return p, ok

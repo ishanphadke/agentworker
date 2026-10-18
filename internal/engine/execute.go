@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -323,6 +322,7 @@ func (e *Executor) seed(threadID string, initial Writes) (*Checkpoint, error) {
 // computed.
 func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string]string) (_ *Checkpoint, _ map[string]string, stepErr error) {
 	attempts := cloneAttempts(cur.Attempts)
+	failures := cloneFailures(cur.Failures)
 	step := writesAt(cur)
 	entries := make(map[string]int, len(cur.Next))
 	for _, id := range cur.Next {
@@ -334,7 +334,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 	}
 	defer func() {
 		if stepErr != nil {
-			stepErr = &spentAttempts{attempts: attempts, err: stepErr}
+			stepErr = &spentAttempts{attempts: attempts, failures: failures, err: stepErr}
 		}
 	}()
 
@@ -377,15 +377,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 			}
 		}
 
-		nctx := withEntry(ctx, entries[id], step)
-		// A person's answer resumes the attempt that parked rather than
-		// starting one, so only a fresh call can be a retry.
-		if answer == nil {
-			if prev, ok := e.previousFailure(ctx, cur, n, entries[id]); ok {
-				nctx = withPrevious(nctx, prev)
-			}
-		}
-		res, err := e.runNodeIsolated(nctx, n, cur.State, attempts, answer)
+		res, err := e.runNodeIsolated(withEntry(ctx, entries[id], step), n, cur.State, attempts, failures, answer)
 		if err != nil {
 			// The node is out of attempts. Its error route decides what
 			// happens next, and a node without one fails the run.
@@ -414,7 +406,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 			// whatever side effect it had, but its Result is discarded
 			// here and it runs again on resume; see internal/tools' README
 			// for why that is a known limitation rather than a solved one.
-			parked, err := e.park(ctx, cur, id, res.ParkPayload, res.ParkSurface, attempts, entries)
+			parked, err := e.park(ctx, cur, id, res.ParkPayload, res.ParkSurface, attempts, failures, entries)
 			return parked, nil, err
 		}
 
@@ -463,6 +455,7 @@ func (e *Executor) step(ctx context.Context, cur *Checkpoint, entered map[string
 		State:     state,
 		Next:      next,
 		Attempts:  attempts,
+		Failures:  failures,
 		Entries:   carried,
 		Settled:   settled,
 		Fired:     fired,
@@ -504,7 +497,15 @@ func writesAt(cur *Checkpoint) int {
 // tripping a retry ceiling that exists for failures. The budget is scoped
 // to the run rather than the entry, so an error route leading back to the
 // node cannot reset it.
-func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[string]int, answer *Answer) (Result, error) {
+//
+// failures is where each attempt's outcome is recorded (see
+// Checkpoint.Failures): a failed attempt records itself, a succeeded one
+// removes the node's record, and an attempt that continues with More or
+// parks has no outcome yet and leaves it alone. Every attempt that starts
+// while the node has a record is told it through PreviousAttempt, except
+// the call carrying a person's answer, which resumes the attempt that
+// parked rather than starting one.
+func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[string]int, failures map[string]Failure, answer *Answer) (Result, error) {
 	ceiling := n.Retry.Attempts()
 	if ceiling < 1 {
 		ceiling = 1
@@ -549,87 +550,22 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 
 		attempt := attempts[n.ID] + 1
 		actx := withAttempt(ctx, n.ID, attempt)
-		if try > 0 {
-			// The attempt before this one failed in this call, so its
-			// error is still in hand, which a retry across entries cannot
-			// say (see Previous).
-			entry, _ := Entry(ctx)
-			last := failed[len(failed)-1]
-			actx = withPrevious(actx, Previous{Attempt: last.attempt, Entry: entry, Err: last.err})
+		if f, ok := failures[n.ID]; ok && (answer == nil || try > 0) {
+			actx = withPrevious(actx, Previous{Attempt: f.Attempt, Entry: f.Entry, Error: f.Error})
 		}
 		res, err := e.runAttempt(actx, n, given, answer)
 		if err == nil {
+			if !res.More && !res.Park {
+				delete(failures, n.ID)
+			}
 			return res, nil
 		}
 		attempts[n.ID]++
+		entry, _ := Entry(ctx)
+		failures[n.ID] = Failure{Attempt: attempt, Entry: entry, Error: textlimit.Truncate(err.Error())}
 		failed = append(failed, attemptError{attempt: attempt, err: err})
 	}
 	return Result{}, fmt.Errorf("node %q failed %d times in one entry: %w", n.ID, perEntry, failed)
-}
-
-// previousFailure finds the failed attempt that n's next attempt, about to
-// start from cur in entry, follows, when that failure happened in an
-// earlier step (see PreviousAttempt). runNode supplies it for a retry
-// inside one call.
-//
-// The count in Attempts only grows along a thread's history, by one for
-// each failure, and a rewind copies an earlier count rather than adding to
-// it. So the step that counted the node's latest failure is the newest
-// checkpoint whose count reached the current one, and the checkpoint
-// before it is the one that step ran from, which says which entry the
-// failing attempt was in: the one it carried, or the step's own. When
-// that step counted fewer failures than the tries it gave the node, a
-// later try in it succeeded, and nothing is reported.
-//
-// Walking back to it, a checkpoint that had n in Next under another entry
-// means n ran there and did not fail, since the count did not move. The
-// attempt about to start then follows a success, not the failure, and
-// none is reported. A park's checkpoints carry the entry the rerun
-// continues, so they do not count as another run.
-//
-// Nothing is reported for a node with no failures, one already out of
-// attempts, which will not run, or a history the walk cannot read back
-// through: a pruned checkpoint, a store error, or the thread's first
-// checkpoint reached with the count already set. That is how a fork
-// starts, and how a thread run without Start records a failure in its
-// first step, and the two cannot be told apart from the checkpoint.
-func (e *Executor) previousFailure(ctx context.Context, cur *Checkpoint, n *Node, entry int) (Previous, bool) {
-	count := cur.Attempts[n.ID]
-	if count == 0 || count >= max(n.Retry.Attempts(), 1) {
-		return Previous{}, false
-	}
-	at := cur
-	for at.Seq > 0 && !at.CreatedAt.IsZero() {
-		before, err := e.Checkpointer.Get(ctx, cur.ThreadID, at.Seq-1)
-		if err != nil {
-			return Previous{}, false
-		}
-		if before.Attempts[n.ID] < count {
-			// An entry fails only once every try runNode gives it in a
-			// step has failed. Fewer failures than that means a later try
-			// in the same step succeeded, which is the attempt this one
-			// follows.
-			if at.Attempts[n.ID]-before.Attempts[n.ID] < max(n.Retry.PerEntry, 1) {
-				return Previous{}, false
-			}
-			failed, ok := before.Entries[n.ID]
-			if !ok {
-				failed = at.Seq
-			}
-			return Previous{Attempt: count, Entry: failed}, true
-		}
-		if slices.Contains(before.Next, n.ID) {
-			ran, ok := before.Entries[n.ID]
-			if !ok {
-				ran = writesAt(before)
-			}
-			if ran != entry {
-				return Previous{}, false
-			}
-		}
-		at = before
-	}
-	return Previous{}, false
 }
 
 // attemptError is one failed attempt at a node, numbered the way Attempt
@@ -963,8 +899,8 @@ func (e *Executor) parkedOn(active []string) string {
 // Next, Settled, Fired, and Abandoned are exactly what cur held
 // before this step began (Clone carries them over untouched), because
 // nothing this step computed is trustworthy once one of its nodes could
-// not finish. Attempts and Entries are the exceptions, and are this
-// step's: see the body. Approve is what turns this back into a running
+// not finish. Attempts, Failures and Entries are the exceptions, and are
+// this step's: see the body. Approve is what turns this back into a running
 // checkpoint, by attaching an Answer for id and handing the step to Run
 // again.
 //
@@ -972,15 +908,19 @@ func (e *Executor) parkedOn(active []string) string {
 // so it can be handed back on the Answer (see Result.ParkPayload), and
 // surface is what the call would do, kept for whoever renders the wait
 // (see Result.ParkSurface).
-func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload json.RawMessage, surface string, attempts, entries map[string]int) (*Checkpoint, error) {
+func (e *Executor) park(ctx context.Context, cur *Checkpoint, id string, payload json.RawMessage, surface string, attempts map[string]int, failures map[string]Failure, entries map[string]int) (*Checkpoint, error) {
 	out := cur.Clone()
 	// The failures this step
 	// already counted stay counted, or resuming would refund them and run
-	// the next attempt under a number an earlier attempt already used. And
+	// the next attempt under a number an earlier attempt already used. Their
+	// records stay for the same reason, so the attempt that follows one on
+	// resume is still told what failed, and a success this step recorded by
+	// clearing one stays cleared, since the rerun follows that success. And
 	// every node the rerun step will run is partway through the entry this
 	// step gave it, so the rerun continues that entry rather than starting
 	// one.
 	out.Attempts = attempts
+	out.Failures = failures
 	out.Entries = entries
 	out.Status = StatusAwaitingApproval
 	out.Node = id
@@ -1026,6 +966,7 @@ func (e *nodeError) Unwrap() error { return e.err }
 // count from before the step.
 type spentAttempts struct {
 	attempts map[string]int
+	failures map[string]Failure
 	err      error
 }
 
@@ -1071,6 +1012,7 @@ func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Che
 	var spent *spentAttempts
 	if errors.As(cause, &spent) {
 		out.Attempts = spent.attempts
+		out.Failures = spent.failures
 	}
 
 	// A failure inside a node names it. One that belongs to the step as a
@@ -1189,6 +1131,7 @@ func (e *Executor) Approve(ctx context.Context, threadID string, at int, route s
 		State:     state,
 		Next:      next,
 		Attempts:  cloneAttempts(cur.Attempts),
+		Failures:  cloneFailures(cur.Failures),
 		Settled:   settled,
 		Fired:     fired,
 		Abandoned: abandoned,
@@ -1270,6 +1213,16 @@ func (e *Executor) checkRoute(cur *Checkpoint, n *Node, route string) error {
 	}
 	return fmt.Errorf("answer for thread %q chose route %q, which node %q does not offer: the choices are %q",
 		cur.ThreadID, route, n.ID, offered)
+}
+
+// cloneFailures copies a checkpoint's failure records into the map a step
+// records its own outcomes in.
+func cloneFailures(in map[string]Failure) map[string]Failure {
+	out := make(map[string]Failure, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func cloneAttempts(in map[string]int) map[string]int {
