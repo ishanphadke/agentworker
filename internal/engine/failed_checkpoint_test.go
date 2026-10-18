@@ -61,6 +61,9 @@ edges:
 				t.Fatalf("List: %v", err)
 			}
 			before := all[len(all)-2]
+			if listed := all[len(all)-1]; listed.Error != runErr.Error() {
+				t.Errorf("List reads the failed checkpoint's error as %q, want %q", listed.Error, runErr.Error())
+			}
 
 			if got.Status != StatusFailed {
 				t.Fatalf("latest status = %v, want failed", got.Status)

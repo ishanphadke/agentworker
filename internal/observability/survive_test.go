@@ -156,7 +156,9 @@ func TestSQLiteRecorderRoundTripsWhereACallFailed(t *testing.T) {
 func TestSQLiteRecorderTruncatesALongError(t *testing.T) {
 	r := openTestRecorder(t)
 	ctx := context.Background()
-	long := strings.Repeat("é", MaxErrorBytes) // two bytes each
+	// One byte and then two-byte runes, so the cut point lands inside a
+	// rune and the cut has to back off to keep it whole.
+	long := "x" + strings.Repeat("é", MaxErrorBytes)
 	stored, err := r.Record(ctx, Span{SessionID: "s", Tool: "t", Verdict: permissions.VerdictAllow,
 		Rule: &permissions.Rule{Tool: "t"}, Outcome: OutcomeFailed, Error: long})
 	if err != nil {
