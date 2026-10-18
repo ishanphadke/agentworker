@@ -70,7 +70,13 @@ func TestRunDispatch(t *testing.T) {
 		},
 		{
 			name:       "agent resume with too few args",
-			args:       []string{"agent", "resume", "def.yaml", "thread"},
+			args:       []string{"agent", "resume", "def.yaml"},
+			wantCode:   2,
+			wantStderr: "usage: agentworker agent resume",
+		},
+		{
+			name:       "agent resume with too many args",
+			args:       []string{"agent", "resume", "def.yaml", "thread", "approve", "extra"},
 			wantCode:   2,
 			wantStderr: "usage: agentworker agent resume",
 		},

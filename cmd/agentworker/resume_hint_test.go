@@ -68,3 +68,145 @@ func TestResumeHintRoundTripsThroughTheCLI(t *testing.T) {
 		})
 	}
 }
+
+// takeoverDef ends on a human node that declares no routes: the graph's
+// designed end is a person taking over, as in math-worksheet's escalate.
+const takeoverDef = `
+version: v1
+name: takeover
+entry: assemble
+
+state:
+  parts:  { type: array }
+  brief:  string
+  digest: string
+
+nodes:
+  assemble:
+    kind: function
+    fn: assemble_brief
+    args:
+      parts: parts
+    routes: [assembled]
+
+  escalate:
+    kind: human
+    prompt: A person takes it from here.
+
+edges:
+  assemble:
+    assembled: escalate
+`
+
+// onewayDef parks on a human node with exactly one route. It still offers
+// a choice the author named, so the route cannot be left out.
+const onewayDef = `
+version: v1
+name: oneway
+entry: assemble
+
+state:
+  parts:  { type: array }
+  brief:  string
+  digest: string
+
+nodes:
+  assemble:
+    kind: function
+    fn: assemble_brief
+    args:
+      parts: parts
+    routes: [assembled]
+
+  approver:
+    kind: human
+    prompt: Seen it?
+    routes: [seen]
+
+  done:
+    kind: function
+    fn: record_empty_window
+
+edges:
+  assemble:
+    assembled: approver
+  approver:
+    seen: done
+`
+
+func parkAt(t *testing.T, home, def string) (path, stdout string) {
+	t.Helper()
+	path = write(t, "def.yaml", def)
+	code, stdout, stderr := runCLI(t, home, "--thread", "t1", "--set", `parts=["ok"]`, path)
+	if code != exitParked {
+		t.Fatalf("run exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+	return path, stdout
+}
+
+// A terminal human node is acknowledged by pasting the hint, which names
+// no route, and the thread then reads as succeeded rather than waiting.
+func TestResumeAcknowledgesATerminalHumanNode(t *testing.T) {
+	home := t.TempDir()
+	path, stdout := parkAt(t, home, takeoverDef)
+
+	args := hintArgs(t, stdout, home, path)
+	if last := args[len(args)-1]; last != "t1" {
+		t.Fatalf("the hint for a routeless node names a route %q, want it to end at the thread: %q", last, args)
+	}
+
+	var out, errs bytes.Buffer
+	if code := run(args, &out, &errs); code != 0 {
+		t.Fatalf("pasting the hint %q exited %d, want 0\nstdout:\n%s\nstderr:\n%s", args, code, out.String(), errs.String())
+	}
+	if !strings.Contains(out.String(), "thread t1 succeeded") {
+		t.Errorf("acknowledging did not finish the thread:\n%s", out.String())
+	}
+
+	code, list, stderr := listCLI(t, home, path)
+	if code != 0 {
+		t.Fatalf("list exit code = %d, want 0\nstderr:\n%s", code, stderr)
+	}
+	if !strings.Contains(list, "nothing is waiting for a person") {
+		t.Errorf("the acknowledged thread is still in the inbox:\n%s", list)
+	}
+}
+
+// A route the routeless node does not offer is still refused, by
+// Approve's guard, so the empty route is the only answer it takes.
+func TestResumeRefusesARouteOnATerminalHumanNode(t *testing.T) {
+	home := t.TempDir()
+	path, _ := parkAt(t, home, takeoverDef)
+
+	code, stdout, stderr := resumeCLI(t, home, path, "t1", "approve")
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "does not offer") {
+		t.Errorf("stderr does not say the route is not offered:\n%s", stderr)
+	}
+}
+
+// Leaving the route out of an answer to a node that offers one is a usage
+// error, even when it offers only one, and it leaves the thread waiting.
+func TestResumeRequiresARouteWhereTheNodeOffersOne(t *testing.T) {
+	for name, def := range map[string]string{"two routes": humanDef, "one route": onewayDef} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			path, _ := parkAt(t, home, def)
+
+			code, stdout, stderr := resumeCLI(t, home, path, "t1")
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+			}
+			if !strings.Contains(stderr, "has to name a route") {
+				t.Errorf("stderr does not say a route is needed:\n%s", stderr)
+			}
+
+			_, list, _ := listCLI(t, home, path)
+			if !strings.Contains(list, "thread t1 is waiting for a person") {
+				t.Errorf("the refused answer moved the thread:\n%s", list)
+			}
+		})
+	}
+}

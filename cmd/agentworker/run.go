@@ -1188,11 +1188,15 @@ func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
 // resumeHint is the "agent resume" line that answers a park, written to be
 // copied as it stands. The flag goes before the positionals because the
 // flag package stops at the first positional and would read a trailing
-// --at as two more.
+// --at as two more. A human node that declares no routes is answered with
+// none, so its line names none.
 func resumeHint(g *engine.Graph, cp *engine.Checkpoint, choices []string) string {
 	hint := fmt.Sprintf("agentworker agent resume --at %d <definition> %s", cp.Seq, cp.ThreadID)
-	if len(choices) > 0 {
+	switch {
+	case len(choices) > 0:
 		return hint + " " + choices[0]
+	case acknowledgeable(g, cp.Node):
+		return hint
 	}
 	return hint + " <route>"
 }

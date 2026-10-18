@@ -80,7 +80,7 @@ Commands:
   agent validate <path>              validate an agent definition
   agent run <path>                   run an agent definition to completion or to a pause
   agent list <definition>            show the threads waiting for a person
-  agent resume <def> <thread> <route>  answer a parked thread and continue it
+  agent resume <def> <thread> [<route>]  answer a parked thread and continue it
   agent spans <thread>               show every tool call recorded for a thread
   init                               create ~/.agentworker with starter configuration
   memory serve --memory-dir DIR      serve a memory store to an MCP client over stdio

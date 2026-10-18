@@ -83,12 +83,13 @@ It opens the span store the way `agent list` opens the checkpoint store, migrati
 ## `agent resume`
 
 ```
-agentworker agent resume [flags] <definition> <thread> <route>
+agentworker agent resume [flags] <definition> <thread> [<route>]
 ```
 
 Answers a parked thread and continues it. It builds the registry `agent run` builds, over the runtime that run was invoked with, checks the definition against it, calls `Approve(thread, at, route, writes)` and then drives the run through the same loop `agent run` reaches after `Start`, so the two report a success, a failure, or a re-park identically.
 
-- **`<route>`** is the label the person chose: `approve` or `deny` for a permission ask, or one of a human node's own routes.
+- **`<route>`** is the label the person chose: `approve` or `deny` for a permission ask, or one of a human node's own routes. It is left out for a human node that declares no routes, such as one whose designed end is a person taking over: the resume acknowledges the node, and with no way out the thread then reads as succeeded. Leaving it out anywhere else, a node with even one route included, is a usage error, so a forgotten route on a real decision is refused rather than guessed.
+- **Flags go before the positionals.** Go's flag parser stops at the first positional, so a trailing `--at 2` is read as two more positionals and the command prints usage. The line a parked run prints is written in that order, `agentworker agent resume --at 2 <definition> <thread> approve`, and omits the route for a human node with none, so it can be pasted as printed with the definition filled in.
 - **`--at`** defaults to the thread's latest checkpoint and is accepted explicitly so a stale callback, one answering a checkpoint that is no longer current, is refused rather than silently retargeted at whatever the thread is parked on now.
 - **`--set name=value`** supplies the values a human node takes, read as the type the channel declares, exactly as `agent run` reads them.
 - **`--grant`** also allows this exact surface on this thread from now on. The grant is a thread-scoped, durable `Allow` rule (`tool(surface)`, in the wire format `permissions.yaml` uses), written to `<home>/grants/<thread>.yaml` and layered into the rule set on every resume of the thread by appending to the `Allow` slice, exactly as the memory defaults are layered. The engine's deny beats ask beats allow then does the rest: a granted surface runs unattended on this thread while a `deny` of yours still wins over it. A grant wider than a thread is a `permissions.yaml` edit, out of scope. `--grant` on a human node, which has no surface, is a usage error.
