@@ -67,14 +67,24 @@ func (e *DeniedError) Error() string {
 //
 // Tool is stamped by the dispatcher, so a Handler writes the message and
 // not its own name.
+//
+// Reported is set by Reportedf, for a tool that declares a failure the
+// caller can act on without saying the arguments caused it: an MCP
+// server's result flagged isError is the case. Correctability is the same
+// declaration either way and callers treat the two alike. Only the
+// message differs, so it does not assert a cause the tool never named.
 type ArgumentError struct {
-	Tool string
-	Err  error
+	Tool     string
+	Err      error
+	Reported bool
 }
 
 func (e *ArgumentError) Error() string {
-	if e.Tool == "" {
+	switch {
+	case e.Tool == "":
 		return e.Err.Error()
+	case e.Reported:
+		return fmt.Sprintf("tool %q reported an error: %v", e.Tool, e.Err)
 	}
 	return fmt.Sprintf("tool %q cannot use these arguments: %v", e.Tool, e.Err)
 }
@@ -92,6 +102,13 @@ func Invalidf(format string, a ...any) error {
 // that matches on that type still finds it.
 func Invalid(err error) error {
 	return &ArgumentError{Err: err}
+}
+
+// Reportedf is Invalidf for a tool that says a call failed in a way the
+// caller can see and correct, without saying the arguments are why. See
+// ArgumentError.Reported.
+func Reportedf(format string, a ...any) error {
+	return &ArgumentError{Err: fmt.Errorf(format, a...), Reported: true}
 }
 
 // DefaultToolTimeout bounds a call to a tool that declared no Tool.Timeout
@@ -549,7 +566,7 @@ func (tr *ToolRunner) execute(ctx context.Context, tool Tool, surface string, ar
 			// error still reads as one type to errors.As after the
 			// tool's name is on it. The chain is kept underneath, so a
 			// caller matching the store's own type still finds it.
-			return nil, &ArgumentError{Tool: tool.Name, Err: o.err}
+			return nil, &ArgumentError{Tool: tool.Name, Err: o.err, Reported: invalid.Reported}
 		}
 		return nil, fmt.Errorf("tool %q: %w", tool.Name, o.err)
 	}

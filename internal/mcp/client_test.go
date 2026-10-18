@@ -303,9 +303,11 @@ func TestMountedToolErrorResultFailsTheCall(t *testing.T) {
 	tr := runnerOver(t, m.Tools(), rules(t, nil, nil, []string{mcptest.Fail}), rec)
 	ctx := engine.WithThreadID(context.Background(), "t1")
 
-	writes, _, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Fail, Args: map[string]any{"text": "boom"}})
-	if err == nil || !strings.Contains(err.Error(), "the server reported an error: boom") {
-		t.Fatalf("err = %v, want the server's message", err)
+	writes, _, err := tr.Dispatch(ctx, tools.Call{Tool: mcptest.Fail, Args: map[string]any{"text": "file is locked by another process"}})
+	// Verbatim, because this is what a model reads: it says the tool
+	// reported the error and does not claim the arguments caused it.
+	if want := `tool "fake_fail" reported an error: file is locked by another process`; err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want exactly %q", err, want)
 	}
 	var denied *tools.DeniedError
 	if errors.As(err, &denied) {

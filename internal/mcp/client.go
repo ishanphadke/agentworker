@@ -347,11 +347,14 @@ func ExactPattern(surface string) string {
 // and keeps transport and protocol failures, a server that died or a
 // request that timed out, as errors of the request itself. isError is
 // therefore the server declaring the failure correctable by the caller,
-// which is the declaration tools.Invalidf exists to carry: only the tool
-// knows, and here the tool has said. So an agent loop shows the text to
-// the model, as it does a builtin's refusal, and a tool node fails on it
-// the way it fails on any error, since nothing in a run can change a tool
-// node's arguments. Everything else the Handler can fail with, a session
+// which is the declaration an *tools.ArgumentError carries: only the tool
+// knows, and here the tool has said. It is made through tools.Reportedf,
+// so the message says the tool reported the error rather than claiming
+// the arguments caused it, which the server did not say. An agent loop
+// shows the text to the model, as it does a builtin's refusal, and a tool
+// node fails on it the way it fails on any error, since nothing in a run
+// can change a tool node's arguments. Everything else the Handler can fail
+// with, a session
 // that broke or a call that was abandoned, stays fatal. This is checked
 // before content is, since an error result's content is the message.
 //
@@ -364,7 +367,7 @@ func ExactPattern(surface string) string {
 // that no node can act on and no rule can see.
 func resultWrites(channel string, res *sdk.CallToolResult) (engine.Writes, error) {
 	if res.IsError {
-		return nil, tools.Invalidf("the server reported an error: %s", textOf(res.Content))
+		return nil, tools.Reportedf("%s", textOf(res.Content))
 	}
 	if res.StructuredContent != nil {
 		return engine.Writes{channel: res.StructuredContent}, nil
