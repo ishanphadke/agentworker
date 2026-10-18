@@ -199,7 +199,7 @@ func liveContentsAsOf(t *testing.T, s *Store, ref, commit string) []string {
 
 // The pass is a graph built in Go, and it holds to the same rules a
 // definition on disk does: it validates, it names exactly the memory
-// tools, it declares the channels those tools write, and its prompt
+// tools, it keeps their results out of state, and its prompt
 // names the group so the calls it asks for land there. A group the store
 // would refuse is refused here, before anything is built.
 func TestDreamingGraphValidates(t *testing.T) {
@@ -232,10 +232,10 @@ func TestDreamingGraphValidates(t *testing.T) {
 	if !strings.Contains(n.Agent.Prompt, `"notes"`) {
 		t.Errorf("the prompt does not name the group:\n%s", n.Agent.Prompt)
 	}
-	for _, ch := range []string{ChannelBlocks, ChannelIndex, ChannelResults, ChannelWrite} {
-		if _, declared := g.Channel(ch); !declared {
-			t.Errorf("channel %q is not declared, and the loop's writes to it would fail the run at the barrier", ch)
-		}
+	// The pass's product is the commits on its branch. A record body
+	// read_memory returned has no business in the checkpoint.
+	if len(g.Channels) != 0 || len(n.Agent.Outputs) != 0 {
+		t.Errorf("channels = %v, outputs = %v, want neither: no tool result of the pass is state", g.Channels, n.Agent.Outputs)
 	}
 	if _, err := Dreaming("runs"); err == nil {
 		t.Error("Dreaming accepted a reserved group name")
@@ -322,12 +322,15 @@ func TestDreamingConsolidatesOverlappingRecords(t *testing.T) {
 	if got := liveContents(t, s, group); len(got) != 1 || got[0] != consolidated {
 		t.Fatalf("after the merge the group holds %v, want only the consolidated record", got)
 	}
-	var newID string
-	if receipt, _ := final.State.Get(ChannelWrite); receipt != nil {
-		newID, _ = receipt.(map[string]any)["id"].(string)
+	// The receipt is read where the model read it, since no tool result
+	// of the pass is state.
+	var receipt map[string]map[string]any
+	if last := reqs[3].Messages[len(reqs[3].Messages)-1]; last.Role != "tool" || json.Unmarshal([]byte(last.Content), &receipt) != nil {
+		t.Fatalf("the last message the model saw is not the update_memory result: %+v", last)
 	}
+	newID, _ := receipt[ChannelWrite]["id"].(string)
 	if newID == "" {
-		t.Fatalf("the write receipt names no record: %v", final.State)
+		t.Fatalf("the write receipt names no record: %v", receipt)
 	}
 	for _, id := range ids {
 		r, err := s.GetRecord(ctx, group, id)

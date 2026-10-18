@@ -91,9 +91,11 @@ const (
 
 // Dreaming returns the consolidation pass over group as a graph: one
 // agent node drafting with load_memory, read_memory and update_memory
-// under DreamingBudget, and the four channels those tools write, since
-// the loop returns every channel its calls wrote and the merge barrier
-// refuses one the graph does not declare.
+// under DreamingBudget. It declares no channels and maps no outputs. What
+// the pass produces is the commits on its run branch, and the tools'
+// results reach the model through the conversation and the operator
+// through the transcript, so none of them is state. Every record body
+// read_memory returns would otherwise be checkpointed with the thread.
 //
 // The group is named in the prompt because an agent node declares no
 // inputs and its prompt is the whole of what the loop starts from. The
@@ -120,12 +122,6 @@ func Dreaming(group string) (*engine.Graph, error) {
 		Name:        DreamingGraphName,
 		Description: "Consolidates a memory group's overlapping records into dense ones, on a run branch that reaches the group only if the pass succeeds.",
 		Entry:       dreamingNode,
-		Channels: []engine.Channel{
-			{Name: ChannelBlocks, Type: engine.TypeObject},
-			{Name: ChannelIndex, Type: engine.TypeObject},
-			{Name: ChannelResults, Type: engine.TypeArray},
-			{Name: ChannelWrite, Type: engine.TypeObject},
-		},
 		Nodes: []engine.Node{{
 			ID:    dreamingNode,
 			Kind:  engine.KindAgent,
