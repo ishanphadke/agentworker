@@ -263,11 +263,16 @@ type toolCallFragment struct {
 // Reasoning is assembled beside the content and never sent to a
 // consumer, since it is not the answer. It is kept for what an empty
 // answer can say about itself, the same as the whole-response path's
-// (see EmptyResponseError).
+// (see EmptyResponseError). Each of the two names servers use for it is
+// assembled on its own, reasoning_content into reasoningAlt, and the
+// envelope carries both, so a server that sends the same thinking under
+// both names is counted once, by the preference the whole-response path
+// applies.
 type streamAccumulator struct {
 	content      strings.Builder
 	refusal      strings.Builder
 	reasoning    strings.Builder
+	reasoningAlt strings.Builder
 	calls        []toolCallEnvelope
 	arguments    []*strings.Builder
 	usage        *Usage
@@ -313,7 +318,7 @@ func (a *streamAccumulator) add(payload string, onDelta DeltaFunc) error {
 	delta := choice.Delta
 	a.refusal.WriteString(delta.Refusal)
 	a.reasoning.WriteString(delta.Reasoning)
-	a.reasoning.WriteString(delta.ReasoningContent)
+	a.reasoningAlt.WriteString(delta.ReasoningContent)
 	if delta.Content != "" {
 		a.content.WriteString(delta.Content)
 		// One accumulator reads one call, so the first fragment it
@@ -396,5 +401,6 @@ func (a *streamAccumulator) response() chatResponse {
 		},
 		FinishReason: a.finishReason,
 	}}
+	out.Choices[0].Message.ReasoningContent = a.reasoningAlt.String()
 	return out
 }

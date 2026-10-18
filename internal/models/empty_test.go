@@ -64,6 +64,18 @@ func emptyAnswers() []emptyAnswer {
 			says: "finish_reason=tool_calls, 0 content chars, 0 reasoning chars",
 		},
 		{
+			// Some servers send the same thinking under both names. It is
+			// counted once, under "reasoning", on both transports.
+			name:  "reasoning under both names",
+			whole: `{"choices":[{"message":{"content":"","reasoning":"abc","reasoning_content":"abc"},"finish_reason":"stop"}]}`,
+			chunks: []string{
+				`{"choices":[{"delta":{"reasoning":"ab","reasoning_content":"ab"}}]}`,
+				`{"choices":[{"delta":{"reasoning":"c","reasoning_content":"c"},"finish_reason":"stop"}]}`,
+			},
+			want: EmptyResponseError{FinishReason: "stop", ReasoningChars: 3},
+			says: "finish_reason=stop, 0 content chars, 3 reasoning chars",
+		},
+		{
 			name:   "nothing said about why",
 			whole:  `{"choices":[{"message":{"content":""}}]}`,
 			chunks: []string{`{"choices":[{"delta":{"content":""}}]}`},
