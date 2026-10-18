@@ -2,17 +2,18 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// hintArgs finds the "answer it with" line a parked run printed and turns
-// it into the arguments run takes, the way a person pasting it into a
-// POSIX shell would: split into words (see shellSplit), the placeholder
-// filled with the definition they ran, and the home this test uses added
-// after the subcommand, since the real one is the default the hint relies
-// on.
-func hintArgs(t *testing.T, stdout, home, path string) []string {
+// pastedHint finds the "answer it with" line a parked run printed and
+// returns the arguments run gets when a person pastes it into a POSIX
+// shell: the line split into words (see shellSplit) with the program name
+// dropped, and nothing else changed.
+func pastedHint(t *testing.T, stdout string) []string {
 	t.Helper()
 	const prefix = "answer it with: "
 	for _, line := range strings.Split(stdout, "\n") {
@@ -24,17 +25,45 @@ func hintArgs(t *testing.T, stdout, home, path string) []string {
 		if len(fields) < 3 || fields[0] != "agentworker" || fields[1] != "agent" || fields[2] != "resume" {
 			t.Fatalf("hint is not an agent resume line: %q", hint)
 		}
-		args := []string{"agent", "resume", "--home", home}
-		for _, f := range fields[3:] {
-			if f == "<definition>" {
-				f = path
-			}
-			args = append(args, f)
-		}
-		return args
+		return fields[1:]
 	}
 	t.Fatalf("stdout has no %q line:\n%s", prefix, stdout)
 	return nil
+}
+
+// userHome points HOME at a fresh directory and returns the agentworker
+// home under it, so a run and a pasted hint both find it the way a user's
+// commands do, by default, with no --home on either.
+func userHome(t *testing.T) string {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	home, err := homeDir("")
+	if err != nil {
+		t.Fatalf("homeDir: %v", err)
+	}
+	return home
+}
+
+// runAndPaste runs args as "agent run" with the default home, expects it
+// to park, then pastes the printed hint verbatim and expects the thread to
+// succeed. It returns the hint's arguments.
+func runAndPaste(t *testing.T, thread string, args ...string) []string {
+	t.Helper()
+	var out, errs bytes.Buffer
+	if code := run(append([]string{"agent", "run"}, args...), &out, &errs); code != exitParked {
+		t.Fatalf("run exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, out.String(), errs.String())
+	}
+
+	hint := pastedHint(t, out.String())
+	out.Reset()
+	errs.Reset()
+	if code := run(hint, &out, &errs); code != 0 {
+		t.Fatalf("pasting the hint %q exited %d, want 0\nstdout:\n%s\nstderr:\n%s", hint, code, out.String(), errs.String())
+	}
+	if !strings.Contains(out.String(), "thread "+thread+" succeeded") {
+		t.Errorf("the pasted hint did not finish the thread:\n%s", out.String())
+	}
+	return hint
 }
 
 // shellSplit splits a line into words the way a POSIX shell does for the
@@ -147,29 +176,54 @@ func TestResumeHintRoundTripsThroughTheCLI(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			home := t.TempDir()
+			userHome(t)
 			path := write(t, "def.yaml", tc.def)
 
 			runArgs := append([]string{"--thread", tc.thread}, tc.args(t)...)
-			code, stdout, stderr := runCLI(t, home, append(runArgs, path)...)
-			if code != exitParked {
-				t.Fatalf("run exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
-			}
-
-			args := hintArgs(t, stdout, home, path)
-			var out, errs bytes.Buffer
-			if code := run(args, &out, &errs); code != 0 {
-				t.Fatalf("pasting the hint %q exited %d, want 0\nstdout:\n%s\nstderr:\n%s", args, code, out.String(), errs.String())
-			}
-			if !strings.Contains(out.String(), "thread "+tc.thread+" succeeded") {
-				t.Errorf("the pasted hint did not finish the thread:\n%s", out.String())
-			}
+			runAndPaste(t, tc.thread, append(runArgs, path)...)
 		})
 	}
 }
 
 func setParts(value string) func(t *testing.T) []string {
 	return func(*testing.T) []string { return []string{"--set", "parts=" + value} }
+}
+
+// The hint names the definition exactly as the run was given it, quoted
+// when it needs to be, and the line still pastes as printed.
+func TestResumeHintNamesTheDefinitionAsGiven(t *testing.T) {
+	cases := []struct {
+		name string
+		// given is the definition argument "agent run" receives, relative
+		// to the directory the test runs from.
+		given string
+		// want is the definition the pasted hint passes on.
+		want string
+	}{
+		{name: "relative path", given: "def.yaml", want: "def.yaml"},
+		{name: "path with a space", given: "my agents/def.yaml", want: "my agents/def.yaml"},
+		// A definition beginning with a dash would read as a flag, so the
+		// hint makes it a path the parser cannot mistake for one.
+		{name: "path beginning with a dash", given: "-def.yaml", want: "./-def.yaml"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			userHome(t)
+			dir := t.TempDir()
+			t.Chdir(dir)
+			if err := os.MkdirAll(filepath.Dir(tc.given), 0o700); err != nil {
+				t.Fatalf("creating the definition's directory: %v", err)
+			}
+			if err := os.WriteFile(tc.given, []byte(humanDef), 0o600); err != nil {
+				t.Fatalf("writing the definition: %v", err)
+			}
+
+			hint := runAndPaste(t, "t1", "--thread", "t1", "--set", `parts=["ok"]`, "--", tc.given)
+			if got, want := hint, []string{"agent", "resume", "--at", "2", tc.want, "t1", "approve"}; !slices.Equal(got, want) {
+				t.Errorf("pasted hint = %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 // takeoverDef ends on a human node that declares no routes: the graph's
@@ -250,20 +304,12 @@ func parkAt(t *testing.T, home, def string) (path, stdout string) {
 // A terminal human node is acknowledged by pasting the hint, which names
 // no route, and the thread then reads as succeeded rather than waiting.
 func TestResumeAcknowledgesATerminalHumanNode(t *testing.T) {
-	home := t.TempDir()
-	path, stdout := parkAt(t, home, takeoverDef)
+	home := userHome(t)
+	path := write(t, "def.yaml", takeoverDef)
 
-	args := hintArgs(t, stdout, home, path)
+	args := runAndPaste(t, "t1", "--thread", "t1", "--set", `parts=["ok"]`, path)
 	if last := args[len(args)-1]; last != "t1" {
-		t.Fatalf("the hint for a routeless node names a route %q, want it to end at the thread: %q", last, args)
-	}
-
-	var out, errs bytes.Buffer
-	if code := run(args, &out, &errs); code != 0 {
-		t.Fatalf("pasting the hint %q exited %d, want 0\nstdout:\n%s\nstderr:\n%s", args, code, out.String(), errs.String())
-	}
-	if !strings.Contains(out.String(), "thread t1 succeeded") {
-		t.Errorf("acknowledging did not finish the thread:\n%s", out.String())
+		t.Errorf("the hint for a routeless node names a route %q, want it to end at the thread: %q", last, args)
 	}
 
 	code, list, stderr := listCLI(t, home, path)
