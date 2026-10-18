@@ -31,17 +31,20 @@ import (
 // so a reader that wants only the conversation skips the lines carrying an
 // event.
 //
-// An attempt number belongs beside node on both kinds once the engine
-// supplies one: the engine is gaining a per-run attempt count (#128, D1
-// and D4) that does not exist yet, and when it does it is read from the
-// context in lineNode, the one place a line's header is built, the way
-// transcribe reads the thread id. Until then a retry is told apart by the
-// node_start line it opens with.
+// Beside node, both kinds carry the attempt and entry the engine placed
+// the node attempt at (engine.Attempt and engine.Entry). They are the
+// numbers a span records, so a transcript line can be matched to the
+// spans of the calls it describes, and together with node they name one
+// failed attempt, within the limits engine.Attempt's doc states. A line
+// written outside a node attempt carries neither. lineHead is the one
+// place a line's header is built.
 
 // messageLine is a message line. See the comment above.
 type messageLine struct {
 	models.Message
 	Node         string        `json:"node"`
+	Attempt      *int          `json:"attempt,omitempty"`
+	Entry        *int          `json:"entry,omitempty"`
 	NodeStart    bool          `json:"node_start,omitempty"`
 	Usage        *models.Usage `json:"usage,omitempty"`
 	FinishReason string        `json:"finish_reason,omitempty"`
@@ -50,6 +53,8 @@ type messageLine struct {
 // eventLine is an event line. See the comment above.
 type eventLine struct {
 	Node         string        `json:"node"`
+	Attempt      *int          `json:"attempt,omitempty"`
+	Entry        *int          `json:"entry,omitempty"`
 	Event        string        `json:"event"`
 	Tool         string        `json:"tool,omitempty"`
 	ToolCallID   string        `json:"tool_call_id,omitempty"`
@@ -78,10 +83,17 @@ const (
 	eventTurnFailed = "turn_failed"
 )
 
-// lineNode is the node a line names. See the comment above for the
-// attempt number that will join it here.
-func lineNode(ctx context.Context, n *engine.Node) string {
-	return n.ID
+// lineHead is the header a line carries: the node that wrote it, and the
+// attempt and entry the engine placed that node attempt at, when the line
+// was written inside one. See the comment above.
+func lineHead(ctx context.Context, n *engine.Node) (node string, attempt, entry *int) {
+	if a, ok := engine.Attempt(ctx); ok {
+		attempt = &a
+	}
+	if e, ok := engine.Entry(ctx); ok {
+		entry = &e
+	}
+	return n.ID, attempt, entry
 }
 
 // transcribe appends to the thread's transcript whatever the conversation
@@ -110,7 +122,8 @@ func (r *Runner) transcribe(ctx context.Context, n *engine.Node, p *Park, note f
 	fresh := p.Conversation[p.Transcribed:]
 	lines := make([]any, len(fresh))
 	for i, m := range fresh {
-		line := messageLine{Message: m, Node: lineNode(ctx, n)}
+		line := messageLine{Message: m}
+		line.Node, line.Attempt, line.Entry = lineHead(ctx, n)
 		if note != nil && i == len(fresh)-1 {
 			note(&line)
 		}
@@ -132,7 +145,7 @@ func (r *Runner) event(ctx context.Context, n *engine.Node, p *Park, line eventL
 	if err := r.transcribe(ctx, n, p, nil); err != nil {
 		return err
 	}
-	line.Node = lineNode(ctx, n)
+	line.Node, line.Attempt, line.Entry = lineHead(ctx, n)
 	return r.appendLines(ctx, n, []any{line})
 }
 

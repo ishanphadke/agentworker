@@ -17,6 +17,7 @@ import (
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/models"
+	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/tools"
 )
 
@@ -51,6 +52,8 @@ func readEvents(t *testing.T, path string) []transcriptLine {
 type transcriptLine struct {
 	models.Message
 	Node         string        `json:"node"`
+	Attempt      *int          `json:"attempt"`
+	Entry        *int          `json:"entry"`
 	NodeStart    bool          `json:"node_start"`
 	Event        string        `json:"event"`
 	Tool         string        `json:"tool"`
@@ -452,5 +455,54 @@ func TestResumeRefusesAParkThatClaimsMoreWasTranscribedThanItHolds(t *testing.T)
 	}
 	if got := len(model.requests()); got != 0 {
 		t.Errorf("the model was called %d times, want 0", got)
+	}
+}
+
+// A transcript line names the same attempt and entry as the spans of the
+// calls it describes, which is what lets the two be matched.
+func TestEveryTranscriptLineNamesTheAttemptItsSpansName(t *testing.T) {
+	dir := t.TempDir()
+	model := &scriptedModel{replies: []string{
+		asksFor(50, call("c1", "uppercase", `{"text":"hello"}`), call("c2", "add", `{"a":2,"b":3}`)),
+	}}
+	rec := &spyRecorder{}
+	r := newRunner(t, model.start(t), askingRules(t), rec)
+	r.Transcripts = dir
+	e := newExecutor(t, loopGraph, r, engine.NewMemoryCheckpointer())
+	if _, err := e.Start(context.Background(), "tx-where", nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := e.Run(context.Background(), "tx-where"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	var placed *observability.Span
+	rec.mu.Lock()
+	for i := range rec.spans {
+		if rec.spans[i].Node != "" {
+			s := rec.spans[i]
+			placed = &s
+			break
+		}
+	}
+	rec.mu.Unlock()
+	if placed == nil {
+		t.Fatal("no span was placed in a node attempt")
+	}
+	if placed.Attempt != 1 {
+		t.Errorf("the span is at attempt %d, want 1 on a first attempt", placed.Attempt)
+	}
+
+	lines := readLines(t, filepath.Join(dir, "tx-where.jsonl"))
+	if len(lines) == 0 {
+		t.Fatal("the transcript is empty")
+	}
+	for i, l := range lines {
+		if l.Attempt == nil || l.Entry == nil {
+			t.Fatalf("line %d names no attempt or entry", i+1)
+		}
+		if *l.Attempt != placed.Attempt || *l.Entry != placed.Entry {
+			t.Errorf("line %d is at attempt %d entry %d, but the span its call recorded is at attempt %d entry %d", i+1, *l.Attempt, *l.Entry, placed.Attempt, placed.Entry)
+		}
 	}
 }
