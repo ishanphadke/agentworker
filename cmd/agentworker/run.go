@@ -1182,11 +1182,19 @@ func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
 	}
 
 	writeWaiting(w, cp.ThreadID, cp.Node, kind, cp.ParkSurface, cp.Seq, choices, prompt, "")
-	route := "<route>"
+	fmt.Fprintf(w, "answer it with: %s\n", resumeHint(g, cp, choices))
+}
+
+// resumeHint is the "agent resume" line that answers a park, written to be
+// copied as it stands. The flag goes before the positionals because the
+// flag package stops at the first positional and would read a trailing
+// --at as two more.
+func resumeHint(g *engine.Graph, cp *engine.Checkpoint, choices []string) string {
+	hint := fmt.Sprintf("agentworker agent resume --at %d <definition> %s", cp.Seq, cp.ThreadID)
 	if len(choices) > 0 {
-		route = choices[0]
+		return hint + " " + choices[0]
 	}
-	fmt.Fprintf(w, "answer it with: agentworker agent resume <definition> %s %s --at %d\n", cp.ThreadID, route, cp.Seq)
+	return hint + " <route>"
 }
 
 // reportUnanswerable says why a park nobody can answer is the run
