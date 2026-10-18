@@ -338,3 +338,26 @@ func TestRecordResolutionInventsNoRow(t *testing.T) {
 		t.Error("recording a resolution created an options row for a thread that had none")
 	}
 }
+
+// The same model at another endpoint is a different server answering, so
+// it is reported, and a change against an earlier resume names that resume
+// rather than the run. A name only one side sends is not reported.
+func TestReportResolutionChangesComparesWithTheLastInvocation(t *testing.T) {
+	prev := []modelResolution{
+		{By: resolvedByRun, Models: []resolvedModel{{Name: "smart", Model: "old", Endpoint: "http://a/v1"}}},
+		{By: resolvedByResume, Models: []resolvedModel{
+			{Name: "smart", Model: "m", Endpoint: "http://a/v1"},
+			{Name: "gone", Model: "g", Endpoint: "http://a/v1"},
+		}},
+	}
+	now := []resolvedModel{
+		{Name: "new", Model: "n", Endpoint: "http://b/v1"},
+		{Name: "smart", Model: "m", Endpoint: "http://b/v1"},
+	}
+	var out strings.Builder
+	reportResolutionChanges(&out, "t1", prev, now)
+	want := `thread t1: model "smart" now resolves to "m" at http://b/v1, where the last resume resolved it to "m" at http://a/v1` + "\n"
+	if out.String() != want {
+		t.Errorf("reported:\n%s\nwant:\n%s", out.String(), want)
+	}
+}
