@@ -98,7 +98,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 1,
-          "description": "Times this node may be entered in one run."
+          "description": "How many entries of failed attempts one run allows. The node may fail at most per_entry * max_entries times in a run, and an attempt that succeeds costs nothing. Once that is spent, entering the node again takes its error route without running it."
         }
       }
     },
