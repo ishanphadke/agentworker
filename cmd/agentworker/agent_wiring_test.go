@@ -34,6 +34,8 @@ nodes:
     model: smart
     prompt: Upper-case the word hello.
     tools: [uppercase]
+    outputs:
+      result: result
     budget:
       tokens: 1000
 `
