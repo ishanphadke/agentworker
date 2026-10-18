@@ -268,7 +268,7 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 	fmt.Fprintf(stdout, "running %q as thread %s\n", g.Name, threadID)
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
-	return driveToCompletion(ctx, e, mem, threadID, stdout, stderr)
+	return driveToCompletion(ctx, e, mem, threadID, o.path, stdout, stderr)
 }
 
 // runStores are the three stores under the home that every run opens:
@@ -366,8 +366,11 @@ func startThread(ctx context.Context, e *engine.Executor, stores *runStores, thr
 // to the thread's checkpoints (see retainThread), after the run's own
 // report for the same reason and before memory settles, so the two
 // commands retain alike as well.
-func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
-	return drive(ctx, e, mem, threadID, parkAnswerable, stdout, stderr)
+//
+// definition is the path the command was given, which a park's report
+// names in the "agent resume" line that answers it.
+func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID, definition string, stdout, stderr io.Writer) int {
+	return drive(ctx, e, mem, threadID, definition, parkAnswerable, stdout, stderr)
 }
 
 // driveUnattended is driveToCompletion for a run nobody can answer: a
@@ -384,7 +387,7 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 // surface no check could predict, and the honest answer to it is that
 // the pass failed.
 func driveUnattended(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
-	return drive(ctx, e, mem, threadID, parkUnanswerable, stdout, stderr)
+	return drive(ctx, e, mem, threadID, "", parkUnanswerable, stdout, stderr)
 }
 
 // parkPolicy is what a run's caller does when the run stops to ask.
@@ -400,7 +403,7 @@ const (
 	parkUnanswerable
 )
 
-func drive(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, park parkPolicy, stdout, stderr io.Writer) int {
+func drive(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID, definition string, park parkPolicy, stdout, stderr io.Writer) int {
 	g := e.Graph
 
 	final, err := e.Run(ctx, threadID)
@@ -436,7 +439,7 @@ func drive(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID 
 			discardRunMemory(ctx, mem, threadID, stderr)
 			return 1
 		}
-		reportParked(stdout, g, final)
+		reportParked(stdout, g, e.Runner, final, definition)
 		return exitParked
 
 	default:
@@ -1162,31 +1165,70 @@ func writeState(w io.Writer, g *engine.Graph, s *engine.State) {
 // is a pause its author placed, and its routes are the answers they wrote
 // down. Any other kind parked from inside its Runner, and the routes on the
 // node are what it will emit once it finishes rather than what a person
-// picks between: for a tool node that is internal/tools' own approve or
-// deny.
-func reportParked(w io.Writer, g *engine.Graph, cp *engine.Checkpoint) {
+// picks between. Its choices are what that Runner declares through
+// engine.Asker, the source engine.Pending and Approve's own guard read, so
+// an agent node offers approve or deny however many routes it declares.
+func reportParked(w io.Writer, g *engine.Graph, r engine.Runner, cp *engine.Checkpoint, definition string) {
 	kind := "unknown"
 	prompt := ""
 	var choices []string
 
 	if n, found := g.Node(cp.Node); found {
 		kind = n.Kind.String()
-		choices = n.Routes
-		switch {
-		case n.Kind == engine.KindHuman && n.Human != nil:
-			prompt = strings.TrimSpace(n.Human.Prompt)
-		case n.Kind == engine.KindTool && n.Tool != nil:
+		if n.Kind == engine.KindHuman {
+			choices = n.Routes
+			if n.Human != nil {
+				prompt = strings.TrimSpace(n.Human.Prompt)
+			}
+		} else if asker, ok := r.(engine.Asker); ok {
+			choices = asker.AskRoutes(n)
+		}
+		if n.Kind == engine.KindTool && n.Tool != nil {
 			kind = fmt.Sprintf("tool %s", n.Tool.Tool)
-			choices = []string{tools.RouteApprove, tools.RouteDeny}
 		}
 	}
 
 	writeWaiting(w, cp.ThreadID, cp.Node, kind, cp.ParkSurface, cp.Seq, choices, prompt, "")
-	route := "<route>"
-	if len(choices) > 0 {
-		route = choices[0]
+	fmt.Fprintf(w, "answer it with: %s\n", resumeHint(g, cp, choices, definition))
+}
+
+// resumeHint is the "agent resume" line that answers a park, written to be
+// pasted as it stands. The flag goes before the positionals because the
+// flag package stops at the first positional and would read a trailing
+// --at as two more. A human node that declares no routes is answered with
+// none, so its line names none.
+//
+// The definition is the path the command was given, exactly as given: a
+// relative one is right when pasted from where the run was started, and
+// absolutizing it would print the user's home layout into every log. It,
+// the thread and the route are quoted for a POSIX shell when they need
+// it, since a path and "agent run --thread" can hold anything. No "--" is
+// needed for a thread beginning with a dash, because the flag package has
+// stopped at the definition before it. A definition that itself begins
+// with a dash is the one case that would need "--", and it gets the
+// leading "./" that makes it a path instead.
+func resumeHint(g *engine.Graph, cp *engine.Checkpoint, choices []string, definition string) string {
+	if strings.HasPrefix(definition, "-") {
+		definition = "./" + definition
 	}
-	fmt.Fprintf(w, "answer it with: agentworker agent resume <definition> %s %s --at %d\n", cp.ThreadID, route, cp.Seq)
+	hint := fmt.Sprintf("agentworker agent resume --at %d %s %s", cp.Seq, shellWord(definition), shellWord(cp.ThreadID))
+	switch {
+	case len(choices) > 0:
+		return hint + " " + shellWord(choices[0])
+	case acknowledgeable(g, cp.Node):
+		return hint
+	}
+	return hint + " <route>"
+}
+
+// shellWord returns s as one POSIX shell word: as it is when every byte is
+// one no shell treats specially, and single-quoted otherwise, with each
+// single quote inside closed, escaped and reopened.
+func shellWord(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.,/:=@+%") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // reportUnanswerable says why a park nobody can answer is the run
