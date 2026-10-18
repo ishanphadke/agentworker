@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -465,13 +466,13 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 		pristine = s.Clone()
 	}
 
-	var lastErr error
+	var failed attemptErrors
 	for try := 0; try < perEntry; try++ {
 		if attempts[n.ID] >= ceiling {
-			if lastErr == nil {
-				lastErr = fmt.Errorf("node %q has used all %d failed attempts allowed in this run", n.ID, ceiling)
+			if len(failed) == 0 {
+				return Result{}, fmt.Errorf("node %q has used all %d failed attempts allowed in this run", n.ID, ceiling)
 			}
-			return Result{}, lastErr
+			return Result{}, failed
 		}
 
 		given := s
@@ -479,14 +480,49 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 			given = pristine.Clone()
 		}
 
-		res, err := e.runAttempt(withAttempt(ctx, n.ID, attempts[n.ID]+1), n, given, answer)
+		attempt := attempts[n.ID] + 1
+		res, err := e.runAttempt(withAttempt(ctx, n.ID, attempt), n, given, answer)
 		if err == nil {
 			return res, nil
 		}
 		attempts[n.ID]++
-		lastErr = err
+		failed = append(failed, attemptError{attempt: attempt, err: err})
 	}
-	return Result{}, fmt.Errorf("node %q failed %d times in one entry: %w", n.ID, perEntry, lastErr)
+	return Result{}, fmt.Errorf("node %q failed %d times in one entry: %w", n.ID, perEntry, failed)
+}
+
+// attemptError is one failed attempt at a node, numbered the way Attempt
+// numbers it, so the number in a node's error matches the one on the
+// spans its tool calls left.
+type attemptError struct {
+	attempt int
+	err     error
+}
+
+// attemptErrors is every failed attempt of one entry into a node, in
+// order. Each one is kept because a retry can fail differently from the
+// attempt before it. The first error is often the cause and the last a
+// consequence of retrying on top of what the first left behind, so
+// reporting only the last can hide the one worth reading.
+//
+// Unwrap hands back every attempt's error, so errors.As still finds a
+// typed error whichever attempt raised it.
+type attemptErrors []attemptError
+
+func (a attemptErrors) Error() string {
+	parts := make([]string, len(a))
+	for i, f := range a {
+		parts[i] = fmt.Sprintf("attempt %d: %v", f.attempt, f.err)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (a attemptErrors) Unwrap() []error {
+	out := make([]error, len(a))
+	for i, f := range a {
+		out[i] = f.err
+	}
+	return out
 }
 
 // dispatch hands the node to its Runner, or to Resume when this call is the
