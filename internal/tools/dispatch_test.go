@@ -64,10 +64,13 @@ func uppercaseState(t *testing.T) *engine.State {
 }
 
 // sameSpan compares two spans as dispatch built them, ignoring what the
-// recorder assigned: Seq is position in the recorder and Time is its clock.
+// recorder assigned or the clock measured: Seq is position in the
+// recorder, Time is its clock, and Duration is how long this run of the
+// call happened to take.
 func sameSpan(a, b observability.Span) bool {
 	a.Seq, b.Seq = 0, 0
 	a.Time, b.Time = time.Time{}, time.Time{}
+	a.Duration, b.Duration = 0, 0
 	return reflect.DeepEqual(a, b)
 }
 

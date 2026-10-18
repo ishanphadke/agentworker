@@ -307,23 +307,19 @@ func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *
 		// with goes on the span as its Outcome, never as a different
 		// verdict: a Deny here would name the allowing rule as the one
 		// that refused the call.
-		writes, err := tr.execute(ctx, tool, surface, call.Args)
-		outcome := observability.OutcomeRan
-		var timedOut *TimeoutError
-		switch {
-		case errors.As(err, &timedOut):
-			outcome = observability.OutcomeTimedOut
-		case err != nil:
-			outcome = observability.OutcomeFailed
-		}
-		if recErr := tr.record(ctx, observability.Span{
+		span := observability.Span{
 			SessionID: threadID,
 			Tool:      tool.Name,
 			Surface:   surface,
 			Verdict:   permissions.VerdictAllow,
 			Rule:      decision.Rule,
-			Outcome:   outcome,
-		}); recErr != nil {
+		}
+		if err := checkRecordable(ctx, tool.Name, span); err != nil {
+			return nil, nil, err
+		}
+		writes, ran, err := tr.executeTraced(ctx, tool, surface, call.Args)
+		span.Outcome, span.Duration, span.Error = ran.Outcome, ran.Duration, ran.Error
+		if recErr := tr.record(ctx, span); recErr != nil {
 			return nil, nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 		}
 		if err != nil {
@@ -412,7 +408,14 @@ func (tr *ToolRunner) Finish(ctx context.Context, call Call, ask Ask, outcome ob
 	// An approved call runs under the same timeout an allowed one does.
 	// The wait for a person is not part of it: the deadline starts here,
 	// when the tool starts, not when the question was raised.
-	writes, err := tr.execute(ctx, tool, ask.Surface, call.Args)
+	//
+	// What followed goes on the ask span the way it goes on an allow's,
+	// since the approved call ran and could fail like any other.
+	if err := checkRecordable(ctx, tool.Name, span); err != nil {
+		return nil, err
+	}
+	writes, ran, err := tr.executeTraced(ctx, tool, ask.Surface, call.Args)
+	span.Outcome, span.Duration, span.Error = ran.Outcome, ran.Duration, ran.Error
 	if recErr := tr.record(ctx, span); recErr != nil {
 		return nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 	}
@@ -573,9 +576,59 @@ func (tr *ToolRunner) execute(ctx context.Context, tool Tool, surface string, ar
 	return o.writes, nil
 }
 
+// executeTraced is execute, also reporting what followed in the shape a
+// span records it: the outcome, how long the call ran, and the error text
+// of a call that did not complete. The text goes on the span as it is and
+// nothing reads it back to decide anything: a server wrote it, and the
+// Recorder bounds it (see observability.Span.Error).
+func (tr *ToolRunner) executeTraced(ctx context.Context, tool Tool, surface string, args map[string]any) (engine.Writes, observability.Span, error) {
+	started := time.Now()
+	writes, err := tr.execute(ctx, tool, surface, args)
+	ran := observability.Span{Outcome: observability.OutcomeRan, Duration: time.Since(started)}
+	var timedOut *TimeoutError
+	switch {
+	case errors.As(err, &timedOut):
+		ran.Outcome = observability.OutcomeTimedOut
+	case err != nil:
+		ran.Outcome = observability.OutcomeFailed
+	}
+	if err != nil {
+		ran.Error = err.Error()
+	}
+	return writes, ran, err
+}
+
+// record traces span, placed at the node attempt ctx belongs to by
+// observability.Span.At with engine.Where's values. Every span this package
+// records passes through here, so a call an agent loop dispatched is placed
+// the same way one a tool node made is, with nothing passed down but the
+// context the executor built.
+//
+// The write ignores ctx's cancellation and keeps its values. A run
+// cancelled while a handler ran, by Ctrl-C or by the daemon, still has a
+// call whose side effect happened, and a recorder refusing the write on a
+// dead context would leave that call untraced, which is the one outcome
+// this package exists to rule out. internal/mcp's server records the same
+// way for the same reason.
 func (tr *ToolRunner) record(ctx context.Context, span observability.Span) error {
-	_, err := tr.Recorder.Record(ctx, span)
+	_, err := tr.Recorder.Record(context.WithoutCancel(ctx), span.At(engine.Where(ctx)))
 	return err
+}
+
+// checkRecordable refuses a call before it runs when the span that would
+// record it is one the Recorder would refuse, for any reason knowable
+// before the call runs: its rule, its verdict and ask, and where ctx
+// places it. Recording comes after the handler, so without this check an
+// inconsistent context would let the handler's side effect happen and
+// then fail on the span, which is a call that ran untraced. The outcome
+// is not known yet, so the check assumes the call ran, which is the shape
+// every outcome shares.
+func checkRecordable(ctx context.Context, tool string, span observability.Span) error {
+	span.Outcome = observability.OutcomeRan
+	if err := span.At(engine.Where(ctx)).Validate(); err != nil {
+		return fmt.Errorf("tool %q: not running a call its span could not record: %w", tool, err)
+	}
+	return nil
 }
 
 // ruleText renders the rule a decision named for the Ask. A nil rule means

@@ -100,6 +100,15 @@ type Checkpoint struct {
 	// visits repeatedly does not exhaust a budget meant for failures.
 	Attempts map[string]int
 
+	// Entries names, for a node in Next that is partway through an entry,
+	// the Step at which that entry began (see engine.Entry). A node is
+	// partway through when it continues an agent loop with Result.More, or
+	// when a park will rerun its super-step on resume. Every other node in
+	// Next is entered by the step that runs it and has no entry here.
+	// Fork and Rewind drop it, since it holds seqs of the history they
+	// copy from, and a terminal checkpoint holds none, having no Next.
+	Entries map[string]int
+
 	// Settled tracks arrivals at a wait-mode join still in progress. For
 	// each such node it names the predecessors that have arrived, meaning
 	// their own route named the join as a target. The node joins Next
@@ -155,6 +164,17 @@ type Checkpoint struct {
 	// existed reads back empty, which means unknown and never changed.
 	Fingerprint string
 
+	// Error is what failed the run, on a StatusFailed checkpoint, and
+	// empty on every other. It is the same error Run returned alongside
+	// that checkpoint, kept because the caller that printed it may be long
+	// gone by the time someone opens the thread to ask why it stopped.
+	// A node failure lists every attempt's message, each cut to
+	// textlimit.MaxBytes, so the field is bounded by the retry
+	// budget rather than by what a server chose to send. It is untrusted
+	// text all the same, and anything handing it to a model has to treat
+	// it that way.
+	Error string
+
 	CreatedAt time.Time
 }
 
@@ -179,6 +199,12 @@ func (c *Checkpoint) Clone() *Checkpoint {
 		out.Attempts = make(map[string]int, len(c.Attempts))
 		for k, v := range c.Attempts {
 			out.Attempts[k] = v
+		}
+	}
+	if c.Entries != nil {
+		out.Entries = make(map[string]int, len(c.Entries))
+		for k, v := range c.Entries {
+			out.Entries[k] = v
 		}
 	}
 	if c.Settled != nil {

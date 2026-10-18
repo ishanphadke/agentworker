@@ -4,7 +4,13 @@ import "context"
 
 type ctxKey int
 
-const ctxKeyThreadID ctxKey = iota
+const (
+	ctxKeyThreadID ctxKey = iota
+	ctxKeyNodeID
+	ctxKeyAttempt
+	ctxKeyEntry
+	ctxKeyStep
+)
 
 // ThreadID returns the id of the thread a Runner is executing under. Run
 // sets it once, before the super-step loop starts, so it is available to
@@ -29,4 +35,120 @@ func ThreadID(ctx context.Context) (string, bool) {
 // cannot set it cannot trace or write.
 func WithThreadID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, ctxKeyThreadID, id)
+}
+
+// NodeID returns the id of the node whose attempt a Runner is executing.
+// The executor sets it on the context it hands the Runner for each attempt,
+// so a Runner sees its own node and never a sibling's, and so does anything
+// the Runner passes that context on to. An agent loop handing it to
+// internal/tools' Dispatch is the case it exists for: a span, a permission
+// scope or a transcript marker can say which node a tool call came from
+// without the call carrying it.
+//
+// It is unset outside a node attempt, such as on a composition root that
+// dispatches tool calls with no run in front of them (see WithThreadID).
+func NodeID(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(ctxKeyNodeID).(string)
+	return id, ok
+}
+
+// Attempt returns which attempt at its node a Runner is executing, counted
+// from 1. It is set alongside NodeID.
+//
+// It is the retry budget's count (see Checkpoint.Attempts) plus one: the
+// failed runs of this node in this thread so far, plus one. That makes it
+// stable across a park and a later process, since it is read from the
+// checkpoint, and it is the number a node failure's message gives each
+// attempt.
+//
+// It is not an identity. A success costs the budget nothing, so the
+// number repeats:
+//   - A cycle that enters the node again after it succeeded starts at the
+//     same number the successful attempt had. Entry tells the two apart.
+//   - A rewind restores the budget, so attempts after it reuse numbers the
+//     abandoned history already used. Entry tells those apart too, since a
+//     rewind appends and the node is entered again at a newer seq.
+//   - A park reruns its whole super-step on resume, so a sibling that had
+//     already succeeded in that step runs again under the same entry and
+//     the same number. Step tells the two runs apart.
+//
+// A failed attempt's number is never reused within its entry, since the
+// failure is what advances the count. So node, Entry and Attempt name one
+// failed attempt, and node, Step and Attempt name one run of any attempt.
+//
+// Both hold for every step whose checkpoint was saved. A process that
+// stops between running a step and saving its checkpoint, a crash for
+// instance, leaves no record that the step ran, and the next Run runs it
+// again from the same checkpoint: under the same Step, with the same
+// count, so its attempts repeat node, Step and Attempt, and a failure that
+// was never saved repeats node, Entry and Attempt. Spans recorded during
+// the lost run stay in the store. A consumer looking attempts up, such as
+// a retry's memory of its previous attempt, has to tolerate duplicates,
+// for instance by preferring the spans with the highest Seq, which are
+// the rerun's.
+func Attempt(ctx context.Context) (int, bool) {
+	n, ok := ctx.Value(ctxKeyAttempt).(int)
+	return n, ok
+}
+
+// Entry returns which entry into its node a Runner's attempt belongs to:
+// the Step of the super-step in which the node was entered. It is set
+// alongside NodeID.
+//
+// An entry spans every attempt the node makes before it routes onward,
+// including retries, the super-steps an agent loop continues across with
+// Result.More, and the super-step a park reruns on resume. A node entered
+// again, by a cycle or an error route, gets a new one, and so does a node
+// carrying on after a Rewind or in a Fork, since both drop the entries
+// they copy. Checkpoint seqs only grow within a thread, a rewind included,
+// since a rewind appends, so two entries of one thread never share a
+// number.
+func Entry(ctx context.Context) (int, bool) {
+	n, ok := ctx.Value(ctxKeyEntry).(int)
+	return n, ok
+}
+
+// Step returns which super-step a Runner's attempt runs in: the Seq of the
+// checkpoint that super-step writes, whether that checkpoint is the step's
+// result, a park, a failure or a cancellation. It is set alongside NodeID.
+//
+// It is what tells apart two runs of one attempt. A park discards its
+// super-step and reruns it on resume, under a later Step.
+func Step(ctx context.Context) (int, bool) {
+	n, ok := ctx.Value(ctxKeyStep).(int)
+	return n, ok
+}
+
+// withEntry returns ctx carrying entry and step as what Entry and Step
+// report.
+func withEntry(ctx context.Context, entry, step int) context.Context {
+	ctx = context.WithValue(ctx, ctxKeyEntry, entry)
+	return context.WithValue(ctx, ctxKeyStep, step)
+}
+
+// withAttempt returns ctx carrying node and attempt as what NodeID and
+// Attempt report.
+func withAttempt(ctx context.Context, node string, attempt int) context.Context {
+	ctx = context.WithValue(ctx, ctxKeyNodeID, node)
+	return context.WithValue(ctx, ctxKeyAttempt, attempt)
+}
+
+// Where returns all four of NodeID, Attempt, Entry and Step at once, in
+// the order observability.Span.At takes them, so a producer recording a
+// span from inside a Runner places it in one line,
+// span.At(engine.Where(ctx)), and every producer places spans by one rule.
+// Outside a node attempt it returns "" and zeros, which At leaves as an
+// unplaced span.
+//
+// It returns plain values rather than a span because the engine depends
+// on no package that defines one (see README.md).
+func Where(ctx context.Context) (node string, attempt, entry, step int) {
+	node, ok := NodeID(ctx)
+	if !ok {
+		return "", 0, 0, 0
+	}
+	attempt, _ = Attempt(ctx)
+	entry, _ = Entry(ctx)
+	step, _ = Step(ctx)
+	return node, attempt, entry, step
 }
