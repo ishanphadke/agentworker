@@ -61,6 +61,15 @@ type Runner struct {
 	// transcribe). Empty keeps none, which is what a registry built to
 	// describe nodes rather than run them wants.
 	Transcripts string
+
+	// Spans is where a retry looks up what the failed attempt it follows
+	// did, so it can open with the calls that succeeded on it (see
+	// retryNote). NewRunner sets it to Tools' Recorder when that recorder
+	// can also be read, so the calls a retry is told about are the ones
+	// dispatch recorded. Nil leaves a retry with the previous attempt's
+	// error alone, and the retry's opening message says the calls are
+	// unknown.
+	Spans observability.Reader
 }
 
 var (
@@ -81,7 +90,11 @@ func NewRunner(m *models.Runner, t *tools.ToolRunner) (*Runner, error) {
 	if t == nil {
 		return nil, errors.New("agents: NewRunner needs a tool runner; an agent's calls must go through the same chokepoint a tool node's do")
 	}
-	return &Runner{Models: m, Tools: t}, nil
+	r := &Runner{Models: m, Tools: t}
+	if spans, ok := t.Recorder.(observability.Reader); ok {
+		r.Spans = spans
+	}
+	return r, nil
 }
 
 // BudgetError reports that an agent node's loop stopped because it had
@@ -212,6 +225,12 @@ const nudge = "Your last turn ended after reasoning, with no answer and no tool 
 // or calls finish, the budget stops it, or a tool call needs a person,
 // which parks the run.
 //
+// A retry starts from the prompt too, with a record of the failed attempt
+// it follows after it: that attempt's error and the calls that succeeded
+// on it (see retryNote). The failed attempt's conversation is not resumed,
+// but its effects may still be in place, and a retry that starts blind can
+// repeat the failure the first attempt set up for it.
+//
 // The loop runs to its end inside one call rather than returning
 // Result.More between iterations. More keeps the node active for another
 // super-step, but a node has nowhere to leave its conversation between
@@ -227,7 +246,7 @@ func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engi
 	if a.Prompt == "" {
 		return engine.Result{}, fmt.Errorf("agents: node %q has no prompt, so its loop has nothing to start from", n.ID)
 	}
-	p := Park{Conversation: []models.Message{{Role: models.RoleUser, Content: a.Prompt}}}
+	p := Park{Conversation: []models.Message{{Role: models.RoleUser, Content: r.opening(ctx, n, a.Prompt)}}}
 	// The prompt is the first line any run of the node writes, so it is
 	// the line that marks where the run starts.
 	if err := r.transcribe(ctx, n, &p, func(l *messageLine) { l.NodeStart = true }); err != nil {
