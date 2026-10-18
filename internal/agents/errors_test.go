@@ -415,6 +415,26 @@ func TestBoundedCutsAtACharacterBoundary(t *testing.T) {
 	if short := "short"; bounded(short) != short {
 		t.Errorf("bounded changed a short string")
 	}
+	// Exactly at the bound is within it, and comes back unchanged.
+	if exact := strings.Repeat("x", maxFedBack); bounded(exact) != exact {
+		t.Errorf("bounded changed a string of exactly %d bytes", maxFedBack)
+	}
+}
+
+// Reasoning with no finish_reason at all is not re-prompted: E2 re-prompts
+// only a normal stop, and a server that says nothing about why it stopped
+// has not said that.
+func TestReasoningWithNoFinishReasonIsNotReprompted(t *testing.T) {
+	_, err, model, _ := runPicky(t, "thought-unreported", []string{
+		fmt.Sprintf(`{"choices":[{"message":{"content":"","reasoning":"hmm"}}],%s}`, usage(10)),
+		finishes("never reached", 10),
+	})
+	if err == nil || !strings.Contains(err.Error(), "finish_reason not reported, 0 content chars, 3 reasoning chars") {
+		t.Fatalf("Run err = %v, want the node failed with the empty turn described", err)
+	}
+	if got := len(model.requests()); got != 1 {
+		t.Errorf("the model was called %d times, want 1", got)
+	}
 }
 
 // E1: an empty turn's failure names what the response held, here the
