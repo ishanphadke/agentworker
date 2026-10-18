@@ -75,6 +75,17 @@ func NodeID(ctx context.Context) (string, bool) {
 // A failed attempt's number is never reused within its entry, since the
 // failure is what advances the count. So node, Entry and Attempt name one
 // failed attempt, and node, Step and Attempt name one run of any attempt.
+//
+// Both hold for every step whose checkpoint was saved. A process that
+// stops between running a step and saving its checkpoint, a crash for
+// instance, leaves no record that the step ran, and the next Run runs it
+// again from the same checkpoint: under the same Step, with the same
+// count, so its attempts repeat node, Step and Attempt, and a failure that
+// was never saved repeats node, Entry and Attempt. Spans recorded during
+// the lost run stay in the store. A consumer looking attempts up, such as
+// a retry's memory of its previous attempt, has to tolerate duplicates,
+// for instance by preferring the spans with the highest Seq, which are
+// the rerun's.
 func Attempt(ctx context.Context) (int, bool) {
 	n, ok := ctx.Value(ctxKeyAttempt).(int)
 	return n, ok
@@ -87,12 +98,11 @@ func Attempt(ctx context.Context) (int, bool) {
 // An entry spans every attempt the node makes before it routes onward,
 // including retries, the super-steps an agent loop continues across with
 // Result.More, and the super-step a park reruns on resume. A node entered
-// again, by a cycle or an error route, gets a new one. Checkpoint seqs only
-// grow within a thread, a rewind included, since a rewind appends, so two
-// entries of one thread never share a number. The one way two runs share
-// an entry without being one history is a rewind onto a checkpoint written
-// inside the node, partway through an agent loop: the rewound run carries
-// on that entry, and Step tells it apart from the run it replaced.
+// again, by a cycle or an error route, gets a new one, and so does a node
+// carrying on after a Rewind or in a Fork, since both drop the entries
+// they copy. Checkpoint seqs only grow within a thread, a rewind included,
+// since a rewind appends, so two entries of one thread never share a
+// number.
 func Entry(ctx context.Context) (int, bool) {
 	n, ok := ctx.Value(ctxKeyEntry).(int)
 	return n, ok

@@ -105,6 +105,8 @@ type Checkpoint struct {
 	// partway through when it continues an agent loop with Result.More, or
 	// when a park will rerun its super-step on resume. Every other node in
 	// Next is entered by the step that runs it and has no entry here.
+	// Fork and Rewind drop it, since it holds seqs of the history they
+	// copy from, and a terminal checkpoint holds none, having no Next.
 	Entries map[string]int
 
 	// Settled tracks arrivals at a wait-mode join still in progress. For

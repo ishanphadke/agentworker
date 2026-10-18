@@ -13,10 +13,12 @@ import (
 )
 
 // move is what one run of a node does under scriptedAgent: dispatch each
-// label as a call to the note tool, then fail or take route.
+// label as a call to the note tool, then fail, continue with More the way
+// an agent loop does, or take route.
 type move struct {
 	calls []string
 	fail  bool
+	more  bool
 	route string
 }
 
@@ -38,6 +40,9 @@ func note(label string) Call { return Call{Tool: "note", Args: map[string]any{"l
 func (a *scriptedAgent) finish(id string, m move) (engine.Result, error) {
 	if m.fail {
 		return engine.Result{}, fmt.Errorf("%s failed", id)
+	}
+	if m.more {
+		return engine.Result{More: true}, nil
 	}
 	return engine.Result{Route: m.route}, nil
 }
@@ -108,10 +113,16 @@ func newIdentityRig(t *testing.T, def string, plan func(string, int) move) *iden
 	}
 }
 
-// spans reads every span of the thread back from the store.
+// spans reads every span of thread t1 back from the store.
 func (r *identityRig) spans(t *testing.T) []observability.Span {
 	t.Helper()
-	got, err := r.rec.Spans(context.Background(), observability.Filter{SessionID: "t1"})
+	return r.spansOf(t, "t1")
+}
+
+// spansOf reads every span of thread back from the store.
+func (r *identityRig) spansOf(t *testing.T, thread string) []observability.Span {
+	t.Helper()
+	got, err := r.rec.Spans(context.Background(), observability.Filter{SessionID: thread})
 	if err != nil {
 		t.Fatalf("Spans: %v", err)
 	}

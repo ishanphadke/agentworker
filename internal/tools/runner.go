@@ -290,17 +290,19 @@ func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *
 		// with goes on the span as its Outcome, never as a different
 		// verdict: a Deny here would name the allowing rule as the one
 		// that refused the call.
-		writes, ran, err := tr.executeTraced(ctx, tool, surface, call.Args)
-		if recErr := tr.record(ctx, observability.Span{
+		span := observability.Span{
 			SessionID: threadID,
 			Tool:      tool.Name,
 			Surface:   surface,
 			Verdict:   permissions.VerdictAllow,
 			Rule:      decision.Rule,
-			Outcome:   ran.Outcome,
-			Duration:  ran.Duration,
-			Error:     ran.Error,
-		}); recErr != nil {
+		}
+		if err := checkRecordable(ctx, tool.Name, span); err != nil {
+			return nil, nil, err
+		}
+		writes, ran, err := tr.executeTraced(ctx, tool, surface, call.Args)
+		span.Outcome, span.Duration, span.Error = ran.Outcome, ran.Duration, ran.Error
+		if recErr := tr.record(ctx, span); recErr != nil {
 			return nil, nil, fmt.Errorf("tool %q: recording span: %w", tool.Name, recErr)
 		}
 		if err != nil {
@@ -392,6 +394,9 @@ func (tr *ToolRunner) Finish(ctx context.Context, call Call, ask Ask, outcome ob
 	//
 	// What followed goes on the ask span the way it goes on an allow's,
 	// since the approved call ran and could fail like any other.
+	if err := checkRecordable(ctx, tool.Name, span); err != nil {
+		return nil, err
+	}
 	writes, ran, err := tr.executeTraced(ctx, tool, ask.Surface, call.Args)
 	span.Outcome, span.Duration, span.Error = ran.Outcome, ran.Duration, ran.Error
 	if recErr := tr.record(ctx, span); recErr != nil {
@@ -554,10 +559,6 @@ func (tr *ToolRunner) execute(ctx context.Context, tool Tool, surface string, ar
 	return o.writes, nil
 }
 
-// record traces span, placed at the node attempt ctx belongs to by
-// observability.Span.At with engine.Where's values. Every span this package records passes through here, so
-// a call an agent loop dispatched is located the same way one a tool node
-// made is, with nothing passed down but the context the executor built.
 // executeTraced is execute, also reporting what followed in the shape a
 // span records it: the outcome, how long the call ran, and the error text
 // of a call that did not complete. The text goes on the span as it is and
@@ -580,9 +581,30 @@ func (tr *ToolRunner) executeTraced(ctx context.Context, tool Tool, surface stri
 	return writes, ran, err
 }
 
+// record traces span, placed at the node attempt ctx belongs to by
+// observability.Span.At with engine.Where's values. Every span this package
+// records passes through here, so a call an agent loop dispatched is placed
+// the same way one a tool node made is, with nothing passed down but the
+// context the executor built.
 func (tr *ToolRunner) record(ctx context.Context, span observability.Span) error {
 	_, err := tr.Recorder.Record(ctx, span.At(engine.Where(ctx)))
 	return err
+}
+
+// checkRecordable refuses a call before it runs when the span that would
+// record it is one the Recorder would refuse, for any reason knowable
+// before the call runs: its rule, its verdict and ask, and where ctx
+// places it. Recording comes after the handler, so without this check an
+// inconsistent context would let the handler's side effect happen and
+// then fail on the span, which is a call that ran untraced. The outcome
+// is not known yet, so the check assumes the call ran, which is the shape
+// every outcome shares.
+func checkRecordable(ctx context.Context, tool string, span observability.Span) error {
+	span.Outcome = observability.OutcomeRan
+	if err := span.At(engine.Where(ctx)).Validate(); err != nil {
+		return fmt.Errorf("tool %q: not running a call its span could not record: %w", tool, err)
+	}
+	return nil
 }
 
 // ruleText renders the rule a decision named for the Ask. A nil rule means

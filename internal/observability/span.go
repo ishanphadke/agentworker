@@ -155,7 +155,11 @@ type Span struct {
 	// Attempt alone repeats (see engine.Attempt). Within a session, Node,
 	// Entry and Attempt name one failed attempt, which is the lookup a
 	// retry's memory of its previous attempt needs, and Node, Step and
-	// Attempt name one run of any attempt.
+	// Attempt name one run of any attempt. Both hold for every step whose
+	// checkpoint was saved. A step rerun because its process stopped
+	// before saving it, a crash for instance, repeats the lost run's
+	// values, whose spans are still here, so a consumer has to tolerate
+	// duplicates, for instance by preferring the highest Seq.
 	//
 	// The four are set together or not at all. They are unset on a span
 	// recorded outside a node attempt, such as a call dispatched with no
