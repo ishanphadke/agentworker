@@ -50,6 +50,12 @@ nodes:
       For each claim, find a primary source that confirms or contradicts it.
       Record what you found, including when you found nothing.
     tools: [web_fetch, archive_search]
+    # Only what outputs names is state. Every page web_fetch reads reaches
+    # the model and the transcript and stays out of the checkpoint, and
+    # each archive_search result is collected into evidence, which is
+    # append-reduced because the loop may search once per claim.
+    outputs:
+      archive_search: evidence
     budget:
       tokens: 80000
     retry:

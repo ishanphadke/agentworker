@@ -245,6 +245,22 @@ func (c *cloner) mark(key reference, copied reflect.Value) {
 // Writes is what one node produced in a step, keyed by channel.
 type Writes map[string]any
 
+// Several is one node's several writes to one channel in one step, in the
+// order it made them. Merge folds each through the channel's reducer in
+// turn, as if each had been written on its own: append collects every one,
+// replace keeps the last, and add sums them.
+//
+// It exists for an agent node, whose loop can call one tool several times
+// before the node returns. A node returns one value per channel, and the
+// loop cannot pick that value itself, since collecting the results is
+// right for an append channel and keeping the last is right for a replace
+// one, and a Runner is never shown the graph's reducers.
+//
+// It is still one node's write, so it does not count as a second writer
+// of a replace channel in the same step. It never reaches the state
+// itself: what Merge stores is what the reducer made of its elements.
+type Several []any
+
 // Merge folds the writes from one super-step into state, applying each
 // channel's reducer.
 //
@@ -317,6 +333,16 @@ func sortedWriteKeys(w Writes) []string {
 
 // reduce combines an incoming write with the value already in a channel.
 func reduce(c Channel, current, incoming any) (any, error) {
+	if several, ok := incoming.(Several); ok {
+		for _, v := range several {
+			merged, err := reduce(c, current, v)
+			if err != nil {
+				return nil, err
+			}
+			current = merged
+		}
+		return current, nil
+	}
 	switch c.Reducer {
 	case ReducerReplace:
 		return incoming, nil

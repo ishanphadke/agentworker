@@ -56,6 +56,8 @@ nodes:
     model: smart
     prompt: Record a word.
     tools: [picky]
+    outputs:
+      result: result
     budget:
       tokens: 1000
 `

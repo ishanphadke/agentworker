@@ -7,6 +7,10 @@
 // independent of each other by design, and the loop is the one thing that
 // needs both: the provider that answers and the chokepoint that acts.
 // Putting it in either would make that package import the other.
+//
+// Every tool result reaches the model as the call's answer and the
+// transcript as a line, and only the ones the node's outputs map names
+// reach state (see engine.AgentNode.Outputs and outputs.go).
 package agents
 
 import (
@@ -129,12 +133,20 @@ func (e *BudgetError) Error() string {
 // Spent is the tokens counted against the node's budget so far. Left
 // behind, a run parked overnight would come back with a fresh budget.
 //
-// Writes are what the loop's earlier tool calls produced. They are
-// returned as the node's writes when the loop finishes, so they have to
-// survive the wait; the alternative, re-running those calls, would repeat
-// side effects a person already lived through. They round-trip through
+// Outputs are the results of the loop's earlier tool calls that the node's
+// outputs map keeps, keyed by the graph's channel, every call's result in
+// the order the calls ran. They are returned as the node's writes when the
+// loop finishes, so they have to survive the wait; the alternative,
+// re-running those calls, would repeat side effects a person already
+// lived through. A result the node does not map is not kept here, since
+// it is not state (see engine.AgentNode.Outputs). They round-trip through
 // JSON like everything else here, which costs the same numeric precision
 // engine.Answer.Writes already costs (agentworker-2bq).
+//
+// The field was "writes", holding every channel any call wrote, before
+// agent nodes stopped writing unmapped results. A payload parked under
+// that shape resumes with its earlier results dropped rather than failing
+// to decode, which is the new rule applied to them.
 //
 // Transcribed is how many of Conversation's messages the thread's
 // transcript file already holds. It travels so the process that resumes
@@ -157,7 +169,7 @@ type Park struct {
 	Pending       []models.ToolCall `json:"pending"`
 	Ask           tools.Ask         `json:"ask"`
 	Spent         int               `json:"spent"`
-	Writes        engine.Writes     `json:"writes,omitempty"`
+	Outputs       map[string][]any  `json:"outputs,omitempty"`
 	Transcribed   int               `json:"transcribed"`
 	Failures      int               `json:"failures,omitempty"`
 	TurnFailed    bool              `json:"turn_failed,omitempty"`
@@ -271,7 +283,7 @@ func (r *Runner) Resume(ctx context.Context, n *engine.Node, s *engine.State, an
 		}
 	} else {
 		p.TurnSucceeded = true
-		p.record(call, writes)
+		p.record(n, call, writes)
 	}
 	p.Pending = p.Pending[1:]
 
@@ -377,7 +389,7 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 			// was offered finish and stopped without calling it, this is
 			// an empty route too, and the executor refuses that rather
 			// than this loop choosing on the model's behalf.
-			return engine.Result{Writes: p.Writes}, nil
+			return engine.Result{Writes: p.writes()}, nil
 		}
 		if offersFinish(n) {
 			route, called, err := finishCalled(n, turn.ToolCalls)
@@ -385,7 +397,7 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 				return engine.Result{}, err
 			}
 			if called {
-				return engine.Result{Writes: p.Writes, Route: route}, nil
+				return engine.Result{Writes: p.writes(), Route: route}, nil
 			}
 		}
 		p.Pending = turn.ToolCalls
@@ -451,7 +463,7 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 			return true, nil
 		}
 		p.TurnSucceeded = true
-		p.record(call, writes)
+		p.record(n, call, writes)
 		// Each result reaches the transcript before the next call runs,
 		// so a park or a death mid-turn leaves the results the turn
 		// already had.
@@ -630,24 +642,11 @@ func (r *Runner) emptyTurn(ctx context.Context, n *engine.Node, p *Park, empty *
 	return r.failTurn(ctx, n, p, t)
 }
 
-// record files what one allowed call produced: into the writes the node
-// will return, and into the conversation as the result the model reads
-// next.
-//
-// Later writes to a channel win over earlier ones, because a node returns
-// one value per channel and the engine's reducers run once per node per
-// step. A loop that wrote the same channel twice under an add reducer
-// would lose the first amount, which is the honest limit of an agent node
-// feeding a channel a graph also accumulates into.
-func (p *Park) record(call models.ToolCall, writes engine.Writes) {
-	if len(writes) > 0 {
-		if p.Writes == nil {
-			p.Writes = engine.Writes{}
-		}
-		for channel, v := range writes {
-			p.Writes[channel] = v
-		}
-	}
+// record files what one allowed call produced: into the conversation as
+// the result the model reads next, whatever it was, and into the node's
+// writes only as far as the node's outputs map names it (see keep).
+func (p *Park) record(n *engine.Node, call models.ToolCall, writes engine.Writes) {
+	p.keep(n, writes)
 	p.Conversation = append(p.Conversation, models.ToolResult(call, renderWrites(writes)))
 }
 

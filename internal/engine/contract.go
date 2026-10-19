@@ -106,6 +106,47 @@ type Describer interface {
 	Describes(n *Node) bool
 }
 
+// Diagnoser reports what a Runner can check about a node that is neither
+// an argument it reads nor a channel it writes.
+//
+// An agent node is the case it exists for. Its outputs map is keyed by the
+// channels its tools write, and only the tool registry knows which those
+// are, so whether a key names anything is a question for the runner that
+// holds the registry. That runner may also be unable to answer: a tool
+// mounted over MCP is in the registry a run builds and not in the one
+// validate builds, and a key that only such a tool could write is one it
+// can warn about and cannot refuse.
+//
+// A runner may also need the rest of the graph to judge one node. A graph
+// written before agent nodes stopped storing unmapped tool results
+// declares a channel per tool and maps none, and saying so needs the
+// graph's channels and whether any other node writes them. So Diagnose is
+// handed the graph and writers, which names, for each channel, every node
+// whose Contract declares a write to it.
+//
+// Optional and checked by type assertion, the way Contract is. Registry
+// implements it by delegating to the backend for the node's kind.
+type Diagnoser interface {
+	Diagnose(g *Graph, n *Node, writers map[string][]string) []Diagnostic
+}
+
+var _ Diagnoser = (*Registry)(nil)
+
+// Diagnose implements Diagnoser, dispatching the way Writes does. It lives
+// beside the interface rather than with Registry's other delegations so
+// the one optional check this file adds is read in one place.
+func (r *Registry) Diagnose(g *Graph, n *Node, writers map[string][]string) []Diagnostic {
+	backend, err := r.backend(n)
+	if err != nil {
+		return nil
+	}
+	d, ok := backend.(Diagnoser)
+	if !ok {
+		return nil
+	}
+	return d.Diagnose(g, n, writers)
+}
+
 // Severity separates a problem the author can fix from one they may not be
 // able to yet.
 type Severity int
@@ -170,6 +211,11 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 		return nil
 	}
 	describer, _ := r.(Describer)
+	diagnoser, _ := r.(Diagnoser)
+	var writers map[string][]string
+	if diagnoser != nil {
+		writers = declaredWriters(g, c)
+	}
 
 	var out []Diagnostic
 	add := func(s Severity, id, format string, args ...any) {
@@ -178,6 +224,9 @@ func ValidateContracts(g *Graph, r Runner) []Diagnostic {
 
 	for i := range g.Nodes {
 		n := &g.Nodes[i]
+		if diagnoser != nil {
+			out = append(out, diagnoser.Diagnose(g, n, writers)...)
+		}
 
 		required, writes := c.RequiredArgs(n), c.Writes(n)
 		if required == nil && writes == nil {
@@ -316,6 +365,19 @@ func validateSuperStepWrites(g *Graph, c Contract, add func(Severity, string, st
 			add(Warning, nodes[0], "writes channel %q, which %v also writes, and node %q joins on all of them: its replace reducer cannot combine two writes, so the join reads whichever branch ran last, and a run landing them in one super-step stops at the merge barrier", name, nodes[1:], n.ID)
 		}
 	}
+}
+
+// declaredWriters maps each channel to the nodes whose Contract declares a
+// write to it, in node order.
+func declaredWriters(g *Graph, c Contract) map[string][]string {
+	out := map[string][]string{}
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		for _, name := range sortedWriteKinds(c.Writes(n)) {
+			out[name] = append(out[name], n.ID)
+		}
+	}
+	return out
 }
 
 // activatedTogether drops the targets a route names but does not put into

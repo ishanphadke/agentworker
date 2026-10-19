@@ -207,12 +207,31 @@ type ModelNode struct {
 // with any successful call resets the count. Consecutive rather than
 // total, so a model that fails, corrects itself and later fails at
 // something unrelated is not penalised for the first.
+//
+// Outputs is the only source of writes, as it is on a ModelNode. A tool
+// result reaches the model through the conversation and the operator
+// through the transcript, and neither needs it in state, so a result
+// Outputs does not name is not written: a file body a tool read is not
+// checkpointed as durable state, and the graph declares no channel per
+// tool. Outputs uses the mapping SubgraphNode.Outputs uses. The key is the
+// channel a tool writes, which is the tool's own name for its result: a
+// mounted MCP tool writes one channel named after itself, and a native
+// tool lists its channels in tools.Tool.Channels. The value is the
+// graph's channel.
+//
+// A tool may be called several times in one entry, and every result is
+// folded into the graph's channel in the order the calls ran, as if each
+// had been written on its own (see Several). An append channel collects
+// all of them. A replace channel holds the last. Two keys mapped onto one
+// replace channel are refused at load, since which tool's result it held
+// would depend on the order the model happened to call them in.
 type AgentNode struct {
 	Model                string
 	Prompt               string
 	Tools                []string
 	Budget               Budget
 	MaxConsecutiveErrors int
+	Outputs              map[string]string
 }
 
 // DefaultMaxConsecutiveErrors is the AgentNode.MaxConsecutiveErrors an

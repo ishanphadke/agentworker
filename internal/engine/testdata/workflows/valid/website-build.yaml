@@ -30,6 +30,11 @@ nodes:
       Gather what the site needs to say: audience, competitors, and the
       claims we can actually support.
     tools: [web_fetch, notes_append]
+    # notes_append is what fills research_notes, which write_copy reads.
+    # Only what outputs names is state: every page web_fetch reads reaches
+    # the model and the transcript and stays out of the checkpoint.
+    outputs:
+      notes_append: research_notes
     budget:
       tokens: 100000
     routes: [gathered]

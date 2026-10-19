@@ -160,7 +160,7 @@ func mustRuleSet(t *testing.T, deny, ask, allow []string) permissions.RuleSet {
 }
 
 // loopGraph is the graph every loop test runs: one agent node with two
-// tools whose writes land in two channels, so what the loop did is
+// tools whose results it maps into two channels, so what the loop did is
 // readable off the final state.
 const loopGraph = `
 version: v1
@@ -177,6 +177,9 @@ nodes:
     model: smart
     prompt: Upper-case the word hello, then add two and three.
     tools: [uppercase, add]
+    outputs:
+      result: result
+      sum: sum
     budget:
       tokens: 1000
 `

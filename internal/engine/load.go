@@ -332,7 +332,7 @@ var allowedFields = map[NodeKind]map[string]bool{
 	KindFunction: {"fn": true, "args": true},
 	KindTool:     {"tool": true, "args": true},
 	KindModel:    {"model": true, "prompt": true, "inputs": true, "output_schema": true, "outputs": true},
-	KindAgent:    {"model": true, "prompt": true, "tools": true, "budget": true, "max_consecutive_errors": true},
+	KindAgent:    {"model": true, "prompt": true, "tools": true, "budget": true, "max_consecutive_errors": true, "outputs": true},
 	KindHuman:    {"prompt": true, "expires": true},
 	KindSubgraph: {"source": true, "inputs": true, "outputs": true},
 }
@@ -403,7 +403,7 @@ func (w wireNode) toNode(id string) (Node, error) {
 	case KindModel:
 		n.Model = &ModelNode{Model: w.Model, Prompt: w.Prompt, Inputs: w.Inputs, OutputSchema: w.OutputSchema, Outputs: w.Outputs}
 	case KindAgent:
-		a := &AgentNode{Model: w.Model, Prompt: w.Prompt, Tools: w.Tools}
+		a := &AgentNode{Model: w.Model, Prompt: w.Prompt, Tools: w.Tools, Outputs: w.Outputs}
 		if w.Budget != nil {
 			a.Budget = Budget{Tokens: w.Budget.Tokens}
 		}

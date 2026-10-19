@@ -93,9 +93,9 @@ func TestParkPayloadCarriesTheWholeLoop(t *testing.T) {
 	if p.Spent != 50 {
 		t.Errorf("Spent = %d, want 50: a run parked overnight must not come back with a fresh budget", p.Spent)
 	}
-	wantWrites := engine.Writes{"result": "HELLO"}
-	if !reflect.DeepEqual(p.Writes, wantWrites) {
-		t.Errorf("Writes = %#v, want %#v: what the call that already ran produced", p.Writes, wantWrites)
+	wantOutputs := map[string][]any{"result": {"HELLO"}}
+	if !reflect.DeepEqual(p.Outputs, wantOutputs) {
+		t.Errorf("Outputs = %#v, want %#v: what the call that already ran produced", p.Outputs, wantOutputs)
 	}
 
 	if spans := rec.all(); len(spans) != 1 || spans[0].Verdict != permissions.VerdictAllow {
@@ -271,7 +271,7 @@ func TestParkRoundTripsThroughJSON(t *testing.T) {
 		Pending: []models.ToolCall{{ID: "c2", Name: "uppercase", Arguments: map[string]any{"text": "hi"}}},
 		Ask:     tools.Ask{Tool: "uppercase", Surface: "hi", Rule: "uppercase(h*)"},
 		Spent:   77,
-		Writes:  engine.Writes{"result": "HI"},
+		Outputs: map[string][]any{"result": {"HI", "HO"}},
 	}
 	encoded, err := json.Marshal(want)
 	if err != nil {

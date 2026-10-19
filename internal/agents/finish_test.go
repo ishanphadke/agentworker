@@ -39,6 +39,9 @@ nodes:
     model: smart
     prompt: Upper-case the word hello, then decide.
     tools: [uppercase, add]
+    outputs:
+      result: result
+      sum: sum
     budget:
       tokens: 1000
     routes: [left, right]

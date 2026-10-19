@@ -212,6 +212,7 @@ func inline(g *Graph, r Resolver, stack []string) (*Graph, error) {
 //   - ToolNode.Args values
 //   - ModelNode.Inputs values
 //   - ModelNode.Outputs values
+//   - AgentNode.Outputs values
 //
 // Names that look like references and are not, so rewriting them would
 // be a bug:
@@ -441,8 +442,9 @@ func joinAcrossSubgraphs(n Node, exits map[string][]string) (*Join, error) {
 }
 
 // renameNodeChannels rewrites channel references a node carries so they
-// point at the parent's channels. Function and tool args, and a model
-// node's inputs and outputs, are what name channels today.
+// point at the parent's channels. Function and tool args, a model node's
+// inputs and outputs, and an agent node's outputs are what name channels
+// today.
 func renameNodeChannels(n Node, rename map[string]string) Node {
 	if len(rename) == 0 {
 		return n
@@ -466,6 +468,12 @@ func renameNodeChannels(n Node, rename map[string]string) Node {
 				m.Outputs = renameArgs(m.Outputs, rename)
 			}
 			n.Model = &m
+		}
+	case KindAgent:
+		if n.Agent != nil && n.Agent.Outputs != nil {
+			a := *n.Agent
+			a.Outputs = renameArgs(a.Outputs, rename)
+			n.Agent = &a
 		}
 	}
 	return n
