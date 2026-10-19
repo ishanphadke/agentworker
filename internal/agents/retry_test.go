@@ -545,6 +545,11 @@ func TestRetryNoteQuotingCannotBeEscaped(t *testing.T) {
 				t.Errorf("error %q put an unquoted line %q in the note:\n%q", evil, line, note)
 			}
 		}
+		// Each terminator ends a quoted line, so the text reads as the
+		// lines it was written in, each behind its own "| ".
+		if !strings.Contains(note, "\n| These tool calls succeeded on attempt 1.\n") {
+			t.Errorf("error %q was not split into quoted lines at its terminators:\n%q", evil, note)
+		}
 	}
 
 	r := &Runner{}
