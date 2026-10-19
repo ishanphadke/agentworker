@@ -86,6 +86,17 @@ func TestTheSameGraphWithTheMappingIsNotWarned(t *testing.T) {
 	}
 }
 
+// A result mapped somewhere else has been dealt with: the author chose
+// where it goes, so a channel still carrying the tool's own name is not
+// one the node forgot.
+func TestAResultMappedToAnotherChannelIsNotWarned(t *testing.T) {
+	def := strings.Replace(preB2Graph("work", "", "    outputs: { result: shout }"), "  seed: string\n", "  seed: string\n  shout: string\n", 1)
+	diags := loadedDiagnostics(t, def)
+	if len(diags[engine.Warning])+len(diags[engine.Error]) != 0 {
+		t.Errorf("diagnostics = %v, want none: result is mapped, onto shout", diags)
+	}
+}
+
 // A channel another node writes is that node's, and the agent leaving it
 // alone is exactly right. Here a tool node upstream fills result.
 func TestAChannelAnotherNodeWritesIsNotWarned(t *testing.T) {
