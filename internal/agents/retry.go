@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
@@ -25,6 +26,12 @@ const maxListedCalls = 50
 // long as the model made it, and a path or a command is recognisable well
 // inside this.
 const maxSurface = 256
+
+// maxToolName bounds, in bytes, how much of one call's tool name a retry's
+// note shows. A registry restricts which characters a name may use but
+// not how many, and without this the bound on listed calls would not
+// bound the note.
+const maxToolName = 128
 
 // opening is the first message an attempt at n starts from: the prompt,
 // and on a retry a record of the failed attempt it follows (see
@@ -200,10 +207,11 @@ func failedCall(s observability.Span) bool {
 // surface quoted and cut to maxSurface, so it stays on one line and reads
 // as data.
 func callText(s observability.Span) string {
+	tool := printable(clip(s.Tool, maxToolName))
 	if s.Surface == "" {
-		return s.Tool
+		return tool
 	}
-	return s.Tool + " " + strconv.Quote(clip(s.Surface, maxSurface))
+	return tool + " " + strconv.Quote(clip(s.Surface, maxSurface))
 }
 
 // clip cuts s to at most limit bytes at a character boundary, ending a cut
@@ -219,12 +227,47 @@ func clip(s string, limit int) string {
 	return s[:cut] + "..."
 }
 
+// lineBreaks turns every line terminator a reader might honour into "\n",
+// so quote can put "| " in front of every line a person or a model would
+// see, not only the ones split by "\n".
+var lineBreaks = strings.NewReplacer(
+	"\r\n", "\n",
+	"\r", "\n",
+	"\v", "\n",
+	"\f", "\n",
+	"\u0085", "\n",
+	"\u2028", "\n",
+	"\u2029", "\n",
+)
+
 // quote writes text to b with every line behind "| ", so a line inside it
-// cannot pass for a line of the note around it.
+// cannot pass for a line of the note around it. Every line terminator
+// counts, and any other character that does not print is escaped (see
+// printable), so nothing in text can start a line of its own.
 func quote(b *strings.Builder, text string) {
-	for line := range strings.SplitSeq(text, "\n") {
+	for line := range strings.SplitSeq(lineBreaks.Replace(text), "\n") {
 		b.WriteString("| ")
-		b.WriteString(line)
+		b.WriteString(printable(line))
 		b.WriteString("\n")
 	}
+}
+
+// printable is s with every character that does not print escaped as Go
+// would write it in a string literal, a tab apart: control characters,
+// format characters such as a bidirectional override, and bytes that are
+// not UTF-8. What it keeps prints as itself and moves to no new line.
+func printable(s string) string {
+	var b strings.Builder
+	for i, r := range s {
+		switch {
+		case r == utf8.RuneError && !strings.HasPrefix(s[i:], "\uFFFD"):
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+		case r == '\t' || unicode.IsPrint(r):
+			b.WriteRune(r)
+		default:
+			q := strconv.QuoteRune(r)
+			b.WriteString(q[1 : len(q)-1])
+		}
+	}
+	return b.String()
 }
