@@ -361,3 +361,92 @@ nodes:
 		t.Errorf("the failed checkpoint records %+v, want %+v", got, want)
 	}
 }
+
+// call is one call a resumingRunner took: which method, and what
+// PreviousAttempt told it.
+type call struct {
+	method string
+	prior
+}
+
+// resumingRunner scripts one node's calls by number, through Run and
+// Resume alike, and records each.
+type resumingRunner struct {
+	script []func() (Result, error)
+	calls  []call
+}
+
+func (r *resumingRunner) take(ctx context.Context, n *Node, method string) (Result, error) {
+	attempt, _ := Attempt(ctx)
+	c := call{method: method, prior: prior{node: n.ID, attempt: attempt}}
+	if prev, ok := PreviousAttempt(ctx); ok {
+		c.ok, c.prev, c.entry, c.err = true, prev.Attempt, prev.Entry, prev.Error
+	}
+	r.calls = append(r.calls, c)
+	next := r.script[0]
+	r.script = r.script[1:]
+	return next()
+}
+
+func (r *resumingRunner) Run(ctx context.Context, n *Node, _ *State) (Result, error) {
+	return r.take(ctx, n, "run")
+}
+
+func (r *resumingRunner) Resume(ctx context.Context, n *Node, _ *State, _ Answer) (Result, error) {
+	return r.take(ctx, n, "resume")
+}
+
+const resumeRetryGraph = `
+version: v1
+name: resume-retry
+entry: work
+nodes:
+  work: { kind: tool, tool: web_fetch, retry: { per_entry: 3 } }
+`
+
+// A retry that parks has no outcome yet, so the record of the failure it
+// follows stays on the park, and on whatever the park is rewound or
+// forked from.
+func TestAParkedRetryKeepsItsPredecessorsRecord(t *testing.T) {
+	r := &resumingRunner{script: []func() (Result, error){
+		func() (Result, error) { return Result{}, errors.New("first failure") },
+		func() (Result, error) { return Result{Park: true, ParkPayload: []byte(`{}`)}, nil },
+	}}
+	e, _ := newExec(t, resumeRetryGraph, r)
+	parked := runToPark(t, e, "t1")
+	if got, want := parked.Failures["work"], (Failure{Attempt: 1, Entry: 0, Error: "first failure"}); got != want {
+		t.Errorf("the park after a failed attempt records %+v, want %+v", got, want)
+	}
+}
+
+// The answer goes to the try that resumes the parked attempt and to no
+// other. That try is not told about the failure before it, since it is
+// continuing an attempt rather than starting one, and when it fails the
+// next try is a new attempt: dispatched to Run, told the failure it
+// follows, and holding no answer.
+func TestATryAfterAFailedResumeIsARunToldWhatFailed(t *testing.T) {
+	ctx := context.Background()
+	r := &resumingRunner{script: []func() (Result, error){
+		func() (Result, error) { return Result{}, errors.New("first failure") },
+		func() (Result, error) { return Result{Park: true, ParkPayload: []byte(`{}`)}, nil },
+		func() (Result, error) { return Result{}, errors.New("resume failed") },
+		func() (Result, error) { return Result{}, nil },
+	}}
+	e, _ := newExec(t, resumeRetryGraph, r)
+	parked := runToPark(t, e, "t1")
+	if _, err := e.Approve(ctx, "t1", parked.Seq, "approve", nil); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	if _, err := e.Run(ctx, "t1"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	want := []call{
+		{"run", prior{node: "work", attempt: 1}},
+		{"run", prior{node: "work", attempt: 2, ok: true, prev: 1, entry: 0, err: "first failure"}},
+		{"resume", prior{node: "work", attempt: 2}},
+		{"run", prior{node: "work", attempt: 3, ok: true, prev: 2, entry: 0, err: "resume failed"}},
+	}
+	if !reflect.DeepEqual(r.calls, want) {
+		t.Errorf("calls were\n  %v\nwant\n  %v", r.calls, want)
+	}
+}

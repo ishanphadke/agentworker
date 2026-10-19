@@ -505,6 +505,13 @@ func writesAt(cur *Checkpoint) int {
 // while the node has a record is told it through PreviousAttempt, except
 // the call carrying a person's answer, which resumes the attempt that
 // parked rather than starting one.
+//
+// The answer goes to the first try only. A try after it is a new attempt
+// and goes to Run, starting from the node's own input like any retry. It
+// does not inherit the approval: the answer authorized one call of the
+// attempt that parked, and handing it to the retry as well would resume
+// a conversation the retry is meant to start over, and run the approved
+// call a second time on nobody's say-so.
 func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[string]int, failures map[string]Failure, answer *Answer) (Result, error) {
 	ceiling := n.Retry.Attempts()
 	if ceiling < 1 {
@@ -548,12 +555,16 @@ func (e *Executor) runNode(ctx context.Context, n *Node, s *State, attempts map[
 			given = pristine.Clone()
 		}
 
+		var answering *Answer
+		if try == 0 {
+			answering = answer
+		}
 		attempt := attempts[n.ID] + 1
 		actx := withAttempt(ctx, n.ID, attempt)
-		if f, ok := failures[n.ID]; ok && (answer == nil || try > 0) {
+		if f, ok := failures[n.ID]; ok && answering == nil {
 			actx = withPrevious(actx, Previous{Attempt: f.Attempt, Entry: f.Entry, Error: f.Error})
 		}
-		res, err := e.runAttempt(actx, n, given, answer)
+		res, err := e.runAttempt(actx, n, given, answering)
 		if err == nil {
 			if !res.More && !res.Park {
 				delete(failures, n.ID)
