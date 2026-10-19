@@ -87,9 +87,59 @@ func (r *Runner) Writes(n *engine.Node) map[string]engine.WriteKind {
 	return out
 }
 
-// Diagnose implements engine.Diagnoser. Each key of the node's outputs map
-// has to be a channel one of the node's tools writes, or the mapping would
-// never fill anything and the run would succeed with the channel empty.
+// Diagnose implements engine.Diagnoser, checking the node's outputs map
+// against its tools (see diagnoseKeys) and the graph against the node
+// (see diagnoseUnmapped).
+func (r *Runner) Diagnose(g *engine.Graph, n *engine.Node, writers map[string][]string) []engine.Diagnostic {
+	if n == nil || n.Agent == nil {
+		return nil
+	}
+	return append(r.diagnoseKeys(n), r.diagnoseUnmapped(g, n, writers)...)
+}
+
+// diagnoseUnmapped warns about a channel the graph declares that one of
+// the node's tools writes, that the node's outputs does not map, and that
+// no node declares writing. That is the shape of a graph written before
+// agent nodes stopped storing unmapped tool results: it declared the
+// channel because the loop used to fill it. Now nothing does, and the
+// state's zero value reaches whoever reads it as though it were data.
+//
+// A warning rather than an error, since the channel may be filled some
+// way no Contract declares, such as --set or an undescribed builtin.
+func (r *Runner) diagnoseUnmapped(g *engine.Graph, n *engine.Node, writers map[string][]string) []engine.Diagnostic {
+	if g == nil {
+		return nil
+	}
+	mapped := map[string]bool{}
+	for key := range n.Agent.Outputs {
+		mapped[key] = true
+	}
+	var out []engine.Diagnostic
+	seen := map[string]bool{}
+	for _, name := range n.Agent.Tools {
+		t, ok := r.Tools.Tools.Get(name)
+		if !ok {
+			continue
+		}
+		for _, channel := range t.Channels {
+			if seen[channel] || mapped[channel] || len(writers[channel]) > 0 {
+				continue
+			}
+			seen[channel] = true
+			if _, declared := g.Channel(channel); !declared {
+				continue
+			}
+			out = append(out, engine.Diagnostic{Severity: engine.Warning, Node: n.ID, Message: fmt.Sprintf(
+				"calls %s, which writes %q, and the graph declares channel %q, which no node writes: an agent node no longer stores a tool result its outputs does not map, so the channel keeps its zero value. Add \"outputs: {%s: %s}\" to the node to store it, or drop the channel if nothing needs it",
+				name, channel, channel, channel, channel)})
+		}
+	}
+	return out
+}
+
+// diagnoseKeys checks each key of the node's outputs map is a channel one
+// of the node's tools writes, or the mapping would never fill anything and
+// the run would succeed with the channel empty.
 //
 // A key no tool this registry can see writes is an error when every tool
 // the node declares is registered and declares its channels, since then
@@ -97,8 +147,8 @@ func (r *Runner) Writes(n *engine.Node) map[string]engine.WriteKind {
 // mounts no MCP servers, so a mounted tool is missing from the registry it
 // checks against, and a tool that declares no channels says nothing about
 // what it writes. Neither can be held against the graph.
-func (r *Runner) Diagnose(n *engine.Node) []engine.Diagnostic {
-	if n == nil || n.Agent == nil || len(n.Agent.Outputs) == 0 {
+func (r *Runner) diagnoseKeys(n *engine.Node) []engine.Diagnostic {
+	if len(n.Agent.Outputs) == 0 {
 		return nil
 	}
 	written := map[string]bool{}
