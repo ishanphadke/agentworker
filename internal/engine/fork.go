@@ -112,6 +112,10 @@ func (e *Executor) Fork(ctx context.Context, threadID string, at int, into strin
 	// session anyway, so a node continuing on it starts a new entry at
 	// its first step.
 	out.Entries = nil
+	// No failure to remember either. The records name attempts the source
+	// thread's budget counted and its span session holds, and the fork has
+	// neither, so a retry on it would be pointed at calls it cannot look up.
+	out.Failures = nil
 	// Cleared so the store stamps when the fork was taken. A store only
 	// fills this in when it is unset, so carrying the source's time would
 	// date the new thread's first step to whenever the step it copied ran.
@@ -203,6 +207,14 @@ func (e *Executor) Rewind(ctx context.Context, threadID string, at int) (*Checkp
 	// node, entry and attempt as one of the old. The rewound run starts a
 	// new entry at its first step instead.
 	out.Entries = nil
+	// Failures stays as the target recorded it, unlike Entries. It names
+	// a finished attempt at or before the target, in history the rewound
+	// run shares and in the same span session, and it goes with the
+	// budget the rewind restores: the count says which attempt runs next,
+	// and the record says whether the one before it failed. Clearing it
+	// would send a retry of that failure in blind, and keeping the
+	// abandoned head's would describe an attempt the rewound run never
+	// followed.
 	return e.save(ctx, out)
 }
 

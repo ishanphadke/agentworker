@@ -109,6 +109,20 @@ type Checkpoint struct {
 	// copy from, and a terminal checkpoint holds none, having no Next.
 	Entries map[string]int
 
+	// Failures records, for each node whose most recent outcome in this
+	// history was a failure, which attempt failed and with what. A node's
+	// entry is set when an attempt at it fails, whether a retry follows in
+	// the same entry or the node takes its error route, and removed when an
+	// attempt at it next succeeds, a later try in the same step included.
+	// So an entry here means exactly that the node's last attempt failed,
+	// and it is what engine.PreviousAttempt reports to the attempt that
+	// follows, in this process or a later one.
+	//
+	// It travels with Attempts: a park keeps the step's, and a rewind
+	// restores the target's along with its count. A fork clears it, since
+	// the fork has a budget and a span session of its own.
+	Failures map[string]Failure
+
 	// Settled tracks arrivals at a wait-mode join still in progress. For
 	// each such node it names the predecessors that have arrived, meaning
 	// their own route named the join as a target. The node joins Next
@@ -207,6 +221,12 @@ func (c *Checkpoint) Clone() *Checkpoint {
 			out.Entries[k] = v
 		}
 	}
+	if c.Failures != nil {
+		out.Failures = make(map[string]Failure, len(c.Failures))
+		for k, v := range c.Failures {
+			out.Failures[k] = v
+		}
+	}
 	if c.Settled != nil {
 		out.Settled = make(map[string][]string, len(c.Settled))
 		for k, v := range c.Settled {
@@ -243,6 +263,17 @@ func (c *Checkpoint) Clone() *Checkpoint {
 		out.ParkPayload = append(json.RawMessage(nil), c.ParkPayload...)
 	}
 	return &out
+}
+
+// Failure is one failed attempt at a node, as Checkpoint.Failures records
+// it: the attempt's number and entry, which name it within the thread the
+// way engine.Attempt and engine.Entry did while it ran, and the error it
+// failed with, cut by textlimit.Truncate. The error is often a server's
+// text and is untrusted.
+type Failure struct {
+	Attempt int    `json:"attempt"`
+	Entry   int    `json:"entry"`
+	Error   string `json:"error"`
 }
 
 // Checkpointer stores run state so a crash resumes at the last step rather

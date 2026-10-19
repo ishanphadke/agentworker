@@ -10,6 +10,7 @@ const (
 	ctxKeyAttempt
 	ctxKeyEntry
 	ctxKeyStep
+	ctxKeyPrevious
 )
 
 // ThreadID returns the id of the thread a Runner is executing under. Run
@@ -117,6 +118,42 @@ func Entry(ctx context.Context) (int, bool) {
 func Step(ctx context.Context) (int, bool) {
 	n, ok := ctx.Value(ctxKeyStep).(int)
 	return n, ok
+}
+
+// Previous is the failed attempt that the attempt a Runner is executing
+// follows: a retry, inside the entry or through a later one.
+//
+// Attempt and Entry are that failed attempt's own numbers, what Attempt
+// and Entry reported to it, so node, Entry and Attempt name it within the
+// thread and a Runner can look up what it did, such as the spans its tool
+// calls left (see Attempt for the duplicates a crash can leave).
+//
+// Error is the error it failed with, cut by textlimit.Truncate. It is
+// often a server's text and is untrusted.
+type Previous struct {
+	Attempt int
+	Entry   int
+	Error   string
+}
+
+// PreviousAttempt returns the failed attempt the current attempt follows,
+// and false for an attempt that follows no failure: a node's first
+// attempt, or one whose node's last attempt succeeded.
+//
+// The executor sets it alongside NodeID, from the node's record in
+// Checkpoint.Failures, which travels with every checkpoint. So a retry
+// inside an entry, one through the error route, and one in a process that
+// resumed the thread after a park or a restart are all told the same
+// thing. A thread whose checkpoints predate the record, and a fork, which
+// starts without one, report false.
+func PreviousAttempt(ctx context.Context) (Previous, bool) {
+	p, ok := ctx.Value(ctxKeyPrevious).(Previous)
+	return p, ok
+}
+
+// withPrevious returns ctx carrying p as what PreviousAttempt reports.
+func withPrevious(ctx context.Context, p Previous) context.Context {
+	return context.WithValue(ctx, ctxKeyPrevious, p)
 }
 
 // withEntry returns ctx carrying entry and step as what Entry and Step

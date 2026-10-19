@@ -204,6 +204,37 @@ nodes:
 	}
 }
 
+// An agent node gets no retry unless it declares one, and gets exactly
+// what it declares when it does.
+func TestLoadGivesAnAgentNodeRetryOnlyWhenDeclared(t *testing.T) {
+	load := func(retry string) RetryPolicy {
+		t.Helper()
+		def := `
+version: v1
+name: x
+entry: n
+nodes:
+  n:
+    kind: agent
+    model: smart
+    prompt: Do the thing.
+    budget: { tokens: 100 }` + retry + `
+`
+		g, err := parse([]byte(def))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		n, _ := g.Node("n")
+		return n.Retry
+	}
+	if got := load(""); got != (RetryPolicy{PerEntry: 1, MaxEntries: 1}) {
+		t.Errorf("an agent node declaring no retry loaded %+v, want one attempt in one entry", got)
+	}
+	if got := load("\n    retry: { per_entry: 2, max_entries: 3 }"); got != (RetryPolicy{PerEntry: 2, MaxEntries: 3}) {
+		t.Errorf("an agent node declaring retry loaded %+v, want what it declared", got)
+	}
+}
+
 func TestLoadErrors(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -86,7 +86,7 @@
     "retry": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Both counters are scoped to the run, not to a node entry, so an error route leading back to this node cannot reset the ceiling.",
+      "description": "Both counters are scoped to the run, not to a node entry, so an error route leading back to this node cannot reset the ceiling. A node that omits this gets one attempt in one entry and does not retry. On an agent node, declaring it asserts the node is safe to run again, since its tools may have side effects. A retry opens with the previous attempt's error and the calls that succeeded on it.",
       "properties": {
         "per_entry": {
           "type": "integer",
@@ -98,7 +98,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 1,
-          "description": "Times this node may be entered in one run."
+          "description": "How many entries of failed attempts one run allows. The node may fail at most per_entry * max_entries times in a run, and an attempt that succeeds costs nothing. Once that is spent, entering the node again takes its error route without running it."
         }
       }
     },
