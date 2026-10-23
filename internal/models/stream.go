@@ -105,7 +105,12 @@ const sseDone = "[DONE]"
 // consumer because somebody is watching, and handing back an answer
 // that nobody saw arrive would leave a server that never streams
 // looking like one that does.
-func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, error) {
+//
+// progress is called for every data: line, which is what a token is to
+// the watchdog bounding the request (see Timeouts). A comment line does
+// not count, so a server sending keepalives while it does nothing is
+// still held to the bounds.
+func readStream(body io.Reader, limit int64, onDelta DeltaFunc, progress func()) (chatResponse, error) {
 	var (
 		acc  streamAccumulator
 		read int64
@@ -136,6 +141,7 @@ func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, e
 		}
 		if payload, ok := streamPayload(line); ok {
 			sawPayload = true
+			progress()
 			if payload == sseDone {
 				// Nothing follows it, and a server holding the
 				// connection open afterwards is not waited on.

@@ -39,12 +39,14 @@ type Message struct {
 //
 // Stream and StreamOptions are not set by either builder. Whether the
 // answer arrives whole or in chunks is the transport's business and the
-// caller's, not the graph's, so Runner.complete sets them on the request
-// a builder already finished, and only when a Runner carries a consumer
-// to stream to. Both carry omitempty, so a request with no consumer
-// encodes to the bytes it encoded to before streaming existed: false and
-// nil are omitted, and appending the fields after ResponseFormat leaves
-// the order of the rest alone.
+// caller's, not the graph's, so they are set on the request a builder
+// already finished: Converse sets Stream on every agent turn, and
+// Runner.complete sets it when a Runner carries a consumer to stream to
+// and adds StreamOptions to any streamed request. Both carry omitempty,
+// so a model node's request with no consumer encodes to the bytes it
+// encoded to before streaming existed: false and nil are omitted, and
+// appending the fields after ResponseFormat leaves the order of the rest
+// alone.
 type chatRequest struct {
 	Model          string           `json:"model"`
 	Messages       []Message        `json:"messages"`

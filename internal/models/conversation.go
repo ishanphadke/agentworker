@@ -88,12 +88,23 @@ func ToolResult(call ToolCall, content string) Message {
 // right outcome either way round. An agent whose tools are all hidden is a
 // chat-only agent, and it should be told nothing exists rather than left
 // to call something it was never shown.
+//
+// Every turn is streamed, whether or not a Stream consumer is set. An
+// agent's conversation grows with every tool result, and a turn answered
+// whole sends nothing until the last token, so a long prompt on a slow
+// local model looks exactly like a dead server to any bound on the wait.
+// Streamed, the wait for the first token and each gap after it are
+// bounded separately (see Timeouts). The usage the agent's budget needs
+// is asked for in the stream, and a server that answers whole anyway is
+// read whole.
 func (r *Runner) Converse(ctx context.Context, model string, conversation []Message, rules permissions.RuleSet, specs []ToolSpec) (Turn, error) {
 	if len(conversation) == 0 {
 		return Turn{}, errors.New("models: a conversation with no messages has nothing for the model to answer")
 	}
 	resolved, _ := r.Aliases.Resolve(model)
-	c, err := r.complete(ctx, buildToolRequest(resolved, conversation, rules, specs))
+	req := buildToolRequest(resolved, conversation, rules, specs)
+	req.Stream = true
+	c, err := r.complete(ctx, req)
 	if err != nil {
 		return Turn{}, fmt.Errorf("models: %w", err)
 	}

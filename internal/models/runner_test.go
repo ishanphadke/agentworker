@@ -261,15 +261,26 @@ func TestRunnerRunWithNoOutputSchema(t *testing.T) {
 	}
 }
 
-// A Runner left to its own defaults must still be bounded in time.
-// http.DefaultClient carries no timeout, and nothing else on the model path
-// carries a clock: a node's retry ceiling counts failures rather than
-// seconds, and the per-tool timeouts DESIGN.md section 7 relies on live in
-// the tool layer, which a model node never enters. A server that accepts
-// the connection and then never answers would park the run indefinitely.
-func TestDefaultHTTPClientIsBounded(t *testing.T) {
-	if got := (&Runner{}).httpClient().Timeout; got <= 0 {
-		t.Fatalf("default client timeout = %v, want a bounded one", got)
+// A Runner left to its own defaults must still be bounded in time, by
+// phase and not by a total. nothing else on the model path carries a
+// clock: a node's retry ceiling counts failures rather than seconds, and
+// the per-tool timeouts DESIGN.md section 7 relies on live in the tool
+// layer, which a model node never enters. A server that accepts the
+// connection and then never answers would park the run indefinitely.
+//
+// The default client carries no total, because a total is what made a
+// long agent turn on a local model fail as a dead server
+// (agentworker-np1).
+func TestADefaultRunnerIsBoundedByPhaseNotByATotal(t *testing.T) {
+	r := &Runner{}
+	if got := r.httpClient().Timeout; got != 0 {
+		t.Errorf("default client timeout = %v, want none: Timeouts bounds the request", got)
+	}
+	if got := r.Timeouts.firstToken(); got != DefaultFirstTokenTimeout || got <= 0 {
+		t.Errorf("first-token bound = %v, want DefaultFirstTokenTimeout", got)
+	}
+	if got := r.Timeouts.idle(); got != DefaultIdleTimeout || got <= 0 {
+		t.Errorf("idle bound = %v, want DefaultIdleTimeout", got)
 	}
 }
 
@@ -278,10 +289,6 @@ func TestDefaultHTTPClientIsBounded(t *testing.T) {
 // stopped answering cannot improve it, so it must not spend repair
 // attempts on the way out.
 func TestRunSurfacesATimeoutWithoutSpendingRepairAttempts(t *testing.T) {
-	prev := defaultHTTPClient
-	defaultHTTPClient = &http.Client{Timeout: 100 * time.Millisecond}
-	t.Cleanup(func() { defaultHTTPClient = prev })
-
 	block := make(chan struct{})
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -295,7 +302,8 @@ func TestRunSurfacesATimeoutWithoutSpendingRepairAttempts(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := (&Runner{BaseURL: srv.URL}).Run(context.Background(), assessNode(), nil)
+		r := &Runner{BaseURL: srv.URL, Timeouts: Timeouts{FirstToken: 100 * time.Millisecond}}
+		_, err := r.Run(context.Background(), assessNode(), nil)
 		done <- err
 	}()
 
