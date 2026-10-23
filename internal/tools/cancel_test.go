@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,11 +180,22 @@ func TestCancellingTheRunAbandonsAHandlerThatIgnoresItsContext(t *testing.T) {
 func TestAnAbandonedHandlerGoroutineExitsOnceItFinishes(t *testing.T) {
 	const calls = 20
 	release := make(chan struct{})
+	// running counts this test's own Handlers in flight. The abandoned
+	// calls are measured by it rather than by runtime.NumGoroutine,
+	// because the global count is shared with whatever the previous test
+	// left winding down: TestCancellingTheRunAbandonsAHandlerThatIgnoresItsContext
+	// releases its Handler in a Cleanup, after it has returned, so that
+	// goroutine can still be in the baseline taken here and exit during
+	// the calls below, leaving the global count one short of base+calls
+	// with all twenty calls still running. That is what failed CI.
+	var running atomic.Int32
 	deaf := Tool{
 		Name:    "deaf",
 		Timeout: 10 * time.Millisecond,
 		Surface: func(map[string]any) string { return "" },
 		Handler: func(_ context.Context, _ map[string]any) (engine.Writes, error) {
+			running.Add(1)
+			defer running.Add(-1)
 			<-release
 			return engine.Writes{"result": "too late"}, nil
 		},
@@ -197,15 +209,21 @@ func TestAnAbandonedHandlerGoroutineExitsOnceItFinishes(t *testing.T) {
 			t.Fatalf("call %d returned no error, want a timeout", i)
 		}
 	}
-	if got := runtime.NumGoroutine(); got < base+calls {
-		t.Fatalf("%d goroutines against a baseline of %d, want the %d abandoned calls still running", got, base, calls)
+	// Each Dispatch returned on its timeout, so each Handler had been
+	// started; the poll only absorbs the scheduler entering it.
+	started := time.Now().Add(5 * time.Second)
+	for running.Load() < calls && time.Now().Before(started) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := running.Load(); got != calls {
+		t.Fatalf("%d of this test's Handlers running after %d timed-out calls, want all %d still running, abandoned rather than stopped", got, calls, calls)
 	}
 
 	close(release)
 	// Three of slack for whatever else the binary starts in this window.
 	// A leak is twenty over, which no slack hides.
 	deadline := time.Now().Add(10 * time.Second)
-	for runtime.NumGoroutine() > base+3 {
+	for running.Load() > 0 || runtime.NumGoroutine() > base+3 {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d goroutines against a baseline of %d, and the released calls should all have exited", runtime.NumGoroutine(), base)
 		}
