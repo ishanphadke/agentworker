@@ -90,7 +90,7 @@ func TestAStreamThatGoesQuietFailsWithTheIdleBound(t *testing.T) {
 	if !te.Idle || te.After != 150*time.Millisecond {
 		t.Errorf("TimeoutError = %+v, want the idle bound of 150ms", te)
 	}
-	if !strings.Contains(err.Error(), "the stream went quiet for 150ms") {
+	if !strings.HasPrefix(err.Error(), "models: the stream went quiet for 150ms") {
 		t.Errorf("err = %q, want it to say the stream went quiet and for how long", err)
 	}
 	if took > 2*time.Second {
@@ -130,7 +130,7 @@ func TestNoFirstTokenFailsWithTheFirstTokenBound(t *testing.T) {
 			if te.Idle || te.After != 150*time.Millisecond {
 				t.Errorf("TimeoutError = %+v, want the first-token bound of 150ms", te)
 			}
-			if !strings.Contains(err.Error(), "no first token after 150ms") {
+			if !strings.HasPrefix(err.Error(), "models: no first token after 150ms") {
 				t.Errorf("err = %q, want it to say no first token arrived and how long it waited", err)
 			}
 			if took > 1500*time.Millisecond {
@@ -155,8 +155,8 @@ func TestNoHeadersFailsWithTheFirstTokenBound(t *testing.T) {
 	if !errors.As(err, &te) || te.Idle {
 		t.Fatalf("err = %v, want the first-token bound", err)
 	}
-	if strings.Contains(err.Error(), "context canceled") {
-		t.Errorf("err = %q, want the bound named rather than the cancellation it was enforced by", err)
+	if !strings.HasPrefix(err.Error(), "models: no first token after 100ms:") {
+		t.Errorf("err = %q, want the bound alone, reading the same whichever phase it fired in", err)
 	}
 }
 

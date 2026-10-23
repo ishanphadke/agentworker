@@ -213,9 +213,11 @@ func (w *watchdog) stop() {
 }
 
 // explain replaces an error the watchdog caused with the bound that
-// caused it. The transport's own account is a bare "context canceled",
-// which says nothing about which wait ran out. An error the watchdog did
-// not cause, the caller's own cancellation included, passes through.
+// caused it. The transport carries the cause inside its own account,
+// which differs by where the request was when the bound ran out ("Post
+// <url>: ..." while sending, "reading response: ..." after), so the same
+// stall would read differently by phase. An error the watchdog did not
+// cause, the caller's own cancellation included, passes through.
 func (w *watchdog) explain(err error) error {
 	var te *TimeoutError
 	if errors.As(context.Cause(w.ctx), &te) {
