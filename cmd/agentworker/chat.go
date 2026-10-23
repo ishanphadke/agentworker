@@ -166,7 +166,12 @@ func chat(ctx context.Context, o chatOptions, stdin io.Reader, stdout, stderr io
 		dispatch: dispatch,
 		prompts:  bufio.NewScanner(stdin),
 	}
-	session.runner = &models.Runner{BaseURL: o.modelURL, Aliases: aliases, Stream: session.delta}
+	timeouts, err := models.TimeoutsFromEnv()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	session.runner = &models.Runner{BaseURL: o.modelURL, Aliases: aliases, Stream: session.delta, Timeouts: timeouts}
 
 	fmt.Fprintf(stdout, "talking to %s, tools from %s, session %s\n", model, home, thread)
 	fmt.Fprintf(stdout, "%s to end it\n\n", chatEnd)

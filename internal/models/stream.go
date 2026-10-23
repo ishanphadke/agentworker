@@ -2,11 +2,13 @@ package models
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 )
 
 // Delta is one fragment of the assistant's output, with the boundary
@@ -20,7 +22,9 @@ import (
 // a consumer watching a stream sees what the model said and a caller
 // dispatching tools sees what it asked for.
 type Delta struct {
-	// Text is the fragment, as the provider sent it.
+	// Text is the fragment, as the provider sent it, except that half a
+	// character at its end is held back and arrives whole at the start
+	// of the next fragment. Joined, the fragments are the answer.
 	Text string
 
 	// Start marks the first fragment of one model call, so a consumer
@@ -105,7 +109,12 @@ const sseDone = "[DONE]"
 // consumer because somebody is watching, and handing back an answer
 // that nobody saw arrive would leave a server that never streams
 // looking like one that does.
-func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, error) {
+//
+// progress is called for every data: line, which is what a token is to
+// the watchdog bounding the request (see Timeouts). A comment line does
+// not count, so a server sending keepalives while it does nothing is
+// still held to the bounds.
+func readStream(body io.Reader, limit int64, onDelta DeltaFunc, progress func()) (chatResponse, error) {
 	var (
 		acc  streamAccumulator
 		read int64
@@ -136,6 +145,7 @@ func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, e
 		}
 		if payload, ok := streamPayload(line); ok {
 			sawPayload = true
+			progress()
 			if payload == sseDone {
 				// Nothing follows it, and a server holding the
 				// connection open afterwards is not waited on.
@@ -172,7 +182,12 @@ func readStream(body io.Reader, limit int64, onDelta DeltaFunc) (chatResponse, e
 	// of the same failure and not the one the whole-response path gives.
 	// The envelope carries the error and content() and reply() report
 	// it, which is where a failed body is read either way.
-	return acc.response(), nil
+	if done {
+		if err := acc.flush(onDelta); err != nil {
+			return chatResponse{}, err
+		}
+	}
+	return acc.response()
 }
 
 // streamPayload pulls the payload out of one line of an SSE body,
@@ -206,7 +221,9 @@ type chatChunk struct {
 		// choice are rightly the same value here.
 		Index int `json:"index"`
 		Delta struct {
-			Content          string             `json:"content"`
+			// Content stays raw JSON, for the reason
+			// streamAccumulator gives.
+			Content          json.RawMessage    `json:"content"`
 			Refusal          string             `json:"refusal"`
 			ToolCalls        []toolCallFragment `json:"tool_calls"`
 			Reasoning        string             `json:"reasoning"`
@@ -243,22 +260,28 @@ type toolCallFragment struct {
 
 // streamAccumulator assembles chunks into the one message they describe.
 //
-// It joins strings encoding/json has already decoded, and that is the
-// one thing a stream can carry that it cannot put back together: a
-// character split across two chunks. Half a character is not a string,
-// so encoding/json replaces each half with U+FFFD and reports no error,
-// and by the time the halves reach here there is nothing left to
-// rejoin. Both shapes a split can take do it, a \u escape carrying one
-// half of a surrogate pair and raw UTF-8 cut mid-sequence, and both are
-// a server emitting a chunk that is not a valid JSON document: a chunk
-// is one whole document, and neither half of a character is a valid
-// JSON string.
+// Content is joined before it is decoded, not after. A character can be
+// split across two chunks in two ways: a \u escape carrying one half of
+// a surrogate pair, which is valid JSON on its own, and raw UTF-8 cut
+// mid-sequence. Decoded one chunk at a time, encoding/json turns each
+// half into U+FFFD with no error, and nothing is left to rejoin. So each
+// chunk's content is kept as the raw body of its JSON string, the bodies
+// are concatenated, and the whole is decoded once with the standard
+// decoder, which pairs the surrogates and reads the UTF-8 whole. Each
+// body came from a valid JSON string, so their concatenation is one, and
+// the single decode cannot fail. Held by
+// TestACharacterSplitAcrossChunksSurvives.
 //
-// Left as it is, and held by TestACharacterSplitAcrossChunksIsLost.
-// Fixing it means decoding JSON strings by hand here, on the hottest
-// path in the package, to be bug-compatible with a server that has left
-// the format. Measured against the Ollama this package defaults to, 38
-// emoji arrived as 38 whole chunks with no lone surrogate on the wire.
+// The consumer cannot wait for the end, so it is handed each chunk's
+// text decoded as it arrives, less a dangling half character at its end:
+// a trailing high-surrogate escape or an incomplete UTF-8 sequence stays
+// in pending until the next chunk completes it, or until the stream ends
+// and it is decoded as the lone half it turned out to be. What the
+// consumer is handed therefore joins to exactly the content.
+//
+// Tool call arguments need none of this. They arrive as text that is
+// decoded only once all of it has arrived (see decodeArguments), and
+// reasoning is never handed on, so only content is kept raw.
 //
 // Reasoning is assembled beside the content and never sent to a
 // consumer, since it is not the answer. It is kept for what an empty
@@ -269,7 +292,8 @@ type toolCallFragment struct {
 // both names is counted once, by the preference the whole-response path
 // applies.
 type streamAccumulator struct {
-	content      strings.Builder
+	content      bytes.Buffer
+	pending      []byte
 	refusal      strings.Builder
 	reasoning    strings.Builder
 	reasoningAlt strings.Builder
@@ -319,13 +343,18 @@ func (a *streamAccumulator) add(payload string, onDelta DeltaFunc) error {
 	a.refusal.WriteString(delta.Refusal)
 	a.reasoning.WriteString(delta.Reasoning)
 	a.reasoningAlt.WriteString(delta.ReasoningContent)
-	if delta.Content != "" {
-		a.content.WriteString(delta.Content)
-		// One accumulator reads one call, so the first fragment it
-		// sends is the first of that call and the boundary Delta.Start
-		// marks.
-		onDelta(Delta{Text: delta.Content, Start: !a.sentDelta})
-		a.sentDelta = true
+	body, err := stringBody(delta.Content)
+	if err != nil {
+		return err
+	}
+	if len(body) > 0 {
+		a.content.Write(body)
+		a.pending = append(a.pending, body...)
+		cut := wholeCharacters(a.pending)
+		if err := a.send(a.pending[:cut], onDelta); err != nil {
+			return err
+		}
+		a.pending = append(a.pending[:0], a.pending[cut:]...)
 	}
 	for _, f := range delta.ToolCalls {
 		if err := a.addFragment(f); err != nil {
@@ -333,6 +362,124 @@ func (a *streamAccumulator) add(payload string, onDelta DeltaFunc) error {
 		}
 	}
 	return nil
+}
+
+// send decodes raw string body text and hands it to onDelta, sending
+// nothing for text that decodes to nothing.
+func (a *streamAccumulator) send(body []byte, onDelta DeltaFunc) error {
+	if len(body) == 0 {
+		return nil
+	}
+	text, err := decodeBody(body)
+	if err != nil {
+		return err
+	}
+	if text == "" {
+		return nil
+	}
+	// One accumulator reads one call, so the first fragment it sends is
+	// the first of that call and the boundary Delta.Start marks.
+	onDelta(Delta{Text: text, Start: !a.sentDelta})
+	a.sentDelta = true
+	return nil
+}
+
+// flush hands on whatever half character was still held back once the
+// stream has ended, decoded as the lone half it turned out to be, so the
+// consumer has seen what the content holds.
+func (a *streamAccumulator) flush(onDelta DeltaFunc) error {
+	body := a.pending
+	a.pending = nil
+	return a.send(body, onDelta)
+}
+
+// stringBody returns the text between the quotes of a raw JSON string,
+// still encoded. An absent or null content is empty. Anything else that
+// is not a string is refused, as decoding it into a string always was.
+func stringBody(raw json.RawMessage) ([]byte, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return nil, fmt.Errorf("decoding a stream chunk: content is %s, not a string", raw)
+	}
+	return raw[1 : len(raw)-1], nil
+}
+
+// decodeBody decodes the body of a JSON string with the standard decoder.
+func decodeBody(body []byte) (string, error) {
+	quoted := make([]byte, 0, len(body)+2)
+	quoted = append(quoted, '"')
+	quoted = append(quoted, body...)
+	quoted = append(quoted, '"')
+	var s string
+	if err := json.Unmarshal(quoted, &s); err != nil {
+		return "", fmt.Errorf("decoding streamed content: %w", err)
+	}
+	return s, nil
+}
+
+// wholeCharacters is how much of a raw JSON string body can be decoded
+// without cutting a character in half: all of it, less a trailing
+// high-surrogate escape whose low half has not arrived, or a trailing
+// UTF-8 sequence missing its last bytes.
+//
+// Escapes never split across chunks, because each chunk's body is a
+// valid JSON string on its own, so the only escape that can be waiting
+// for its partner is a whole \uD800 to \uDBFF at the very end.
+func wholeCharacters(body []byte) int {
+	n := len(body)
+	// Raw UTF-8: find the start of the last character within the longest
+	// sequence's reach and see whether all of it is here.
+	for i := n - 1; i >= 0 && i >= n-utf8.UTFMax+1; i-- {
+		c := body[i]
+		if c < utf8.RuneSelf {
+			break
+		}
+		if utf8.RuneStart(c) {
+			if !utf8.FullRune(body[i:]) {
+				return i
+			}
+			break
+		}
+	}
+	if n >= 6 && isHighSurrogateEscape(body[n-6:]) && escapes(body, n-6) {
+		return n - 6
+	}
+	return n
+}
+
+// isHighSurrogateEscape reports whether b is \uD800 to \uDBFF.
+func isHighSurrogateEscape(b []byte) bool {
+	if b[0] != '\\' || b[1] != 'u' {
+		return false
+	}
+	var v rune
+	for _, c := range b[2:6] {
+		v <<= 4
+		switch {
+		case '0' <= c && c <= '9':
+			v |= rune(c - '0')
+		case 'a' <= c && c <= 'f':
+			v |= rune(c-'a') + 10
+		case 'A' <= c && c <= 'F':
+			v |= rune(c-'A') + 10
+		default:
+			return false
+		}
+	}
+	return 0xD800 <= v && v <= 0xDBFF
+}
+
+// escapes reports whether the backslash at body[i] starts an escape
+// rather than being the second half of an escaped backslash, which is the
+// case when the run of backslashes ending at i is odd in length.
+func escapes(body []byte, i int) bool {
+	run := 0
+	for j := i; j >= 0 && body[j] == '\\'; j-- {
+		run++
+	}
+	return run%2 == 1
 }
 
 // addFragment folds one tool call fragment into the call it belongs to.
@@ -384,17 +531,21 @@ func (a *streamAccumulator) addFragment(f toolCallFragment) error {
 // Choices stays nil when no chunk carried one, so a stream that said
 // nothing reports having no choices, which is what the same answer
 // arriving whole reports.
-func (a *streamAccumulator) response() chatResponse {
+func (a *streamAccumulator) response() (chatResponse, error) {
 	out := chatResponse{Usage: a.usage, Error: a.failure}
 	if !a.sawChoice {
-		return out
+		return out, nil
+	}
+	content, err := decodeBody(a.content.Bytes())
+	if err != nil {
+		return chatResponse{}, err
 	}
 	for i := range a.calls {
 		a.calls[i].Function.Arguments = json.RawMessage(a.arguments[i].String())
 	}
 	out.Choices = []chatChoice{{
 		Message: chatMessage{
-			Content:   a.content.String(),
+			Content:   content,
 			Refusal:   a.refusal.String(),
 			ToolCalls: a.calls,
 			Reasoning: a.reasoning.String(),
@@ -402,5 +553,5 @@ func (a *streamAccumulator) response() chatResponse {
 		FinishReason: a.finishReason,
 	}}
 	out.Choices[0].Message.ReasoningContent = a.reasoningAlt.String()
-	return out
+	return out, nil
 }
