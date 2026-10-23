@@ -345,7 +345,7 @@ func startThread(ctx context.Context, e *engine.Executor, stores *runStores, thr
 		fmt.Fprintf(stderr, "%s: could not start the run: %v\n", what, err)
 		return false
 	}
-	if err := stores.options.Save(ctx, threadID, optionsOf(o)); err != nil {
+	if err := stores.options.Save(ctx, threadID, optionsOf(o), flagRulesOf(o)); err != nil {
 		fmt.Fprintf(stderr, "%v\nresuming thread %s will fall back to this build's defaults rather than inheriting these flags\n", err, threadID)
 		return true
 	}
