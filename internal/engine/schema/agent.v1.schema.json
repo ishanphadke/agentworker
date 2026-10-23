@@ -86,7 +86,7 @@
     "retry": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Both counters are scoped to the run, not to a node entry, so an error route leading back to this node cannot reset the ceiling.",
+      "description": "Both counters are scoped to the run, not to a node entry, so an error route leading back to this node cannot reset the ceiling. A node that omits this gets one attempt in one entry and does not retry. On an agent node, declaring it asserts the node is safe to run again, since its tools may have side effects. A retry opens with the previous attempt's error and the calls that succeeded on it.",
       "properties": {
         "per_entry": {
           "type": "integer",
@@ -98,7 +98,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 1,
-          "description": "Times this node may be entered in one run."
+          "description": "How many entries of failed attempts one run allows. The node may fail at most per_entry * max_entries times in a run, and an attempt that succeeds costs nothing. Once that is spent, entering the node again takes its error route without running it."
         }
       }
     },
@@ -198,6 +198,11 @@
           "model": { "type": "string" },
           "prompt": { "type": "string" },
           "tools": { "type": "array", "items": { "type": "string" } },
+          "outputs": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Keyed by the channel a tool writes (a mounted MCP tool writes one named after itself), valued by the graph channel its results go to. The only source of writes: a tool result this does not name reaches the model and the transcript and is not stored. Every call's result is folded in turn, so an append channel collects them and a replace channel holds the last. Two keys may not name one replace channel."
+          },
           "budget": {
             "type": "object",
             "required": ["tokens"],

@@ -18,8 +18,8 @@ import (
 // That containment is also what makes a mutation silent, since the change
 // simply goes nowhere and the node's author is never told the write they
 // meant to make did not happen. runAttempt is the other half.
-func (e *Executor) runNodeIsolated(ctx context.Context, n *Node, s *State, attempts map[string]int, answer *Answer) (Result, error) {
-	return e.runNode(ctx, n, s.Clone(), attempts, answer)
+func (e *Executor) runNodeIsolated(ctx context.Context, n *Node, s *State, attempts map[string]int, failures map[string]Failure, answer *Answer) (Result, error) {
+	return e.runNode(ctx, n, s.Clone(), attempts, failures, answer)
 }
 
 // runAttempt hands the node the state for one attempt and reports a node

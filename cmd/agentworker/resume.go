@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"time"
 
 	"github.com/goccy/go-yaml"
 
@@ -33,6 +34,13 @@ type resumeOptions struct {
 	route  string
 	home   string
 
+	// routeOmitted records that the command line left the route out,
+	// which is an answer only to a human node that declares no routes:
+	// the acknowledgement that a person has taken over. It is checked
+	// against the parked node once the thread is read, since only then is
+	// it known whether that node offered a choice.
+	routeOmitted bool
+
 	// at is the checkpoint the answer is given against. It defaults to the
 	// thread's latest, and atGiven records whether the caller named one, so
 	// a stale callback answering an older checkpoint can be refused rather
@@ -50,6 +58,11 @@ type resumeOptions struct {
 	cli   threadOptions
 	given map[string]bool
 
+	// added is the --deny, --ask and --allow rules this invocation passed.
+	// They are added to the rules the thread inherited, never in place of
+	// them: see flagRules.
+	added flagRules
+
 	// live is where this resumed run publishes itself while it runs,
 	// for a client watching over the API. The resumed half of a run is
 	// as watchable as the half that parked, and the zero value is what
@@ -63,7 +76,7 @@ func runAgentResume(args []string, stdout, stderr io.Writer) int {
 	fset := flag.NewFlagSet("agent resume", flag.ContinueOnError)
 	fset.SetOutput(stderr)
 	fset.Usage = func() {
-		fmt.Fprintln(stderr, "usage: agentworker agent resume [flags] <definition> <thread> <route>")
+		fmt.Fprintln(stderr, "usage: agentworker agent resume [flags] <definition> <thread> [<route>]")
 		fset.PrintDefaults()
 	}
 	fset.StringVar(&o.home, "home", "", "directory holding the checkpoint and span databases (default ~/"+homeName+")")
@@ -81,11 +94,17 @@ func runAgentResume(args []string, stdout, stderr io.Writer) int {
 	fset.StringVar(&o.cli.Models, "models", "", "model configuration file mapping aliases to installed models (default: the thread's)")
 	fset.StringVar(&o.cli.MemoryDir, "memory-dir", "", "directory of the cross-run memory store, activating the memory tools (default: the thread's)")
 	fset.StringVar(&o.cli.MemoryGroup, "memory-group", "", "memory group this run reads and writes as (default: the thread's)")
+	// Rule flags as "agent run" takes them, added to the ones the thread
+	// inherited rather than replacing them, so a resume can never drop a
+	// deny the run was given.
+	fset.Var((*stringList)(&o.added.Deny), "deny", "permission rule denying matching tool calls, repeatable, added to the thread's")
+	fset.Var((*stringList)(&o.added.Ask), "ask", "permission rule asking about matching tool calls, repeatable, added to the thread's")
+	fset.Var((*stringList)(&o.added.Allow), "allow", "permission rule allowing matching tool calls, repeatable, added to the thread's")
 
 	if err := fset.Parse(args); err != nil {
 		return 2
 	}
-	if fset.NArg() != 3 {
+	if fset.NArg() != 2 && fset.NArg() != 3 {
 		fset.Usage()
 		return 2
 	}
@@ -96,6 +115,7 @@ func runAgentResume(args []string, stdout, stderr io.Writer) int {
 	fset.Visit(func(f *flag.Flag) { o.given["--"+f.Name] = true })
 	o.atGiven = o.at >= 0
 	o.path, o.thread, o.route = fset.Arg(0), fset.Arg(1), fset.Arg(2)
+	o.routeOmitted = fset.NArg() == 2
 
 	return resumeDefinition(o, stdout, stderr)
 }
@@ -167,6 +187,20 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	at := latest.Seq
+	if o.atGiven {
+		at = o.at
+	}
+
+	// A route left out is judged against the node the thread is parked on
+	// now, and only when the answer is for that checkpoint: a stale one is
+	// left for Approve to refuse as stale, since the node it was about is
+	// not the one read here.
+	if o.routeOmitted && at == latest.Seq && !acknowledgeable(g, latest.Node) {
+		fmt.Fprintf(stderr, "agent resume: node %q offers a choice, so the answer has to name a route\n", latest.Node)
+		return 2
+	}
+
 	// The runtime this resume runs under: what the command line named,
 	// falling back to what the thread's run recorded. It is settled and
 	// reported before the grant is written, so a resume refused over its
@@ -178,7 +212,21 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 	resolved, inherited := resolveOptions(o.given, o.cli, stored, recorded)
-	reportOptions(stdout, o.thread, inherited)
+
+	// The rule flags are inherited too, and what this resume passes is
+	// added on top: the union is what the resumed half is judged by, with
+	// deny beating ask beating allow across all of it, so an inherited
+	// deny is never weakened by a resumed allow.
+	threadRules, threadRow, err := options.LoadRules(ctx, o.thread)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	flagged := threadRules.union(o.added)
+	reportOptions(stdout, o.thread, append(inherited, reportRules(threadRules, o.added)...))
+	if threadRules.RunUnrecorded {
+		warnUnrecordedRules(stderr, o.thread)
+	}
 
 	// The same pairing "agent run" enforces at parse time, checked here
 	// instead because either half may have been inherited: a resume naming
@@ -187,11 +235,6 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	if (resolved.MemoryDir == "") != (resolved.MemoryGroup == "") {
 		fmt.Fprintln(stderr, "agent resume: --memory-dir and --memory-group configure memory together: give both or neither")
 		return 2
-	}
-
-	at := latest.Seq
-	if o.atGiven {
-		at = o.at
 	}
 
 	// The grant is written before the rule set is built, so the resumed
@@ -231,6 +274,9 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		models:      resolved.Models,
 		memoryDir:   resolved.MemoryDir,
 		memoryGroup: resolved.MemoryGroup,
+		deny:        flagged.Deny,
+		ask:         flagged.Ask,
+		allow:       flagged.Allow,
 	}
 	rules, err := ruleSet(home, ro)
 	if err != nil {
@@ -268,6 +314,21 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+
+	// What this resume sends is resolved afresh rather than inherited: the
+	// models file may be the thread's, but what it says can have changed
+	// while the thread waited. It is printed under the options block, and
+	// a name that now resolves differently from the invocation before is
+	// called out on stderr, so the switch is not something a person only
+	// finds in the history afterwards.
+	resolvedModels := resolveModels(g, aliases, ro.modelURL, embed)
+	history, err := options.Resolutions(ctx, o.thread)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	reportResolved(stdout, resolvedModels)
+	reportResolutionChanges(stderr, o.thread, history, resolvedModels)
 
 	// The document root is the definition's own directory, derived the way
 	// runDefinition derives it, because resume is handed the same
@@ -318,10 +379,40 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	// Recorded once the answer is accepted, so a refused resume adds no
+	// entry for models that never ran. A failure to record is reported and
+	// the resume goes on, the trade startThread makes for the run's record.
+	res := modelResolution{By: resolvedByResume, At: time.Now().UTC(), Models: resolvedModels}
+	if recorded, err := options.RecordResolution(ctx, o.thread, res); err != nil {
+		fmt.Fprintf(stderr, "%v\nthread %s will not record which models this resume sent\n", err, o.thread)
+	} else if !recorded {
+		fmt.Fprintf(stderr, "thread %s recorded no runtime options, so which models this resume sent is not recorded beside it\n", o.thread)
+	}
+
+	// What this resume added is recorded once the answer is accepted, for
+	// the reason the resolution is: a refused resume changed nothing, so
+	// it should leave nothing for a later one to inherit.
+	if !o.added.empty() {
+		if !threadRow {
+			fmt.Fprintf(stderr, "thread %s recorded no runtime options, so the rules this resume added apply to this resume only\n", o.thread)
+		} else if _, err := options.AddRules(ctx, o.thread, o.added); err != nil {
+			fmt.Fprintf(stderr, "%v\na later resume of thread %s will not inherit the rules this one added\n", err, o.thread)
+		}
+	}
+
 	fmt.Fprintf(stdout, "resuming %q as thread %s\n", g.Name, o.thread)
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
-	return driveToCompletion(ctx, e, mem, o.thread, stdout, stderr)
+	return driveToCompletion(ctx, e, mem, o.thread, o.home, o.path, stdout, stderr)
+}
+
+// acknowledgeable reports whether the node a thread parked on is a human
+// node that declares no routes, the one park answered without naming a
+// route. Such a node is a graph's designed end, where a person takes over,
+// and acknowledging it is the whole of the answer.
+func acknowledgeable(g *engine.Graph, node string) bool {
+	n, ok := g.Node(node)
+	return ok && n.Kind == engine.KindHuman && len(n.Routes) == 0
 }
 
 // decodeAsk recovers the tool and surface a permission ask parked with, so

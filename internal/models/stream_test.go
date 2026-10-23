@@ -968,73 +968,133 @@ func TestTheCapCountsWireBytesAndNotContent(t *testing.T) {
 	}
 }
 
-// A character split across two chunks is lost, and this test holds that
-// as a known limit rather than leaving it to be discovered.
-//
-// The accumulator joins strings encoding/json has already decoded, and
-// half a character is not a string: encoding/json silently replaces it
-// with U+FFFD and reports no error, so the halves can never be put back
-// together. Both shapes a split can take do it -- a JSON \u escape for
-// one half of a surrogate pair, and raw UTF-8 cut mid-sequence.
-//
-// Both shapes are also a server emitting invalid JSON, since a chunk is
-// one whole document and neither half is a valid JSON string. That is
-// the argument for leaving it: fixing it means decoding JSON strings by
-// hand on the hottest path in the package, to be bug-compatible with a
-// server that has left the format. Measured against the Ollama this
-// package defaults to, 38 emoji arrived as 38 whole chunks with no lone
-// surrogate on the wire at all. See the README.
-func TestACharacterSplitAcrossChunksIsLost(t *testing.T) {
+// contentChunk is a stream chunk carrying body as the raw text between
+// the quotes of its content string, so a test can put half a character
+// on the wire exactly as a server would.
+func contentChunk(body string) string {
+	return `{"choices":[{"delta":{"content":"` + body + `"}}]}`
+}
+
+// A character split across two chunks survives (agentworker-m0e). Each
+// chunk's content is kept as the raw body of its JSON string and the
+// bodies are decoded once, joined, so neither shape of split loses the
+// character: a surrogate pair split as two \u escapes, which is valid
+// JSON on its own, and raw UTF-8 cut mid-sequence. A consumer watching
+// live is never handed half a character either: the dangling half is
+// held back until the chunk that completes it, so the fragments it sees
+// join to exactly the content.
+func TestACharacterSplitAcrossChunksSurvives(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		chunks []string
+		bodies []string
+		want   string
+		deltas []string
 	}{
 		{
-			name: "a surrogate pair split as two escapes",
-			chunks: []string{
-				`{"choices":[{"delta":{"content":"hi "}}]}`,
-				`{"choices":[{"delta":{"content":"\ud83d"}}]}`,
-				`{"choices":[{"delta":{"content":"\ude00"}}]}`,
-				`{"choices":[{"delta":{"content":"!"}}]}`,
-			},
+			name:   "a surrogate pair split as two escapes",
+			bodies: []string{"hi ", `\ud83d`, `\ude00`, "!"},
+			want:   "hi \U0001F600!",
+			deltas: []string{"hi ", "\U0001F600", "!"},
 		},
 		{
-			name: "raw UTF-8 cut mid-sequence",
-			chunks: []string{
-				`{"choices":[{"delta":{"content":"hi "}}]}`,
-				"{\"choices\":[{\"delta\":{\"content\":\"\xf0\x9f\x98\"}}]}",
-				"{\"choices\":[{\"delta\":{\"content\":\"\x80\"}}]}",
-				`{"choices":[{"delta":{"content":"!"}}]}`,
-			},
+			name:   "the high half at the end of a chunk with text before it",
+			bodies: []string{`hi \uD83D`, `\uDE00!`},
+			want:   "hi \U0001F600!",
+			deltas: []string{"hi ", "\U0001F600!"},
+		},
+		{
+			name:   "raw UTF-8 cut after three of four bytes",
+			bodies: []string{"hi ", "\xf0\x9f\x98", "\x80", "!"},
+			want:   "hi \U0001F600!",
+			deltas: []string{"hi ", "\U0001F600", "!"},
+		},
+		{
+			name:   "raw UTF-8 cut after the first byte, with text either side",
+			bodies: []string{"caf\xc3", "\xa9 ok"},
+			want:   "café ok",
+			deltas: []string{"caf", "é ok"},
+		},
+		{
+			name:   "raw UTF-8 split over three chunks",
+			bodies: []string{"\xe2", "\x82", "\xac5"},
+			want:   "€5",
+			deltas: []string{"€5"},
+		},
+		{
+			name: "an escaped backslash before u is text, not a half to hold",
+			// \\ud83d is a backslash and the letters ud83d.
+			bodies: []string{`a\\ud83d`, "b"},
+			want:   `a\ud83db`,
+			deltas: []string{`a\ud83d`, "b"},
+		},
+		{
+			name: "a high half the stream never completes",
+			// The lone half is what the server sent, and it decodes as
+			// a lone half does, in the content and on the stream alike.
+			bodies: []string{"end", `\ud83d`},
+			want:   "end�",
+			deltas: []string{"end", "�"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := &Runner{BaseURL: sseServer(t, tc.chunks...).URL, Stream: func(Delta) {}}
+			chunks := make([]string, len(tc.bodies))
+			for i, b := range tc.bodies {
+				chunks[i] = contentChunk(b)
+			}
+			var deltas []string
+			r := &Runner{BaseURL: sseServer(t, chunks...).URL, Stream: func(d Delta) { deltas = append(deltas, d.Text) }}
 			c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
 			if err != nil {
 				t.Fatalf("complete: %v", err)
 			}
-			if c.content == "hi \U0001F600!" {
-				t.Fatal("the split character survived: the limitation this test documents is fixed, and the README, DeltaFunc and this test should say so")
+			if c.content != tc.want {
+				t.Errorf("content = %q, want %q", c.content, tc.want)
 			}
-			if !strings.HasPrefix(c.content, "hi ") || !strings.HasSuffix(c.content, "!") {
-				t.Errorf("content = %q, want the text around the split intact", c.content)
+			if !reflect.DeepEqual(deltas, tc.deltas) {
+				t.Errorf("deltas = %q, want %q", deltas, tc.deltas)
 			}
-			if !strings.ContainsRune(c.content, '�') {
-				t.Errorf("content = %q, want the split character replaced", c.content)
+			if joined := strings.Join(deltas, ""); joined != c.content {
+				t.Errorf("the consumer saw %q, which is not the content %q", joined, c.content)
+			}
+
+			// The same body sent whole decodes to the same thing, which
+			// is the agreement between transports the rest of this file
+			// holds.
+			var whole string
+			if err := json.Unmarshal([]byte(`"`+strings.Join(tc.bodies, "")+`"`), &whole); err != nil {
+				t.Fatalf("the joined body is not a JSON string: %v", err)
+			}
+			if whole != c.content {
+				t.Errorf("streamed content %q, whole %q", c.content, whole)
 			}
 		})
 	}
+}
 
-	// Whole in one chunk, which is what every server measured does, it
-	// arrives intact.
-	r := &Runner{BaseURL: sseServer(t, `{"choices":[{"delta":{"content":"hi 😀!"}}]}`).URL, Stream: func(Delta) {}}
-	c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil))
+// An agent turn streams with nobody watching, and its content is what
+// goes into state and memory, so the split has to survive there too.
+func TestACharacterSplitAcrossChunksSurvivesAnAgentTurn(t *testing.T) {
+	srv := sseServer(t, contentChunk(`saved \ud83d`), contentChunk("\\ude00 and caf\xc3"), contentChunk("\xa9"))
+	turn, err := (&Runner{BaseURL: srv.URL}).Converse(context.Background(), "m", []Message{{Role: RoleUser, Content: "go"}}, permissions.RuleSet{}, nil)
 	if err != nil {
-		t.Fatalf("complete: %v", err)
+		t.Fatalf("Converse: %v", err)
 	}
-	if c.content != "hi \U0001F600!" {
-		t.Errorf("content = %q, want the character a single chunk carried whole", c.content)
+	if turn.Content != "saved \U0001F600 and café" {
+		t.Errorf("content = %q, want both split characters whole", turn.Content)
+	}
+}
+
+// Content that is present and not a string is refused, as decoding it
+// into a string always refused it, and null is no content.
+func TestStreamedContentMustBeAStringOrNull(t *testing.T) {
+	r := &Runner{BaseURL: sseServer(t, `{"choices":[{"delta":{"content":null}}]}`, contentChunk("ok")).URL, Stream: func(Delta) {}}
+	if c, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil)); err != nil || c.content != "ok" {
+		t.Errorf("complete = %q, %v, want null read as no content", c.content, err)
+	}
+
+	r = &Runner{BaseURL: sseServer(t, `{"choices":[{"delta":{"content":["x"]}}]}`).URL, Stream: func(Delta) {}}
+	if _, err := r.complete(context.Background(), buildRequest("m", initialMessages("go", ""), nil)); err == nil || !strings.Contains(err.Error(), "not a string") {
+		t.Errorf("err = %v, want non-string content refused", err)
 	}
 }
 

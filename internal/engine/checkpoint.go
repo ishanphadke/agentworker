@@ -100,6 +100,29 @@ type Checkpoint struct {
 	// visits repeatedly does not exhaust a budget meant for failures.
 	Attempts map[string]int
 
+	// Entries names, for a node in Next that is partway through an entry,
+	// the Step at which that entry began (see engine.Entry). A node is
+	// partway through when it continues an agent loop with Result.More, or
+	// when a park will rerun its super-step on resume. Every other node in
+	// Next is entered by the step that runs it and has no entry here.
+	// Fork and Rewind drop it, since it holds seqs of the history they
+	// copy from, and a terminal checkpoint holds none, having no Next.
+	Entries map[string]int
+
+	// Failures records, for each node whose most recent outcome in this
+	// history was a failure, which attempt failed and with what. A node's
+	// entry is set when an attempt at it fails, whether a retry follows in
+	// the same entry or the node takes its error route, and removed when an
+	// attempt at it next succeeds, a later try in the same step included.
+	// So an entry here means exactly that the node's last attempt failed,
+	// and it is what engine.PreviousAttempt reports to the attempt that
+	// follows, in this process or a later one.
+	//
+	// It travels with Attempts: a park keeps the step's, and a rewind
+	// restores the target's along with its count. A fork clears it, since
+	// the fork has a budget and a span session of its own.
+	Failures map[string]Failure
+
 	// Settled tracks arrivals at a wait-mode join still in progress. For
 	// each such node it names the predecessors that have arrived, meaning
 	// their own route named the join as a target. The node joins Next
@@ -155,6 +178,17 @@ type Checkpoint struct {
 	// existed reads back empty, which means unknown and never changed.
 	Fingerprint string
 
+	// Error is what failed the run, on a StatusFailed checkpoint, and
+	// empty on every other. It is the same error Run returned alongside
+	// that checkpoint, kept because the caller that printed it may be long
+	// gone by the time someone opens the thread to ask why it stopped.
+	// A node failure lists every attempt's message, each cut to
+	// textlimit.MaxBytes, so the field is bounded by the retry
+	// budget rather than by what a server chose to send. It is untrusted
+	// text all the same, and anything handing it to a model has to treat
+	// it that way.
+	Error string
+
 	CreatedAt time.Time
 }
 
@@ -179,6 +213,18 @@ func (c *Checkpoint) Clone() *Checkpoint {
 		out.Attempts = make(map[string]int, len(c.Attempts))
 		for k, v := range c.Attempts {
 			out.Attempts[k] = v
+		}
+	}
+	if c.Entries != nil {
+		out.Entries = make(map[string]int, len(c.Entries))
+		for k, v := range c.Entries {
+			out.Entries[k] = v
+		}
+	}
+	if c.Failures != nil {
+		out.Failures = make(map[string]Failure, len(c.Failures))
+		for k, v := range c.Failures {
+			out.Failures[k] = v
 		}
 	}
 	if c.Settled != nil {
@@ -217,6 +263,17 @@ func (c *Checkpoint) Clone() *Checkpoint {
 		out.ParkPayload = append(json.RawMessage(nil), c.ParkPayload...)
 	}
 	return &out
+}
+
+// Failure is one failed attempt at a node, as Checkpoint.Failures records
+// it: the attempt's number and entry, which name it within the thread the
+// way engine.Attempt and engine.Entry did while it ran, and the error it
+// failed with, cut by textlimit.Truncate. The error is often a server's
+// text and is untrusted.
+type Failure struct {
+	Attempt int    `json:"attempt"`
+	Entry   int    `json:"entry"`
+	Error   string `json:"error"`
 }
 
 // Checkpointer stores run state so a crash resumes at the last step rather

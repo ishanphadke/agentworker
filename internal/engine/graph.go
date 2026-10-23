@@ -131,6 +131,20 @@ type Channel struct {
 // The node fails only once they are spent, at which point its error route
 // decides what happens next. MaxEntries caps how many times that may
 // happen, so a node runs at most PerEntry*MaxEntries times per run.
+//
+// A node that declares no retry gets one attempt in one entry, whatever
+// its kind, so it does not retry at all: its first failure takes its error
+// route, or fails the run when it has none, and an error route that leads
+// back to it finds it out of attempts and takes the error route again
+// without running it.
+//
+// For an agent node that default is the rule, not a convenience. Its tools
+// may have side effects the framework cannot see into, so running it again
+// is a non-idempotent operation, and only an author who declares retry,
+// asserting the node is safe to repeat, gets a second attempt. A retry
+// does not start blind: engine.PreviousAttempt names the failed attempt it
+// follows, and internal/agents opens the retry with that attempt's error
+// and the calls that succeeded on it, as facts to verify.
 type RetryPolicy struct {
 	PerEntry   int
 	MaxEntries int
@@ -195,11 +209,62 @@ type ModelNode struct {
 // Prompt is the task, and it is the whole of what the loop starts from: an
 // agent node declares no inputs, so unlike ModelNode there is no channel
 // whose contents precede it.
+//
+// MaxConsecutiveErrors bounds how many of the model's turns in a row may
+// fail, with every failure shown to the model to correct, before the node
+// fails instead. It is written max_consecutive_errors in YAML, must be a
+// positive integer when set, and zero means DefaultMaxConsecutiveErrors.
+// A turn counts once, however many of its calls failed, when its calls
+// failed and none succeeded. A failure here is a denied call, a call whose
+// arguments a tool refused, or a tool result an MCP server flagged as an
+// error. An empty turn that gets the one re-prompt counts once too. A turn
+// with any successful call resets the count. Consecutive rather than
+// total, so a model that fails, corrects itself and later fails at
+// something unrelated is not penalised for the first.
+//
+// Outputs is the only source of writes, as it is on a ModelNode. A tool
+// result reaches the model through the conversation and the operator
+// through the transcript, and neither needs it in state, so a result
+// Outputs does not name is not written: a file body a tool read is not
+// checkpointed as durable state, and the graph declares no channel per
+// tool. Outputs uses the mapping SubgraphNode.Outputs uses. The key is the
+// channel a tool writes, which is the tool's own name for its result: a
+// mounted MCP tool writes one channel named after itself, and a native
+// tool lists its channels in tools.Tool.Channels. The value is the
+// graph's channel.
+//
+// A tool may be called several times in one entry, and every result is
+// folded into the graph's channel in the order the calls ran, as if each
+// had been written on its own (see Several). An append channel collects
+// all of them. A replace channel holds the last. Two keys mapped onto one
+// replace channel are refused at load, since which tool's result it held
+// would depend on the order the model happened to call them in.
+//
+// An agent node retries only when it declares retry (see RetryPolicy).
+// With the correctable failures above already shown to the model inside
+// the loop, a node-level retry is the rare path.
 type AgentNode struct {
-	Model  string
-	Prompt string
-	Tools  []string
-	Budget Budget
+	Model                string
+	Prompt               string
+	Tools                []string
+	Budget               Budget
+	MaxConsecutiveErrors int
+	Outputs              map[string]string
+}
+
+// DefaultMaxConsecutiveErrors is the AgentNode.MaxConsecutiveErrors an
+// agent node that sets none gets. Three is enough for a model to read an
+// error, try a fix, and try another, and few enough that one which never
+// reads the error stops well before its token budget would stop it.
+const DefaultMaxConsecutiveErrors = 3
+
+// ErrorCap is the node's MaxConsecutiveErrors, or the default when it sets
+// none.
+func (a *AgentNode) ErrorCap() int {
+	if a.MaxConsecutiveErrors > 0 {
+		return a.MaxConsecutiveErrors
+	}
+	return DefaultMaxConsecutiveErrors
 }
 
 // HumanNode is a pause the author placed deliberately, as opposed to a

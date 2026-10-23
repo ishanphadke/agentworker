@@ -1,6 +1,7 @@
 package models
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -32,20 +33,26 @@ const DefaultRepairAttempts = 2
 // whatever base URL a client was given.
 const chatPath = "/chat/completions"
 
-// DefaultRequestTimeout bounds one round trip when HTTPClient is unset.
-// http.DefaultClient has none, and nothing else on the model path carries a
-// clock: a node's retry ceiling counts failures rather than seconds, and
-// the per-tool timeouts DESIGN.md section 7 leans on live in the tool
-// layer, which a model node never enters. A server that accepts the
-// connection and then stops answering would otherwise park the run for as
-// long as the process lives. Generous rather than tight, because a local
-// model generating a long answer on CPU is slow rather than broken. Set
-// HTTPClient to choose a different bound.
+// DefaultRequestTimeout bounds one round trip of an Embedder or a Prober
+// when its HTTPClient is unset. http.DefaultClient has none, and a server
+// that accepts the connection and then stops answering would otherwise
+// park the caller for as long as the process lives. Both make short
+// requests whose answer arrives whole, so one total bound suits them.
+//
+// A chat completion is not bounded this way. Its prompt processing and
+// its generation each grow with the conversation, and a total long enough
+// for both on a large local model is long enough to hide a dead server,
+// so a Runner bounds each phase instead: see Timeouts.
 const DefaultRequestTimeout = 5 * time.Minute
 
 // defaultHTTPClient is shared, matching http.DefaultClient's own reuse of
 // one connection pool across callers.
 var defaultHTTPClient = &http.Client{Timeout: DefaultRequestTimeout}
+
+// chatHTTPClient is a Runner's client when HTTPClient is unset. It carries
+// no total timeout on purpose: Timeouts bounds every request it sends, a
+// phase at a time, through the request's context.
+var chatHTTPClient = &http.Client{}
 
 // DefaultMaxResponseBytes bounds one response body when MaxResponseBytes
 // is unset. Without it the server decides how much memory this process
@@ -283,9 +290,16 @@ type Runner struct {
 	// /chat/completions. Empty defaults to DefaultBaseURL.
 	BaseURL string
 
-	// HTTPClient sends the request. Nil defaults to a client bounded by
-	// DefaultRequestTimeout.
+	// HTTPClient sends the request. Nil defaults to a client with no total
+	// timeout, since Timeouts bounds every request. A client given here
+	// keeps whatever Timeout it carries, and that total applies on top of
+	// Timeouts, which is the one way to bring a total bound back.
 	HTTPClient *http.Client
+
+	// Timeouts bounds each request by phase: the wait for the first token,
+	// then each gap between tokens. Zero fields take
+	// DefaultFirstTokenTimeout and DefaultIdleTimeout. See Timeouts.
+	Timeouts Timeouts
 
 	// RepairAttempts bounds repair.go's loop. Unset (<= 0) defaults to
 	// DefaultRepairAttempts, the same convention Executor.MaxSteps uses in
@@ -340,9 +354,10 @@ type Runner struct {
 	MaxInputChars int
 
 	// Stream, when set, asks the server for the answer in chunks and
-	// receives the assistant's text as it arrives. Nil is every call
-	// this package made before streaming existed, down to the bytes of
-	// the request body.
+	// receives the assistant's text as it arrives. Nil leaves a model
+	// node's request the bytes this package sent before streaming
+	// existed. An agent turn streams either way, so Timeouts can bound it
+	// by phase, and with Stream nil nobody is handed its text.
 	//
 	// It sits on the Runner rather than on a call because every call a
 	// Runner makes belongs to one run, and a run is what somebody
@@ -398,7 +413,7 @@ func (r *Runner) baseURL() string {
 
 func (r *Runner) httpClient() *http.Client {
 	if r.HTTPClient == nil {
-		return defaultHTTPClient
+		return chatHTTPClient
 	}
 	return r.HTTPClient
 }
@@ -527,12 +542,12 @@ func (r *Runner) systemPrompt(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("reading the app-wide system prompt: %w", err)
 	}
 	threadID, _ := engine.ThreadID(ctx)
-	if _, err := r.Recorder.Record(ctx, observability.Span{
+	if _, err := r.Recorder.Record(context.WithoutCancel(ctx), observability.Span{
 		SessionID: threadID,
 		Tool:      spanToolSystemPrompt,
 		Verdict:   permissions.VerdictAllow,
 		Ref:       ref,
-	}); err != nil {
+	}.At(engine.Where(ctx))); err != nil {
 		return "", fmt.Errorf("recording the system prompt read: %w", err)
 	}
 	return prompt, nil
@@ -592,30 +607,38 @@ func (r *Runner) send(ctx context.Context, req chatRequest) (string, error) {
 
 // complete is one HTTP round trip, returning the assistant's raw content,
 // the tool calls it asked for, and the usage the server reported, or a
-// protocol-level error (a network failure, a non-2xx status, or an
-// envelope this package cannot make sense of). None of these are what the
-// repair loop exists for.
+// protocol-level error (a network failure, a non-2xx status, a bound in
+// Timeouts running out, or an envelope this package cannot make sense
+// of). None of these are what the repair loop exists for.
 //
-// With a Stream consumer set it asks for the answer in chunks and hands
-// the text to the consumer as it arrives. That changes the transport and
-// nothing else: the same builders made the request, the same envelope
-// comes out the other end, and everything below this line runs on it
-// either way.
+// The answer is asked for in chunks when req.Stream is already set, which
+// Converse does for every agent turn, or when a Stream consumer is set,
+// which also hands the text to the consumer as it arrives. That changes
+// the transport and nothing else: the same builders made the request, the
+// same envelope comes out the other end, and everything below this line
+// runs on it either way. A streamed request always asks for usage, since
+// a stream carries none unless asked and the agent loop's budget refuses
+// a turn that reports none.
 func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, error) {
 	if r.Stream != nil {
 		req.Stream = true
+	}
+	if req.Stream {
 		req.StreamOptions = &streamOptions{IncludeUsage: true}
 	}
 
+	ctx, watch := r.Timeouts.watch(ctx)
+	defer watch.stop()
+
 	resp, err := r.post(ctx, req)
 	if err != nil {
-		return completion{}, err
+		return completion{}, watch.explain(err)
 	}
 	defer resp.Body.Close()
 
-	envelope, err := r.readEnvelope(resp)
+	envelope, err := r.readEnvelope(resp, req.Stream, watch.progress)
 	if err != nil {
-		return completion{}, err
+		return completion{}, watch.explain(err)
 	}
 	// Which reader applies is the request's to say. A request that
 	// offered no tools is the structured-output path, where an answer
@@ -635,13 +658,7 @@ func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, err
 	if err != nil {
 		return completion{}, err
 	}
-	usage := envelope.Usage
-	if usage != nil && *usage == (Usage{}) {
-		// A server that counted nothing at all is a server that does not
-		// count, whatever shape it said so in. See completion.
-		usage = nil
-	}
-	return completion{content: content, usage: usage, toolCalls: calls}, nil
+	return completion{content: content, usage: counted(envelope.Usage), toolCalls: calls, finishReason: envelope.finishReason()}, nil
 }
 
 // post sends one chat completion request and hands back the open
@@ -674,21 +691,40 @@ func (r *Runner) post(ctx context.Context, req chatRequest) (*http.Response, err
 }
 
 // readEnvelope drains one response into the envelope the reply is read
-// from, whole or streamed.
+// from, whole or streamed, calling progress for every token so the
+// watchdog can tell a slow answer from a stalled one.
 //
 // A status other than 200 is read as a whole body whichever was asked
 // for, because a server refusing a request answers with its reason and
 // not with a stream, and the refusal should read the same either way.
-func (r *Runner) readEnvelope(resp *http.Response) (chatResponse, error) {
-	if r.Stream != nil && resp.StatusCode == http.StatusOK {
-		envelope, err := readStream(resp.Body, r.maxResponseBytes(), r.Stream)
-		if err != nil {
-			return chatResponse{}, fmt.Errorf("reading response: %w", err)
+//
+// A stream asked for with no consumer set is the transport's choice, made
+// so an agent turn is bounded by phase, and nobody is watching it. A
+// server that ignores stream:true and answers whole is then read whole,
+// as it was before agent turns streamed. With a consumer set the same
+// body stays a refusal, for the reason readStream gives.
+func (r *Runner) readEnvelope(resp *http.Response, streamed bool, progress func()) (chatResponse, error) {
+	var body io.Reader = resp.Body
+	if streamed && resp.StatusCode == http.StatusOK {
+		onDelta := r.Stream
+		if onDelta == nil {
+			buffered := bufio.NewReader(resp.Body)
+			body = buffered
+			if first, err := buffered.Peek(1); err == nil && first[0] == '{' {
+				streamed = false
+			}
+			onDelta = func(Delta) {}
 		}
-		return envelope, nil
+		if streamed {
+			envelope, err := readStream(body, r.maxResponseBytes(), onDelta, progress)
+			if err != nil {
+				return chatResponse{}, fmt.Errorf("reading response: %w", err)
+			}
+			return envelope, nil
+		}
 	}
 
-	respBody, err := readCapped(resp.Body, r.maxResponseBytes(), chatPath)
+	respBody, err := readCapped(progressReader{r: body, progress: progress}, r.maxResponseBytes(), chatPath)
 	if err != nil {
 		return chatResponse{}, fmt.Errorf("reading response: %w", err)
 	}

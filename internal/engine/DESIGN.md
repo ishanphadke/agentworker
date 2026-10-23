@@ -127,6 +127,10 @@ Two levels, both bounded, so a graph cannot spin forever.
 
 Both counters are scoped to the run rather than to a node entry. A per-entry counter would reset each time the error route came back around, and the ceiling would not be real. With three retries per entry and three entries allowed, a node is attempted at most nine times in a run. A node with no `error` edge fails the run when its retries are spent.
 
+A node that declares no `retry` gets one attempt in one entry, so it does not retry at all. An error route leading back to it finds it out of attempts and takes the error route again without running it. For an `agent` node that default is a rule (#128). Its tools can have side effects the framework cannot see into, so running it again is a non-idempotent operation, and declaring `retry` on one is the author asserting it is safe to repeat. With correctable tool failures already shown to the model inside the loop, a node-level retry is the rare path.
+
+A retry does not start blind. Every checkpoint carries, for each node whose last attempt failed, that attempt's number, entry and bounded error (`Checkpoint.Failures`). A failed attempt sets it and a succeeded one clears it, so the executor can tell each attempt which failed attempt it follows, if any (`engine.PreviousAttempt`), the same way inside an entry, through the error route, and after a park or a restart. A park keeps the step's records with its counts, a rewind restores the target's with its counts, and a fork, which has a budget and a span session of its own, starts with none. An agent retry opens with the node's prompt and then that attempt's error, the last call recorded as failing on it, and the tool calls that succeeded on it, the calls read from the spans by node, entry and attempt. They are worded as facts to verify, not work to skip: a call that ran means its effect landed, not that it was right, and the disk can change between attempts.
+
 ## 4. Durability and threads
 
 ### Nodes need not be deterministic

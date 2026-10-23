@@ -105,6 +105,9 @@ func TestFingerprintPlacesEveryField(t *testing.T) {
 		"AgentNode": {
 			// Tuning: what the loop may spend, not what it does.
 			"Budget",
+			// Tuning too: how many corrections in a row the loop
+			// offers, not what the node does.
+			"MaxConsecutiveErrors",
 		},
 		"HumanNode": {
 			// Lengthening a review window must not invalidate the review

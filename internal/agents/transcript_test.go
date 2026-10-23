@@ -17,13 +17,57 @@ import (
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/models"
+	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/tools"
 )
 
-// readTranscript reads one thread's transcript back the way the file
-// promises to be readable: every line is one JSON message, and the file
-// ends at a line boundary. A partial line fails here.
+// readTranscript reads the conversation back out of one thread's
+// transcript, skipping the event lines, the way the file promises to be
+// readable. See readLines.
 func readTranscript(t *testing.T, path string) []models.Message {
+	t.Helper()
+	var out []models.Message
+	for _, l := range readLines(t, path) {
+		if l.Event == "" {
+			out = append(out, l.Message)
+		}
+	}
+	return out
+}
+
+// readEvents reads only the event lines of one thread's transcript.
+func readEvents(t *testing.T, path string) []transcriptLine {
+	t.Helper()
+	var out []transcriptLine
+	for _, l := range readLines(t, path) {
+		if l.Event != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// transcriptLine is either kind of line, decoded into one value: a
+// message line has a role and no event, an event line the reverse.
+type transcriptLine struct {
+	models.Message
+	Node         string        `json:"node"`
+	Attempt      *int          `json:"attempt"`
+	Entry        *int          `json:"entry"`
+	NodeStart    bool          `json:"node_start"`
+	Event        string        `json:"event"`
+	Tool         string        `json:"tool"`
+	FedBack      bool          `json:"fed_back"`
+	Reprompted   bool          `json:"reprompted"`
+	Error        string        `json:"error"`
+	FinishReason string        `json:"finish_reason"`
+	Usage        *models.Usage `json:"usage"`
+}
+
+// readLines reads every line of one thread's transcript: each is one JSON
+// object naming its node, carrying a role or an event and never both, and
+// the file ends at a line boundary. A partial line fails here.
+func readLines(t *testing.T, path string) []transcriptLine {
 	t.Helper()
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -32,13 +76,19 @@ func readTranscript(t *testing.T, path string) []models.Message {
 	if !bytes.HasSuffix(raw, []byte("\n")) {
 		t.Fatalf("the transcript does not end at a line boundary:\n%s", raw)
 	}
-	var out []models.Message
+	var out []transcriptLine
 	for i, line := range bytes.Split(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n")) {
-		var m models.Message
-		if err := json.Unmarshal(line, &m); err != nil {
-			t.Fatalf("line %d of the transcript is not one JSON message: %v\n%s", i+1, err, line)
+		var l transcriptLine
+		if err := json.Unmarshal(line, &l); err != nil {
+			t.Fatalf("line %d of the transcript is not one JSON object: %v\n%s", i+1, err, line)
 		}
-		out = append(out, m)
+		if l.Node == "" {
+			t.Errorf("line %d names no node:\n%s", i+1, line)
+		}
+		if (l.Role == "") == (l.Event == "") {
+			t.Errorf("line %d has role %q and event %q, want exactly one:\n%s", i+1, l.Role, l.Event, line)
+		}
+		out = append(out, l)
 	}
 	return out
 }
@@ -405,5 +455,54 @@ func TestResumeRefusesAParkThatClaimsMoreWasTranscribedThanItHolds(t *testing.T)
 	}
 	if got := len(model.requests()); got != 0 {
 		t.Errorf("the model was called %d times, want 0", got)
+	}
+}
+
+// A transcript line names the same attempt and entry as the spans of the
+// calls it describes, which is what lets the two be matched.
+func TestEveryTranscriptLineNamesTheAttemptItsSpansName(t *testing.T) {
+	dir := t.TempDir()
+	model := &scriptedModel{replies: []string{
+		asksFor(50, call("c1", "uppercase", `{"text":"hello"}`), call("c2", "add", `{"a":2,"b":3}`)),
+	}}
+	rec := &spyRecorder{}
+	r := newRunner(t, model.start(t), askingRules(t), rec)
+	r.Transcripts = dir
+	e := newExecutor(t, loopGraph, r, engine.NewMemoryCheckpointer())
+	if _, err := e.Start(context.Background(), "tx-where", nil); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if _, err := e.Run(context.Background(), "tx-where"); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	var placed *observability.Span
+	rec.mu.Lock()
+	for i := range rec.spans {
+		if rec.spans[i].Node != "" {
+			s := rec.spans[i]
+			placed = &s
+			break
+		}
+	}
+	rec.mu.Unlock()
+	if placed == nil {
+		t.Fatal("no span was placed in a node attempt")
+	}
+	if placed.Attempt != 1 {
+		t.Errorf("the span is at attempt %d, want 1 on a first attempt", placed.Attempt)
+	}
+
+	lines := readLines(t, filepath.Join(dir, "tx-where.jsonl"))
+	if len(lines) == 0 {
+		t.Fatal("the transcript is empty")
+	}
+	for i, l := range lines {
+		if l.Attempt == nil || l.Entry == nil {
+			t.Fatalf("line %d names no attempt or entry", i+1)
+		}
+		if *l.Attempt != placed.Attempt || *l.Entry != placed.Entry {
+			t.Errorf("line %d is at attempt %d entry %d, but the span its call recorded is at attempt %d entry %d", i+1, *l.Attempt, *l.Entry, placed.Attempt, placed.Entry)
+		}
 	}
 }

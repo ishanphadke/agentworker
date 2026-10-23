@@ -69,6 +69,24 @@ func diffSpan(want, got Span) []string {
 	if got.Ref != want.Ref {
 		add("Ref", want.Ref, got.Ref)
 	}
+	if got.Node != want.Node {
+		add("Node", want.Node, got.Node)
+	}
+	if got.Attempt != want.Attempt {
+		add("Attempt", want.Attempt, got.Attempt)
+	}
+	if got.Duration != want.Duration {
+		add("Duration", want.Duration, got.Duration)
+	}
+	if got.Error != want.Error {
+		add("Error", want.Error, got.Error)
+	}
+	if got.Entry != want.Entry {
+		add("Entry", want.Entry, got.Entry)
+	}
+	if got.Step != want.Step {
+		add("Step", want.Step, got.Step)
+	}
 	return diffs
 }
 
@@ -151,12 +169,11 @@ func TestSQLiteRecorderSpansRoundTripsEveryShapeValidateAccepts(t *testing.T) {
 // applied with nothing configured to name, and it has to come back nil.
 // A zero-valued Rule is the other thing a careless reader could hand
 // back for the same row, and it would claim configuration exists that
-// names no tool. Record stores the two differently, NULL against the
-// empty string, and Spans keeps them apart: the nil one reads back nil,
-// and the
-// zero-valued one, which no configuration can write and ParseRule
-// refuses, is refused on read with the row named rather than returned
-// as either nil or a rule.
+// names no tool. Record refuses the zero-valued one outright, since
+// ParseRule refuses its text and the reader would then refuse the row.
+// A row holding the empty string anyway, from a build before Record
+// checked or from a hand edit, is refused on read with the row named
+// rather than returned as either nil or a rule.
 func TestSQLiteRecorderSpansKeepsANilRuleApartFromAZeroValuedOne(t *testing.T) {
 	r := openTestRecorder(t)
 	ctx := context.Background()
@@ -187,16 +204,22 @@ func TestSQLiteRecorderSpansKeepsANilRuleApartFromAZeroValuedOne(t *testing.T) {
 		t.Errorf("Rule = %+v, want nil: no configured rule matched and the default applied", *got[0].Rule)
 	}
 
-	if _, err := r.Record(ctx, Span{
+	zero := Span{
 		SessionID: "zero-rule",
 		Tool:      "shell",
 		Surface:   "ls",
 		Verdict:   permissions.VerdictAllow,
 		Rule:      &permissions.Rule{},
 		Outcome:   OutcomeRan,
-	}); err != nil {
+	}
+	if stored, err := r.Record(ctx, zero); err == nil {
+		t.Fatalf("Record accepted a zero-valued rule and stored %+v", stored)
+	}
+	zero.Rule = &permissions.Rule{Tool: "shell"}
+	if _, err := r.Record(ctx, zero); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
+	corrupt(t, r, `UPDATE tool_spans SET rule = '' WHERE session_id = 'zero-rule'`)
 	got, err = r.Spans(ctx, Filter{SessionID: "zero-rule"})
 	if err == nil {
 		t.Fatalf("Spans returned %+v for a stored zero-valued rule, want a refusal", got)

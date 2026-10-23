@@ -7,6 +7,10 @@
 // independent of each other by design, and the loop is the one thing that
 // needs both: the provider that answers and the chokepoint that acts.
 // Putting it in either would make that package import the other.
+//
+// Every tool result reaches the model as the call's answer and the
+// transcript as a line, and only the ones the node's outputs map names
+// reach state (see engine.AgentNode.Outputs and outputs.go).
 package agents
 
 import (
@@ -14,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/models"
@@ -60,6 +65,15 @@ type Runner struct {
 	// transcribe). Empty keeps none, which is what a registry built to
 	// describe nodes rather than run them wants.
 	Transcripts string
+
+	// Spans is where a retry looks up what the failed attempt it follows
+	// did, so it can open with the calls that succeeded on it (see
+	// retryNote). NewRunner sets it to Tools' Recorder when that recorder
+	// can also be read, so the calls a retry is told about are the ones
+	// dispatch recorded. Nil leaves a retry with the previous attempt's
+	// error alone, and the retry's opening message says the calls are
+	// unknown.
+	Spans observability.Reader
 }
 
 var (
@@ -80,7 +94,11 @@ func NewRunner(m *models.Runner, t *tools.ToolRunner) (*Runner, error) {
 	if t == nil {
 		return nil, errors.New("agents: NewRunner needs a tool runner; an agent's calls must go through the same chokepoint a tool node's do")
 	}
-	return &Runner{Models: m, Tools: t}, nil
+	r := &Runner{Models: m, Tools: t}
+	if spans, ok := t.Recorder.(observability.Reader); ok {
+		r.Spans = spans
+	}
+	return r, nil
 }
 
 // BudgetError reports that an agent node's loop stopped because it had
@@ -128,36 +146,109 @@ func (e *BudgetError) Error() string {
 // Spent is the tokens counted against the node's budget so far. Left
 // behind, a run parked overnight would come back with a fresh budget.
 //
-// Writes are what the loop's earlier tool calls produced. They are
-// returned as the node's writes when the loop finishes, so they have to
-// survive the wait; the alternative, re-running those calls, would repeat
-// side effects a person already lived through. They round-trip through
+// Outputs are the results of the loop's earlier tool calls that the node's
+// outputs map keeps, keyed by the graph's channel, every call's result in
+// the order the calls ran. They are returned as the node's writes when the
+// loop finishes, so they have to survive the wait; the alternative,
+// re-running those calls, would repeat side effects a person already
+// lived through. A result the node does not map is not kept here, since
+// it is not state (see engine.AgentNode.Outputs). They round-trip through
 // JSON like everything else here, which costs the same numeric precision
 // engine.Answer.Writes already costs (agentworker-2bq).
+//
+// The field was "writes", holding every channel any call wrote, before
+// agent nodes stopped writing unmapped results. A payload parked under
+// that shape resumes with its earlier results dropped rather than failing
+// to decode, which is the new rule applied to them.
 //
 // Transcribed is how many of Conversation's messages the thread's
 // transcript file already holds. It travels so the process that resumes
 // appends only what the parking process had not, rather than the whole
 // conversation again (see Runner.Transcripts).
+//
+// Failures is how many model turns in a row have failed: a turn whose
+// tool calls were all refused, or an empty turn that was re-prompted (see
+// endTurn). TurnFailed and TurnSucceeded are what the current turn's
+// settled calls have done so far. All three travel for the reason Spent
+// does: a run parked mid-turn or mid-streak would otherwise come back with
+// a fresh count, or forget a call of the turn that already succeeded.
+//
+// lastFailure is the error the count would name if it ran out. It does not
+// travel. Every way a park resolves settles one more call of the turn, so
+// a turn that ends with no success always has its last failure in the
+// process that ends it.
 type Park struct {
-	Conversation []models.Message  `json:"conversation"`
-	Pending      []models.ToolCall `json:"pending"`
-	Ask          tools.Ask         `json:"ask"`
-	Spent        int               `json:"spent"`
-	Writes       engine.Writes     `json:"writes,omitempty"`
-	Transcribed  int               `json:"transcribed"`
+	Conversation  []models.Message  `json:"conversation"`
+	Pending       []models.ToolCall `json:"pending"`
+	Ask           tools.Ask         `json:"ask"`
+	Spent         int               `json:"spent"`
+	Outputs       map[string][]any  `json:"outputs,omitempty"`
+	Transcribed   int               `json:"transcribed"`
+	Failures      int               `json:"failures,omitempty"`
+	TurnFailed    bool              `json:"turn_failed,omitempty"`
+	TurnSucceeded bool              `json:"turn_succeeded,omitempty"`
+
+	lastFailure error
 }
+
+// ErrorCapError reports that an agent node's loop stopped because more of
+// the model's turns failed in a row than the node's
+// engine.AgentNode.MaxConsecutiveErrors allows it to correct.
+//
+// It names the cap and the last failure of the turn that went past it,
+// which is the one a person needs to read, and unwraps to that failure so
+// a caller matching on its type still finds it.
+type ErrorCapError struct {
+	Node string
+	Cap  int
+	Last error
+}
+
+func (e *ErrorCapError) Error() string {
+	return fmt.Sprintf("agents: node %q had %d turns in a row whose tool calls all failed or that came back empty, past its max_consecutive_errors of %d, so the loop stopped rather than ask the model to correct it again. The last failure: %v", e.Node, e.Cap+1, e.Cap, e.Last)
+}
+
+func (e *ErrorCapError) Unwrap() error { return e.Last }
+
+// maxFedBack bounds, in bytes, the error text one failed call shows the
+// model. A server's error message is untrusted and unbounded, and 4 KiB is
+// about a thousand tokens: room for any message that explains its own fix,
+// without one runaway message spending the node's budget on its own.
+const maxFedBack = 4096
+
+// bounded is s cut to maxFedBack bytes at a character boundary, saying how
+// much was cut so the model does not take the cut for the whole message.
+func bounded(s string) string {
+	if len(s) <= maxFedBack {
+		return s
+	}
+	cut := maxFedBack
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return fmt.Sprintf("%s... [truncated: the first %d of %d bytes]", s[:cut], cut, len(s))
+}
+
+// nudge is the user turn a model that only reasoned is re-prompted with.
+const nudge = "Your last turn ended after reasoning, with no answer and no tool call. Reply now with your answer, or with the tool call you meant to make."
 
 // Run implements engine.Runner. It starts the conversation from the
 // node's prompt and runs the loop until the model stops asking for tools
 // or calls finish, the budget stops it, or a tool call needs a person,
 // which parks the run.
 //
+// A retry starts from the prompt too, with a record of the failed attempt
+// it follows after it: that attempt's error and the calls that succeeded
+// on it (see retryNote). The failed attempt's conversation is not resumed,
+// but its effects may still be in place, and a retry that starts blind can
+// repeat the failure the first attempt set up for it.
+//
 // The loop runs to its end inside one call rather than returning
 // Result.More between iterations. More keeps the node active for another
 // super-step, but a node has nowhere to leave its conversation between
-// two of them: an agent node declares no outputs, and a checkpoint carries
-// a Runner's own bookkeeping only across a park. Checkpointing every
+// two of them: an agent node's outputs store only the tool results it
+// maps, never its conversation, and a checkpoint carries a Runner's own
+// bookkeeping only across a park. Checkpointing every
 // iteration (engine.Result.More, and the Depth field it feeds) waits on
 // somewhere to put that.
 func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engine.Result, error) {
@@ -168,9 +259,13 @@ func (r *Runner) Run(ctx context.Context, n *engine.Node, s *engine.State) (engi
 	if a.Prompt == "" {
 		return engine.Result{}, fmt.Errorf("agents: node %q has no prompt, so its loop has nothing to start from", n.ID)
 	}
-	return r.loop(ctx, n, Park{
-		Conversation: []models.Message{{Role: models.RoleUser, Content: a.Prompt}},
-	})
+	p := Park{Conversation: []models.Message{{Role: models.RoleUser, Content: r.opening(ctx, n, a.Prompt)}}}
+	// The prompt is the first line any run of the node writes, so it is
+	// the line that marks where the run starts.
+	if err := r.transcribe(ctx, n, &p, func(l *messageLine) { l.NodeStart = true }); err != nil {
+		return engine.Result{}, err
+	}
+	return r.loop(ctx, n, p)
 }
 
 // Resume implements engine.Resumer, picking a loop back up where a
@@ -203,11 +298,12 @@ func (r *Runner) Resume(ctx context.Context, n *engine.Node, s *engine.State, an
 	outcome := observability.AskOutcome{Approved: ans.Route == tools.RouteApprove, Latency: ans.Waited}
 	writes, err := r.Tools.Finish(ctx, toolCall(call), p.Ask, outcome)
 	if err != nil {
-		if err := p.reportRefusal(call, err); err != nil {
-			return engine.Result{}, fmt.Errorf("agents: node %q: %w", n.ID, err)
+		if err := r.reportRefusal(ctx, n, &p, call, err); err != nil {
+			return engine.Result{}, err
 		}
 	} else {
-		p.record(call, writes)
+		p.TurnSucceeded = true
+		p.record(n, call, writes)
 	}
 	p.Pending = p.Pending[1:]
 
@@ -248,12 +344,15 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 		return engine.Result{}, err
 	}
 	budget := n.Agent.Budget.Tokens
+	// Whether the turn being asked for is the answer to a re-prompt, so an
+	// empty turn is re-prompted once and not again. See emptyTurn.
+	nudged := false
 
 	for {
 		// What the entry owes the transcript goes down before anything is
-		// paid for: the prompt on Run's first turn, and on Resume the
-		// result of the call the person answered.
-		if err := r.transcribe(ctx, n, &p); err != nil {
+		// paid for: on Resume the result of the call the person answered,
+		// and after an empty turn the re-prompt.
+		if err := r.transcribe(ctx, n, &p, nil); err != nil {
 			return engine.Result{}, err
 		}
 		if p.Spent >= budget {
@@ -274,20 +373,33 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 		}
 
 		turn, err := r.Models.Converse(ctx, n.Agent.Model, p.Conversation, r.Tools.Rules, specs)
-		if err != nil {
-			return engine.Result{}, fmt.Errorf("agents: node %q: %w", n.ID, err)
+		var empty *models.EmptyResponseError
+		if errors.As(err, &empty) {
+			if err := r.emptyTurn(ctx, n, &p, empty, err, nudged); err != nil {
+				return engine.Result{}, err
+			}
+			nudged = true
+			continue
 		}
+		if err != nil {
+			err = fmt.Errorf("agents: node %q: %w", n.ID, err)
+			return engine.Result{}, r.failTurn(ctx, n, &p, turnFailed{err: err})
+		}
+		nudged = false
 		if turn.Usage == nil {
 			// A budget fed a zero in place of a measurement never
 			// decrements, and this loop's only bound is the budget, so a
 			// server that does not count tokens would turn an agent node
 			// into one that runs until the executor's step ceiling stops
 			// it. See models.Turn.
-			return engine.Result{}, fmt.Errorf("agents: node %q: the model server reported no token usage, so nothing can be counted against the node's %d-token budget", n.ID, budget)
+			err := fmt.Errorf("agents: node %q: the model server reported no token usage, so nothing can be counted against the node's %d-token budget", n.ID, budget)
+			return engine.Result{}, r.failTurn(ctx, n, &p, turnFailed{err: err, finishReason: turn.FinishReason})
 		}
 		p.Spent += spent(turn.Usage)
 		p.Conversation = append(p.Conversation, turn.Assistant())
-		if err := r.transcribe(ctx, n, &p); err != nil {
+		if err := r.transcribe(ctx, n, &p, func(l *messageLine) {
+			l.Usage, l.FinishReason = turn.Usage, turn.FinishReason
+		}); err != nil {
 			return engine.Result{}, err
 		}
 
@@ -297,7 +409,7 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 			// was offered finish and stopped without calling it, this is
 			// an empty route too, and the executor refuses that rather
 			// than this loop choosing on the model's behalf.
-			return engine.Result{Writes: p.Writes}, nil
+			return engine.Result{Writes: p.writes()}, nil
 		}
 		if offersFinish(n) {
 			route, called, err := finishCalled(n, turn.ToolCalls)
@@ -305,7 +417,7 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 				return engine.Result{}, err
 			}
 			if called {
-				return engine.Result{Writes: p.Writes, Route: route}, nil
+				return engine.Result{Writes: p.writes(), Route: route}, nil
 			}
 		}
 		p.Pending = turn.ToolCalls
@@ -329,13 +441,21 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 // *tools.ArgumentError comes back as that call's result too. A tool node
 // still fails on one, because a node's arguments come from channels and
 // nothing in the run can pick different ones; the difference is the
-// caller, not the error.
+// caller, not the error. A mounted MCP tool's result flagged isError
+// arrives as one of these (see internal/mcp's resultWrites).
+//
+// Both are bounded by the node's cap on consecutive failed turns, which
+// endTurn counts once the whole turn is settled.
 //
 // Every other failure does fail the node: a tool whose handler failed at
 // anything but its arguments fails a tool node too, an abandoned call is
-// not an invitation to make it again (see tools.TimeoutError), and a span
-// that could not be recorded is the one thing that must never be carried
-// on from (see internal/observability/README.md).
+// not an invitation to make it again (see tools.TimeoutError), a server
+// that died or a connection that broke is nothing the model can fix, and
+// a span that could not be recorded is the one thing that must never be
+// carried on from (see internal/observability/README.md).
+//
+// Every failed call is written to the transcript, whichever side of the
+// split it falls on, before the node either carries on or fails.
 func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bool, err error) {
 	for len(p.Pending) > 0 {
 		call := p.Pending[0]
@@ -349,10 +469,10 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 
 		writes, ask, err := r.Tools.Dispatch(ctx, toolCall(call))
 		if err != nil {
-			if err := p.reportRefusal(call, err); err != nil {
-				return false, fmt.Errorf("agents: node %q: %w", n.ID, err)
+			if err := r.reportRefusal(ctx, n, p, call, err); err != nil {
+				return false, err
 			}
-			if err := r.transcribe(ctx, n, p); err != nil {
+			if err := r.transcribe(ctx, n, p, nil); err != nil {
 				return false, err
 			}
 			p.Pending = p.Pending[1:]
@@ -362,16 +482,44 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 			p.Ask = *ask
 			return true, nil
 		}
-		p.record(call, writes)
+		p.TurnSucceeded = true
+		p.record(n, call, writes)
 		// Each result reaches the transcript before the next call runs,
 		// so a park or a death mid-turn leaves the results the turn
 		// already had.
-		if err := r.transcribe(ctx, n, p); err != nil {
+		if err := r.transcribe(ctx, n, p, nil); err != nil {
 			return false, err
 		}
 		p.Pending = p.Pending[1:]
 	}
+	if err := p.endTurn(n); err != nil {
+		// The turn's failures are already in the conversation and the
+		// transcript, marked fed back. This line is what says the model
+		// was not asked again.
+		return false, r.failTurn(ctx, n, p, turnFailed{err: err})
+	}
 	return false, nil
+}
+
+// endTurn settles the cap on consecutive failures once every call of a
+// turn has its result, so the model has been shown all of the turn's
+// errors before the count is checked. The cap counts turns rather than
+// calls: four parallel calls refused at once are one mistake the model has
+// not yet seen, and counting each would fail the node before it read any
+// of them. A turn with any successful call resets the count, a turn whose
+// calls were all refused adds one, and a turn with no calls at all, which
+// is how Run's first iteration and every turn after the re-prompt arrive,
+// changes nothing.
+func (p *Park) endTurn(n *engine.Node) error {
+	failed, succeeded := p.TurnFailed, p.TurnSucceeded
+	p.TurnFailed, p.TurnSucceeded = false, false
+	switch {
+	case succeeded:
+		p.Failures = 0
+	case failed:
+		return p.strike(n, p.lastFailure)
+	}
+	return nil
 }
 
 // reportRefusal turns a dispatch failure into the model's next input when
@@ -393,42 +541,132 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 // so a handler that has not thought about the question still fails the
 // node, which is the safe default.
 //
-// Nothing here bounds how often a model may be told to try again. The
-// node's token budget does: every correction costs a turn, loop checks
-// the budget before each one, and a model that never gets the arguments
-// right ends in a *BudgetError rather than going round forever.
-func (p *Park) reportRefusal(call models.ToolCall, err error) error {
-	var denied *tools.DeniedError
-	if errors.As(err, &denied) {
-		p.Conversation = append(p.Conversation, models.ToolResult(call, denied.Error()))
-		return nil
+// Every refusal of a turn is shown to the model. How many turns of them it
+// gets is bounded by the node's engine.AgentNode.ErrorCap, which endTurn
+// checks once the turn is settled. The token budget alone was the wrong
+// unit for that bound: a model that never reads the error spends the whole
+// budget before it stops. The text shown is bounded too (see bounded).
+//
+// Every failed call is written to the transcript, shown to the model or
+// not, so a node that failed on a call leaves that call and its error on
+// disk rather than stopping one line short of it. The line goes down
+// before the result joins the conversation, so the file reads in order:
+// the failure, then what the model was told.
+//
+// It returns nil when the model was shown the failure, and the error that
+// fails the node when it was not.
+func (r *Runner) reportRefusal(ctx context.Context, n *engine.Node, p *Park, call models.ToolCall, err error) error {
+	line := eventLine{Event: eventToolFailed, Tool: call.Name, ToolCallID: call.ID, Error: bounded(err.Error())}
+	var (
+		denied  *tools.DeniedError
+		invalid *tools.ArgumentError
+		failure error
+	)
+	if !errors.As(err, &denied) && !errors.As(err, &invalid) {
+		failure = fmt.Errorf("agents: node %q: %w", n.ID, err)
+	} else {
+		p.TurnFailed, p.lastFailure = true, err
 	}
-	var invalid *tools.ArgumentError
-	if errors.As(err, &invalid) {
-		p.Conversation = append(p.Conversation, models.ToolResult(call, invalid.Error()))
-		return nil
+	line.FedBack = failure == nil
+	if txErr := r.event(ctx, n, p, line); txErr != nil {
+		return errors.Join(failure, txErr)
 	}
-	return err
+	if failure != nil {
+		return failure
+	}
+	p.Conversation = append(p.Conversation, models.ToolResult(call, bounded(err.Error())))
+	return nil
 }
 
-// record files what one allowed call produced: into the writes the node
-// will return, and into the conversation as the result the model reads
-// next.
-//
-// Later writes to a channel win over earlier ones, because a node returns
-// one value per channel and the engine's reducers run once per node per
-// step. A loop that wrote the same channel twice under an add reducer
-// would lose the first amount, which is the honest limit of an agent node
-// feeding a channel a graph also accumulates into.
-func (p *Park) record(call models.ToolCall, writes engine.Writes) {
-	if len(writes) > 0 {
-		if p.Writes == nil {
-			p.Writes = engine.Writes{}
-		}
-		for channel, v := range writes {
-			p.Writes[channel] = v
-		}
+// strike counts one failed turn, and returns an *ErrorCapError naming err
+// when that is one more than the node's cap allows.
+func (p *Park) strike(n *engine.Node, err error) error {
+	p.Failures++
+	if limit := n.Agent.ErrorCap(); p.Failures > limit {
+		return &ErrorCapError{Node: n.ID, Cap: limit, Last: err}
 	}
+	return nil
+}
+
+// turnFailed is one model turn that ended the node, as the transcript
+// records it.
+type turnFailed struct {
+	err          error
+	finishReason string
+	usage        *models.Usage
+}
+
+// failTurn writes a failed model turn to the transcript and returns the
+// error it failed with.
+func (r *Runner) failTurn(ctx context.Context, n *engine.Node, p *Park, t turnFailed) error {
+	line := eventLine{Event: eventTurnFailed, Error: t.err.Error(), FinishReason: t.finishReason, Usage: t.usage}
+	if txErr := r.event(ctx, n, p, line); txErr != nil {
+		return errors.Join(t.err, txErr)
+	}
+	return t.err
+}
+
+// emptyTurn decides what a turn that came back with no content and no tool
+// call costs the node, by what the response said it held (see
+// models.EmptyResponseError):
+//
+//   - Cut off at the length limit: the node fails, since the same request
+//     would hit the same limit.
+//   - A tool call signalled and none parsed: the node fails, since that is
+//     a parsing failure between the model and its server and nothing the
+//     model can be asked to fix.
+//   - Reasoning and a normal stop: the model is re-prompted once with
+//     nudge, which counts toward the node's cap on consecutive failures
+//     the way a failed call does. That is the local reasoning model that
+//     ends a turn having only thought.
+//   - Anything else, or an empty answer to the re-prompt itself: the node
+//     fails.
+//
+// The turn's usage is counted against the budget whichever way it goes,
+// since a turn that only reasoned can be the most expensive one the node
+// makes. It returns nil when it re-prompted.
+func (r *Runner) emptyTurn(ctx context.Context, n *engine.Node, p *Park, empty *models.EmptyResponseError, err error, nudged bool) error {
+	t := turnFailed{finishReason: empty.FinishReason, usage: empty.Usage}
+	if empty.Usage != nil {
+		p.Spent += spent(empty.Usage)
+	}
+	switch {
+	case empty.LengthCutoff():
+		t.err = fmt.Errorf("agents: node %q: the model was cut off at the server's length limit before it produced an answer or a tool call, and asking again would hit the same limit: %w", n.ID, err)
+	case empty.UnparsedToolCall():
+		t.err = fmt.Errorf("agents: node %q: the model's response signalled a tool call that could not be parsed, which is a fault between the model and its server rather than one the model can correct: %w", n.ID, err)
+	case !empty.ThoughtOnly():
+		t.err = fmt.Errorf("agents: node %q: %w", n.ID, err)
+	case nudged:
+		t.err = fmt.Errorf("agents: node %q: the model answered a re-prompt with another empty turn: %w", n.ID, err)
+	case empty.Usage == nil:
+		t.err = fmt.Errorf("agents: node %q: the model server reported no token usage, so nothing can be counted against the node's %d-token budget: %w", n.ID, n.Agent.Budget.Tokens, err)
+	default:
+		if capErr := p.strike(n, err); capErr != nil {
+			t.err = capErr
+			break
+		}
+		line := eventLine{Event: eventTurnFailed, Error: err.Error(), FinishReason: t.finishReason, Usage: t.usage, Reprompted: true}
+		if txErr := r.event(ctx, n, p, line); txErr != nil {
+			return txErr
+		}
+		// The empty turn goes in as itself before the nudge, so the
+		// conversation still alternates: some chat templates refuse two
+		// user turns in a row. Its reasoning stays out, as every turn's
+		// does.
+		p.Conversation = append(p.Conversation,
+			models.Message{Role: models.RoleAssistant},
+			models.Message{Role: models.RoleUser, Content: nudge})
+		return nil
+	}
+	return r.failTurn(ctx, n, p, t)
+}
+
+// record files what one allowed call produced: into the conversation as
+// the result the model reads next, whatever it was, and into the node's
+// writes only as far as the node's outputs map names it (see keep).
+func (p *Park) record(n *engine.Node, call models.ToolCall, writes engine.Writes) {
+	p.keep(n, writes)
 	p.Conversation = append(p.Conversation, models.ToolResult(call, renderWrites(writes)))
 }
 

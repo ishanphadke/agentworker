@@ -277,8 +277,9 @@ type wireNode struct {
 	Prompt       string         `yaml:"prompt"`
 	OutputSchema map[string]any `yaml:"output_schema"`
 
-	Tools  []string    `yaml:"tools"`
-	Budget *wireBudget `yaml:"budget"`
+	Tools                []string    `yaml:"tools"`
+	Budget               *wireBudget `yaml:"budget"`
+	MaxConsecutiveErrors *int        `yaml:"max_consecutive_errors"`
 
 	Expires string `yaml:"expires"`
 
@@ -331,7 +332,7 @@ var allowedFields = map[NodeKind]map[string]bool{
 	KindFunction: {"fn": true, "args": true},
 	KindTool:     {"tool": true, "args": true},
 	KindModel:    {"model": true, "prompt": true, "inputs": true, "output_schema": true, "outputs": true},
-	KindAgent:    {"model": true, "prompt": true, "tools": true, "budget": true},
+	KindAgent:    {"model": true, "prompt": true, "tools": true, "budget": true, "max_consecutive_errors": true, "outputs": true},
 	KindHuman:    {"prompt": true, "expires": true},
 	KindSubgraph: {"source": true, "inputs": true, "outputs": true},
 }
@@ -352,6 +353,7 @@ func (w wireNode) setFields() []string {
 	add("output_schema", w.OutputSchema != nil)
 	add("tools", w.Tools != nil)
 	add("budget", w.Budget != nil)
+	add("max_consecutive_errors", w.MaxConsecutiveErrors != nil)
 	add("expires", w.Expires != "")
 	add("source", w.Source != "")
 	add("inputs", w.Inputs != nil)
@@ -380,6 +382,10 @@ func (w wireNode) toNode(id string) (Node, error) {
 		return Node{}, fmt.Errorf("node %q: join is not supported on a subgraph node yet", id)
 	}
 
+	// One attempt in one entry unless the node declares more, for every
+	// kind. On an agent node a declaration is the author asserting the
+	// node is safe to run again, which nothing here can check, so no
+	// default may ever give one a second attempt (see RetryPolicy).
 	n := Node{ID: id, Kind: kind, Routes: w.Routes, Retry: RetryPolicy{PerEntry: 1, MaxEntries: 1}}
 	if w.Join != nil {
 		n.Join = &Join{Any: w.Join.any, Wait: append([]string(nil), w.Join.wait...)}
@@ -401,9 +407,18 @@ func (w wireNode) toNode(id string) (Node, error) {
 	case KindModel:
 		n.Model = &ModelNode{Model: w.Model, Prompt: w.Prompt, Inputs: w.Inputs, OutputSchema: w.OutputSchema, Outputs: w.Outputs}
 	case KindAgent:
-		a := &AgentNode{Model: w.Model, Prompt: w.Prompt, Tools: w.Tools}
+		a := &AgentNode{Model: w.Model, Prompt: w.Prompt, Tools: w.Tools, Outputs: w.Outputs}
 		if w.Budget != nil {
 			a.Budget = Budget{Tokens: w.Budget.Tokens}
+		}
+		if w.MaxConsecutiveErrors != nil {
+			// Zero is how the Go field spells "use the default", so a
+			// zero written in the file would silently mean three. It is
+			// refused here, where set and unset can still be told apart.
+			if *w.MaxConsecutiveErrors < 1 {
+				return Node{}, fmt.Errorf("node %q: max_consecutive_errors is %d, and must be a positive integer", id, *w.MaxConsecutiveErrors)
+			}
+			a.MaxConsecutiveErrors = *w.MaxConsecutiveErrors
 		}
 		n.Agent = a
 	case KindHuman:

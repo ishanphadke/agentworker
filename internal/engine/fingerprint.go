@@ -62,10 +62,14 @@ type modelIdentity struct {
 	Outputs      map[string]string
 }
 
+// agentIdentity leaves Outputs out of the encoding when it is empty, so
+// every agent node written before the field existed keeps the fingerprint
+// it had and a run parked under an older build can still be answered.
 type agentIdentity struct {
-	Model  string
-	Prompt string
-	Tools  []string
+	Model   string
+	Prompt  string
+	Tools   []string
+	Outputs map[string]string `json:",omitempty"`
 }
 
 type humanIdentity struct {
@@ -133,7 +137,7 @@ func identityOf(n Node) nodeIdentity {
 		}
 	}
 	if n.Agent != nil {
-		id.Agent = &agentIdentity{Model: n.Agent.Model, Prompt: n.Agent.Prompt, Tools: n.Agent.Tools}
+		id.Agent = &agentIdentity{Model: n.Agent.Model, Prompt: n.Agent.Prompt, Tools: n.Agent.Tools, Outputs: n.Agent.Outputs}
 	}
 	if n.Human != nil {
 		id.Human = &humanIdentity{Prompt: n.Human.Prompt}

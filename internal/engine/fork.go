@@ -105,6 +105,17 @@ func (e *Executor) Fork(ctx context.Context, threadID string, at int, into strin
 	// A budget of its own, for the reason above. Empty rather than nil,
 	// which is what seed hands a run starting from the entry node.
 	out.Attempts = map[string]int{}
+	// No entry in progress either. Entries are the source thread's seqs,
+	// and the fork numbers its checkpoints afresh, so a carried entry
+	// would be later than the steps in it and every span the node
+	// recorded would be refused. The fork's attempts are a new span
+	// session anyway, so a node continuing on it starts a new entry at
+	// its first step.
+	out.Entries = nil
+	// No failure to remember either. The records name attempts the source
+	// thread's budget counted and its span session holds, and the fork has
+	// neither, so a retry on it would be pointed at calls it cannot look up.
+	out.Failures = nil
 	// Cleared so the store stamps when the fork was taken. A store only
 	// fills this in when it is unset, so carrying the source's time would
 	// date the new thread's first step to whenever the step it copied ran.
@@ -189,6 +200,21 @@ func (e *Executor) Rewind(ctx context.Context, threadID string, at int) (*Checkp
 	// is written now, not when the step it copies ran, and a store only
 	// stamps the field when it is unset.
 	out.CreatedAt = time.Time{}
+	// A rewind appends, and so does the entry a continuing node is in. The
+	// copied checkpoint's entries name the history the rewind abandons,
+	// and the rewound run carries the budget from before it too, so
+	// keeping them would give a failed attempt of the new history the same
+	// node, entry and attempt as one of the old. The rewound run starts a
+	// new entry at its first step instead.
+	out.Entries = nil
+	// Failures stays as the target recorded it, unlike Entries. It names
+	// a finished attempt at or before the target, in history the rewound
+	// run shares and in the same span session, and it goes with the
+	// budget the rewind restores: the count says which attempt runs next,
+	// and the record says whether the one before it failed. Clearing it
+	// would send a retry of that failure in blind, and keeping the
+	// abandoned head's would describe an attempt the rewound run never
+	// followed.
 	return e.save(ctx, out)
 }
 

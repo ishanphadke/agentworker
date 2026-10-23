@@ -30,10 +30,15 @@ const (
 // treat that as a failure rather than as a call that cost nothing: a
 // budget fed a zero never decrements, and a loop counting down against it
 // would never end.
+//
+// FinishReason is the server's reason for stopping, empty when it gave
+// none. It is recorded, not acted on: an answer is read from Content and
+// ToolCalls whatever the server says about why it ended.
 type Turn struct {
-	Content   string
-	ToolCalls []ToolCall
-	Usage     *Usage
+	Content      string
+	ToolCalls    []ToolCall
+	Usage        *Usage
+	FinishReason string
 }
 
 // Assistant renders the turn as the message that goes back into the
@@ -83,14 +88,25 @@ func ToolResult(call ToolCall, content string) Message {
 // right outcome either way round. An agent whose tools are all hidden is a
 // chat-only agent, and it should be told nothing exists rather than left
 // to call something it was never shown.
+//
+// Every turn is streamed, whether or not a Stream consumer is set. An
+// agent's conversation grows with every tool result, and a turn answered
+// whole sends nothing until the last token, so a long prompt on a slow
+// local model looks exactly like a dead server to any bound on the wait.
+// Streamed, the wait for the first token and each gap after it are
+// bounded separately (see Timeouts). The usage the agent's budget needs
+// is asked for in the stream, and a server that answers whole anyway is
+// read whole.
 func (r *Runner) Converse(ctx context.Context, model string, conversation []Message, rules permissions.RuleSet, specs []ToolSpec) (Turn, error) {
 	if len(conversation) == 0 {
 		return Turn{}, errors.New("models: a conversation with no messages has nothing for the model to answer")
 	}
 	resolved, _ := r.Aliases.Resolve(model)
-	c, err := r.complete(ctx, buildToolRequest(resolved, conversation, rules, specs))
+	req := buildToolRequest(resolved, conversation, rules, specs)
+	req.Stream = true
+	c, err := r.complete(ctx, req)
 	if err != nil {
 		return Turn{}, fmt.Errorf("models: %w", err)
 	}
-	return Turn{Content: c.content, ToolCalls: c.toolCalls, Usage: c.usage}, nil
+	return Turn{Content: c.content, ToolCalls: c.toolCalls, Usage: c.usage, FinishReason: c.finishReason}, nil
 }
