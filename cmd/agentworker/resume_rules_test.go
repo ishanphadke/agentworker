@@ -175,6 +175,37 @@ func TestAgentResumeAddedDenyIsInheritedByTheNextResume(t *testing.T) {
 	}
 }
 
+// Recording what a resume added keeps what the thread already had: a
+// resume that adds an unrelated allow and parks again leaves the run's
+// deny in force for the resume after it.
+func TestAgentResumeAddingARuleKeepsTheRunsDenyForTheNextResume(t *testing.T) {
+	home := t.TempDir()
+	path := write(t, "threestep.yaml", threeStepDef)
+
+	code, stdout, stderr := runCLI(t, home,
+		"--permissions", allowAddFile(t),
+		"--deny", "add",
+		"--thread", "deny-5",
+		"--set", "word=hello", "--set", "other=there", "--set", "a=2", "--set", "b=3",
+		path)
+	if code != exitParked {
+		t.Fatalf("setup run exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+
+	code, stdout, stderr = resumeCLI(t, home, "--allow", "multiply", path, "deny-5", "approve")
+	if code != exitParked {
+		t.Fatalf("first resume exit code = %d, want %d (parked on the second uppercase)\nstdout:\n%s\nstderr:\n%s", code, exitParked, stdout, stderr)
+	}
+
+	code, stdout, stderr = resumeCLI(t, home, path, "deny-5", "approve")
+	if code == 0 || sumWritten.MatchString(stdout) || !strings.Contains(stdout+stderr, `tool "add" denied`) {
+		t.Fatalf("recording the first resume's allow dropped the run's deny: exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !hasOptionLine(stdout, "--deny", "from the thread", "add") || !hasOptionLine(stdout, "--allow", "from the thread", "multiply") {
+		t.Errorf("the second resume does not inherit both the run's deny and the first resume's allow:\n%s", stdout)
+	}
+}
+
 // A deny added by a resume applies within that same resume, not only to
 // the ones after it.
 func TestAgentResumeAddedDenyAppliesToItsOwnHalf(t *testing.T) {
@@ -389,7 +420,7 @@ func TestOptionStoreRuleFlags(t *testing.T) {
 	if err := store.Save(ctx, "t1", threadOptions{}, flagRules{Deny: []string{"add"}}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	if ok, err := store.AddRules(ctx, "t1", flagRules{Deny: []string{"add", "uppercase"}, Allow: []string{"add"}}); err != nil || !ok {
+	if ok, err := store.AddRules(ctx, "t1", flagRules{Deny: []string{"uppercase", "add"}, Allow: []string{"add"}}); err != nil || !ok {
 		t.Fatalf("AddRules = %v, %v", ok, err)
 	}
 	got, row, err := store.LoadRules(ctx, "t1")
