@@ -72,7 +72,7 @@ func TestOptionStoreSeparatesUnrecordedFromEmpty(t *testing.T) {
 	if _, recorded, err := store.Load(ctx, "never-ran"); err != nil || recorded {
 		t.Fatalf("Load of an unknown thread = (recorded %v, err %v), want (false, nil)", recorded, err)
 	}
-	if err := store.Save(ctx, "ran-bare", threadOptions{}); err != nil {
+	if err := store.Save(ctx, "ran-bare", threadOptions{}, flagRules{}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	got, recorded, err := store.Load(ctx, "ran-bare")
@@ -192,10 +192,10 @@ func TestOptionStoreReplacesAThreadsRecord(t *testing.T) {
 	defer store.Close()
 
 	ctx := context.Background()
-	if err := store.Save(ctx, "t1", threadOptions{ModelURL: "first"}); err != nil {
+	if err := store.Save(ctx, "t1", threadOptions{ModelURL: "first"}, flagRules{}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	if err := store.Save(ctx, "t1", threadOptions{ModelURL: "second"}); err != nil {
+	if err := store.Save(ctx, "t1", threadOptions{ModelURL: "second"}, flagRules{}); err != nil {
 		t.Fatalf("second Save: %v", err)
 	}
 	got, _, err := store.Load(ctx, "t1")

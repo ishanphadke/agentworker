@@ -58,6 +58,11 @@ type resumeOptions struct {
 	cli   threadOptions
 	given map[string]bool
 
+	// added is the --deny, --ask and --allow rules this invocation passed.
+	// They are added to the rules the thread inherited, never in place of
+	// them: see flagRules.
+	added flagRules
+
 	// live is where this resumed run publishes itself while it runs,
 	// for a client watching over the API. The resumed half of a run is
 	// as watchable as the half that parked, and the zero value is what
@@ -89,6 +94,12 @@ func runAgentResume(args []string, stdout, stderr io.Writer) int {
 	fset.StringVar(&o.cli.Models, "models", "", "model configuration file mapping aliases to installed models (default: the thread's)")
 	fset.StringVar(&o.cli.MemoryDir, "memory-dir", "", "directory of the cross-run memory store, activating the memory tools (default: the thread's)")
 	fset.StringVar(&o.cli.MemoryGroup, "memory-group", "", "memory group this run reads and writes as (default: the thread's)")
+	// Rule flags as "agent run" takes them, added to the ones the thread
+	// inherited rather than replacing them, so a resume can never drop a
+	// deny the run was given.
+	fset.Var((*stringList)(&o.added.Deny), "deny", "permission rule denying matching tool calls, repeatable, added to the thread's")
+	fset.Var((*stringList)(&o.added.Ask), "ask", "permission rule asking about matching tool calls, repeatable, added to the thread's")
+	fset.Var((*stringList)(&o.added.Allow), "allow", "permission rule allowing matching tool calls, repeatable, added to the thread's")
 
 	if err := fset.Parse(args); err != nil {
 		return 2
@@ -201,7 +212,21 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 	resolved, inherited := resolveOptions(o.given, o.cli, stored, recorded)
-	reportOptions(stdout, o.thread, inherited)
+
+	// The rule flags are inherited too, and what this resume passes is
+	// added on top: the union is what the resumed half is judged by, with
+	// deny beating ask beating allow across all of it, so an inherited
+	// deny is never weakened by a resumed allow.
+	threadRules, threadRow, err := options.LoadRules(ctx, o.thread)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	flagged := threadRules.union(o.added)
+	reportOptions(stdout, o.thread, append(inherited, reportRules(threadRules, o.added)...))
+	if threadRules.RunUnrecorded {
+		warnUnrecordedRules(stderr, o.thread)
+	}
 
 	// The same pairing "agent run" enforces at parse time, checked here
 	// instead because either half may have been inherited: a resume naming
@@ -249,6 +274,9 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		models:      resolved.Models,
 		memoryDir:   resolved.MemoryDir,
 		memoryGroup: resolved.MemoryGroup,
+		deny:        flagged.Deny,
+		ask:         flagged.Ask,
+		allow:       flagged.Allow,
 	}
 	rules, err := ruleSet(home, ro)
 	if err != nil {
@@ -359,6 +387,17 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%v\nthread %s will not record which models this resume sent\n", err, o.thread)
 	} else if !recorded {
 		fmt.Fprintf(stderr, "thread %s recorded no runtime options, so which models this resume sent is not recorded beside it\n", o.thread)
+	}
+
+	// What this resume added is recorded once the answer is accepted, for
+	// the reason the resolution is: a refused resume changed nothing, so
+	// it should leave nothing for a later one to inherit.
+	if !o.added.empty() {
+		if !threadRow {
+			fmt.Fprintf(stderr, "thread %s recorded no runtime options, so the rules this resume added apply to this resume only\n", o.thread)
+		} else if _, err := options.AddRules(ctx, o.thread, o.added); err != nil {
+			fmt.Fprintf(stderr, "%v\na later resume of thread %s will not inherit the rules this one added\n", err, o.thread)
+		}
 	}
 
 	fmt.Fprintf(stdout, "resuming %q as thread %s\n", g.Name, o.thread)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -99,6 +100,11 @@ const (
 	// every thread parked before runs recorded them. There is nothing to
 	// inherit and the flag falls back to its own default.
 	fromNothing
+
+	// addedOnResume is a rule flag this resume passed. Rules are added to
+	// what the thread inherited rather than replacing it, which is why it
+	// is not fromCommandLine: nothing inherited was overridden.
+	addedOnResume
 )
 
 func (s optionSource) String() string {
@@ -107,6 +113,8 @@ func (s optionSource) String() string {
 		return "from the command line"
 	case fromThread:
 		return "from the thread"
+	case addedOnResume:
+		return "added by this resume"
 	default:
 		return "not recorded"
 	}
@@ -216,7 +224,8 @@ CREATE TABLE IF NOT EXISTS thread_options (
 	memory_group TEXT NOT NULL DEFAULT '',
 	rules        TEXT NOT NULL DEFAULT '',
 	models       TEXT NOT NULL DEFAULT '',
-	resolved_models TEXT NOT NULL DEFAULT ''
+	resolved_models TEXT NOT NULL DEFAULT '',
+	flag_rules   TEXT
 );
 `
 
@@ -225,8 +234,14 @@ CREATE TABLE IF NOT EXISTS thread_options (
 // build wrote, so each needs its own step, and a thread that build parked
 // still reads: the missing column reads as its empty default, which means
 // nothing was recorded.
+//
+// flag_rules is the exception to "reads as its empty default": it has no
+// default and is left NULL on the rows an older build wrote, because an
+// empty set of rules is something a run can record and "this build did
+// not record rules" has to read differently from it (see flagRules).
 var addedOptionColumns = []sqlitestore.Column{
 	{Name: "resolved_models", Decl: "TEXT NOT NULL DEFAULT ''"},
+	{Name: "flag_rules", Decl: "TEXT"},
 }
 
 // openOptions opens the option store in home, creating its table the first
@@ -260,11 +275,19 @@ func (s *optionStore) Close() error { return s.db.Close() }
 // store somebody has edited or pruned by hand, and failing a run over
 // bookkeeping it can simply correct would be the wrong trade. A replaced
 // row loses the resolutions it held, since those were another run's.
-func (s *optionStore) Save(ctx context.Context, thread string, o threadOptions) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT OR REPLACE INTO thread_options (thread_id, model_url, memory_dir, memory_group, rules, models)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		thread, o.ModelURL, o.MemoryDir, o.MemoryGroup, o.Rules, o.Models)
+//
+// rules is the run's --deny, --ask and --allow, stored beside the options
+// and always as a value, so a run that passed none records an empty set
+// rather than leaving the NULL an older build's row has.
+func (s *optionStore) Save(ctx context.Context, thread string, o threadOptions, rules flagRules) error {
+	data, err := json.Marshal(rules.normalized())
+	if err != nil {
+		return fmt.Errorf("recording thread %q's runtime options: %w", thread, err)
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT OR REPLACE INTO thread_options (thread_id, model_url, memory_dir, memory_group, rules, models, flag_rules)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		thread, o.ModelURL, o.MemoryDir, o.MemoryGroup, o.Rules, o.Models, string(data))
 	if err != nil {
 		return fmt.Errorf("recording thread %q's runtime options: %w", thread, err)
 	}
@@ -287,6 +310,192 @@ func (s *optionStore) Load(ctx context.Context, thread string) (threadOptions, b
 		return threadOptions{}, false, fmt.Errorf("reading thread %q's runtime options: %w", thread, err)
 	}
 	return o, true, nil
+}
+
+// flagRules is the permission rules a thread's invocations gave as flags,
+// --deny, --ask and --allow, each rule as the text it was typed as.
+//
+// They are stored beside the thread for the reason the rules file is: the
+// resumed half of a run is judged by the rules the parked half was, or it
+// can do what the parked half was refused (agentworker-9n9). They are
+// kept apart from threadOptions because they combine differently. A
+// runtime flag passed on resume replaces the run's value for that one
+// invocation, while a rule passed on resume is added to the thread's and
+// stays added: a resume can tighten or widen what the thread runs under
+// but never drop a rule it inherited, and deny beats ask beats allow
+// across the whole set, so an inherited deny still wins over a resumed
+// allow.
+//
+// RunUnrecorded marks a thread whose run was started by a build that did
+// not record these rules. That is not the same as a run that passed none:
+// the run may have had a --deny nothing here knows about, and a resume
+// says so rather than treating the thread as unruled. It survives a
+// resume adding rules, since what the run had is still unknown.
+type flagRules struct {
+	Deny          []string `json:"deny"`
+	Ask           []string `json:"ask"`
+	Allow         []string `json:"allow"`
+	RunUnrecorded bool     `json:"run_unrecorded,omitempty"`
+}
+
+// flagRulesOf is a run's own rule flags in the form they are stored.
+func flagRulesOf(o runOptions) flagRules {
+	return flagRules{Deny: o.deny, Ask: o.ask, Allow: o.allow}
+}
+
+func (r flagRules) empty() bool {
+	return len(r.Deny) == 0 && len(r.Ask) == 0 && len(r.Allow) == 0
+}
+
+// normalized has every list non-nil, so an empty set is stored as empty
+// lists rather than as nulls a reader would have to treat the same way.
+func (r flagRules) normalized() flagRules {
+	out := r
+	for _, l := range []*[]string{&out.Deny, &out.Ask, &out.Allow} {
+		if *l == nil {
+			*l = []string{}
+		}
+	}
+	return out
+}
+
+// union is r with every rule of more added that r does not already hold
+// in the same verdict, keeping r's order and then more's. A rule is never
+// removed: that is what makes a resume unable to drop an inherited deny.
+func (r flagRules) union(more flagRules) flagRules {
+	add := func(have, extra []string) []string {
+		out := append([]string(nil), have...)
+		for _, rule := range extra {
+			if !slices.Contains(out, rule) {
+				out = append(out, rule)
+			}
+		}
+		return out
+	}
+	return flagRules{
+		Deny:          add(r.Deny, more.Deny),
+		Ask:           add(r.Ask, more.Ask),
+		Allow:         add(r.Allow, more.Allow),
+		RunUnrecorded: r.RunUnrecorded || more.RunUnrecorded,
+	}
+}
+
+func decodeFlagRules(raw sql.NullString) (flagRules, error) {
+	if !raw.Valid {
+		return flagRules{RunUnrecorded: true}, nil
+	}
+	var r flagRules
+	if err := json.Unmarshal([]byte(raw.String), &r); err != nil {
+		return flagRules{}, err
+	}
+	return r, nil
+}
+
+// LoadRules returns the rule flags a thread has accumulated: its run's,
+// plus whatever each resume since added. row reports whether the thread
+// has an options row at all. A thread with no row, or one whose row an
+// older build wrote, comes back with RunUnrecorded set.
+func (s *optionStore) LoadRules(ctx context.Context, thread string) (rules flagRules, row bool, err error) {
+	var raw sql.NullString
+	err = s.db.QueryRowContext(ctx, `SELECT flag_rules FROM thread_options WHERE thread_id = ?`, thread).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return flagRules{RunUnrecorded: true}, false, nil
+	}
+	if err != nil {
+		return flagRules{}, false, fmt.Errorf("reading thread %q's rule flags: %w", thread, err)
+	}
+	rules, err = decodeFlagRules(raw)
+	if err != nil {
+		return flagRules{}, false, fmt.Errorf("reading thread %q's rule flags: %w", thread, err)
+	}
+	return rules, true, nil
+}
+
+// AddRules adds the rules one resume gave as flags to its thread's, so a
+// later resume of the thread inherits them as well as the run's. recorded
+// is false when the thread has no row, for the reason RecordResolution
+// gives: inventing one would make a later resume report options inherited
+// "from the thread" that the thread never recorded.
+func (s *optionStore) AddRules(ctx context.Context, thread string, added flagRules) (recorded bool, err error) {
+	wrap := func(err error) error {
+		return fmt.Errorf("recording the rule flags thread %q's resume added: %w", thread, err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, wrap(err)
+	}
+	defer tx.Rollback()
+
+	var raw sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT flag_rules FROM thread_options WHERE thread_id = ?`, thread).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, wrap(err)
+	}
+	have, err := decodeFlagRules(raw)
+	if err != nil {
+		return false, wrap(err)
+	}
+	data, err := json.Marshal(have.union(added).normalized())
+	if err != nil {
+		return false, wrap(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE thread_options SET flag_rules = ? WHERE thread_id = ?`, string(data), thread); err != nil {
+		return false, wrap(err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, wrap(err)
+	}
+	return true, nil
+}
+
+// ruleFlags is the rule flags in the order they are reported, each with
+// how to reach its list.
+var ruleFlags = []struct {
+	name string
+	list func(flagRules) []string
+}{
+	{"--deny", func(r flagRules) []string { return r.Deny }},
+	{"--ask", func(r flagRules) []string { return r.Ask }},
+	{"--allow", func(r flagRules) []string { return r.Allow }},
+}
+
+// reportRules is the rule flags' part of the options block: one line per
+// rule, inherited ones first and then the ones this resume added, each
+// saying which it is. A verdict with no rule from either still gets a
+// line, for the reason reportOptions prints every flag: silence and
+// "nothing was inherited" must not look alike.
+func reportRules(inherited, added flagRules) []resolvedOption {
+	var report []resolvedOption
+	for _, f := range ruleFlags {
+		have, more := f.list(inherited), f.list(added)
+		for _, rule := range have {
+			report = append(report, resolvedOption{f.name, fromThread, rule})
+		}
+		for _, rule := range more {
+			if !slices.Contains(have, rule) {
+				report = append(report, resolvedOption{f.name, addedOnResume, rule})
+			}
+		}
+		if len(have) == 0 && len(more) == 0 {
+			source := fromThread
+			if inherited.RunUnrecorded {
+				source = fromNothing
+			}
+			report = append(report, resolvedOption{f.name, source, ""})
+		}
+	}
+	return report
+}
+
+// warnUnrecordedRules says, on a resume of a thread whose run's rule flags
+// were never recorded, that whatever --deny, --ask and --allow the run had
+// do not apply now. It is a warning rather than a refusal because most
+// runs pass none, and a person who did pass some can pass them again.
+func warnUnrecordedRules(w io.Writer, thread string) {
+	fmt.Fprintf(w, "thread %s: its run's --deny, --ask and --allow rules, if it had any, were not recorded and do not apply to this resume. Pass them again to keep them\n", thread)
 }
 
 // resolvedModel is one model name an invocation sends and what it was sent
