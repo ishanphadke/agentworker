@@ -382,3 +382,83 @@ func TestResumeWithoutARouteAtAStaleCheckpointIsStale(t *testing.T) {
 		t.Errorf("stderr does not say the answer is stale:\n%s", stderr)
 	}
 }
+
+// A run started with --home keeps its thread there, so the hint has to
+// name that home or the pasted line opens the default one, where the
+// thread does not exist. HOME points at a fresh directory throughout, so
+// the default home is never the right one by accident.
+func TestResumeHintNamesTheHomeAsGiven(t *testing.T) {
+	cases := []struct {
+		name string
+		// home is the --home "agent run" receives, relative to the
+		// directory the test runs from, and empty for none.
+		home func(t *testing.T) string
+		// named reports whether the pasted hint passes that home on.
+		named bool
+	}{
+		{name: "absolute home with a space", home: func(t *testing.T) string { return filepath.Join(t.TempDir(), "my home") }, named: true},
+		// Relative stays relative: it is right when pasted from the
+		// directory the run was started in.
+		{name: "relative home with a space", home: func(*testing.T) string { return "agent homes/night shift's" }, named: true},
+		{name: "no home", home: func(*testing.T) string { return "" }},
+		// The default spelled out resolves where no --home would, so the
+		// line leaves it out as it does for no --home.
+		{name: "the default home spelled out", home: func(t *testing.T) string { return userHome(t) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Chdir(t.TempDir())
+			path := write(t, "def.yaml", humanDef)
+
+			home := tc.home(t)
+			args := []string{"--thread", "t1", "--set", `parts=["ok"]`, path}
+			if home != "" {
+				args = append([]string{"--home", home}, args...)
+			}
+			hint := runAndPaste(t, "t1", args...)
+
+			want := []string{"agent", "resume", "--at", "2"}
+			if tc.named {
+				want = append(want, "--home", home)
+			}
+			want = append(want, path, "t1", "approve")
+			if !slices.Equal(hint, want) {
+				t.Errorf("pasted hint = %q, want %q", hint, want)
+			}
+		})
+	}
+}
+
+// A resume that parks again prints a hint of its own, and it names the
+// home the resume was given, so the second answer pastes as the first did.
+func TestResumeHintAfterAReparkNamesTheHome(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	home := filepath.Join(t.TempDir(), "my home")
+	path := write(t, "def.yaml", twiceDef)
+
+	var out, errs bytes.Buffer
+	if code := run([]string{"agent", "run", "--home", home, "--thread", "t1", "--set", `word="hi"`, path}, &out, &errs); code != exitParked {
+		t.Fatalf("run exit code = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", code, exitParked, out.String(), errs.String())
+	}
+	first := pastedHint(t, out.String())
+
+	out.Reset()
+	errs.Reset()
+	if code := run(first, &out, &errs); code != exitParked {
+		t.Fatalf("pasting %q exited %d, want %d (parked again)\nstdout:\n%s\nstderr:\n%s", first, code, exitParked, out.String(), errs.String())
+	}
+	second := pastedHint(t, out.String())
+	if want := []string{"agent", "resume", "--at", "4", "--home", home, path, "t1", "approve"}; !slices.Equal(second, want) {
+		t.Errorf("the re-park's hint = %q, want %q", second, want)
+	}
+
+	out.Reset()
+	errs.Reset()
+	if code := run(second, &out, &errs); code != 0 {
+		t.Fatalf("pasting %q exited %d, want 0\nstdout:\n%s\nstderr:\n%s", second, code, out.String(), errs.String())
+	}
+	if !strings.Contains(out.String(), "thread t1 succeeded") {
+		t.Errorf("the second pasted hint did not finish the thread:\n%s", out.String())
+	}
+}
