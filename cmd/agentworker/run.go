@@ -572,6 +572,16 @@ func dispatchTable(rules permissions.RuleSet, rec observability.Recorder, model 
 		model.Recorder = rec
 	}
 
+	// How long a model may take is the machine's to say, like the
+	// endpoint, so it comes from the environment and never from a
+	// definition or a thread's saved options. Set here because every
+	// command that runs a graph builds its table through this function.
+	timeouts, err := models.TimeoutsFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	model.Timeouts = timeouts
+
 	toolRunner, err := toolRunnerOver(rules, rec, mem, embed, docRoot, memoryTools, mounted)
 	if err != nil {
 		return nil, err
