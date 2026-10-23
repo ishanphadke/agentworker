@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
 )
@@ -89,32 +91,32 @@ func (r *Runner) Writes(n *engine.Node) map[string]engine.WriteKind {
 
 // Diagnose implements engine.Diagnoser, checking the node's outputs map
 // against its tools (see diagnoseKeys) and the graph against the node
-// (see diagnoseUnmapped).
+// (see diagnoseUnmapped and diagnoseUnused).
 func (r *Runner) Diagnose(g *engine.Graph, n *engine.Node, writers map[string][]string) []engine.Diagnostic {
 	if n == nil || n.Agent == nil {
 		return nil
 	}
-	return append(r.diagnoseKeys(n), r.diagnoseUnmapped(g, n, writers)...)
+	out := r.diagnoseKeys(n)
+	if g == nil {
+		return out
+	}
+	readers := engine.Readers(g)
+	out = append(out, r.diagnoseUnmapped(g, n, writers, readers)...)
+	return append(out, r.diagnoseUnused(g, n, writers, readers)...)
 }
 
-// diagnoseUnmapped warns about a channel the graph declares that one of
-// the node's tools writes, that the node's outputs does not map, and that
-// no node declares writing. That is the shape of a graph written before
-// agent nodes stopped storing unmapped tool results: it declared the
-// channel because the loop used to fill it. Now nothing does, and the
-// state's zero value reaches whoever reads it as though it were data.
-//
-// A warning rather than an error, since the channel may be filled some
-// way no Contract declares, such as --set or an undescribed builtin.
-func (r *Runner) diagnoseUnmapped(g *engine.Graph, n *engine.Node, writers map[string][]string) []engine.Diagnostic {
-	if g == nil {
-		return nil
-	}
-	mapped := map[string]bool{}
-	for key := range n.Agent.Outputs {
-		mapped[key] = true
-	}
-	var out []engine.Diagnostic
+// unmappedResult is one tool the node calls and one channel it writes.
+type unmappedResult struct {
+	tool, channel string
+}
+
+// unmapped lists each channel the graph declares that one of the node's
+// tools writes, that the node's outputs does not map, and that no node
+// declares writing. That is the shape of a graph written before agent
+// nodes stopped storing unmapped tool results: it declared the channel
+// because the loop used to fill it, and now nothing does.
+func (r *Runner) unmapped(g *engine.Graph, n *engine.Node, writers map[string][]string) []unmappedResult {
+	var out []unmappedResult
 	seen := map[string]bool{}
 	for _, name := range n.Agent.Tools {
 		t, ok := r.Tools.Tools.Get(name)
@@ -122,19 +124,100 @@ func (r *Runner) diagnoseUnmapped(g *engine.Graph, n *engine.Node, writers map[s
 			continue
 		}
 		for _, channel := range t.Channels {
-			if seen[channel] || mapped[channel] || len(writers[channel]) > 0 {
+			_, mapped := n.Agent.Outputs[channel]
+			if seen[channel] || mapped || len(writers[channel]) > 0 {
 				continue
 			}
 			seen[channel] = true
-			if _, declared := g.Channel(channel); !declared {
-				continue
+			if _, declared := g.Channel(channel); declared {
+				out = append(out, unmappedResult{tool: name, channel: channel})
 			}
-			out = append(out, engine.Diagnostic{Severity: engine.Warning, Node: n.ID, Message: fmt.Sprintf(
-				"calls %s, which writes %q, and the graph declares channel %q, which no node writes: an agent node no longer stores a tool result its outputs does not map, so the channel keeps its zero value. Add \"outputs: {%s: %s}\" to the node to store it, or drop the channel if nothing needs it",
-				name, channel, channel, channel, channel)})
 		}
 	}
 	return out
+}
+
+// diagnoseUnmapped warns about each unmapped channel (see unmapped) that
+// some node reads. The state's zero value reaches that reader as though
+// it were data, so the warning names the outputs line that restores the
+// write.
+//
+// A warning rather than an error, since the channel may be filled some
+// way no Contract declares, such as --set or an undescribed builtin.
+func (r *Runner) diagnoseUnmapped(g *engine.Graph, n *engine.Node, writers, readers map[string][]string) []engine.Diagnostic {
+	var out []engine.Diagnostic
+	for _, u := range r.unmapped(g, n, writers) {
+		read := readers[u.channel]
+		if len(read) == 0 {
+			continue
+		}
+		verb := "reads"
+		if len(read) > 1 {
+			verb = "read"
+		}
+		out = append(out, engine.Diagnostic{Severity: engine.Warning, Node: n.ID, Message: fmt.Sprintf(
+			"calls %s, which writes %q, and the graph declares channel %q, which %s %s and no node writes: an agent node no longer stores a tool result its outputs does not map, so the channel keeps its zero value. Add \"outputs: {%s: %s}\" to the node to store it",
+			u.tool, u.channel, u.channel, quoteList("node", read), verb, u.channel, u.channel)})
+	}
+	return out
+}
+
+// diagnoseUnused says, once for the whole graph, which unmapped channels
+// (see unmapped) no node reads either. Such a channel is declared, never
+// written and never read, so it harms nothing and can simply be removed.
+// One line rather than one per node and tool, because a graph written
+// before agent nodes stopped storing unmapped results declared a channel
+// per tool, and every agent calls most of them: the per-node form was
+// dozens of lines saying one thing.
+//
+// The line is attached to the first agent node with such a channel, so
+// the contract pass, which asks every node in turn, says it once.
+func (r *Runner) diagnoseUnused(g *engine.Graph, n *engine.Node, writers, readers map[string][]string) []engine.Diagnostic {
+	first := ""
+	unused := map[string]bool{}
+	for i := range g.Nodes {
+		m := &g.Nodes[i]
+		if m.Agent == nil {
+			continue
+		}
+		for _, u := range r.unmapped(g, m, writers) {
+			if len(readers[u.channel]) > 0 {
+				continue
+			}
+			unused[u.channel] = true
+			if first == "" {
+				first = m.ID
+			}
+		}
+	}
+	if first != n.ID {
+		return nil
+	}
+	channels := make([]string, 0, len(unused))
+	for c := range unused {
+		channels = append(channels, c)
+	}
+	sort.Strings(channels)
+	pronoun := "it"
+	if len(channels) > 1 {
+		pronoun = "they"
+	}
+	return []engine.Diagnostic{{Severity: engine.Warning, Node: n.ID, Message: fmt.Sprintf(
+		"calls tools whose results agent nodes used to store in %s, which the graph declares and no node writes or reads: an agent node no longer stores a tool result its outputs does not map, so %s can be removed. Said once for the whole graph",
+		quoteList("channel", channels), pronoun)}}
+}
+
+// quoteList names items after noun, made plural when there is more than
+// one: node "a", or channels "a", "b" and "c".
+func quoteList(noun string, items []string) string {
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = strconv.Quote(item)
+	}
+	if len(quoted) == 1 {
+		return noun + " " + quoted[0]
+	}
+	return noun + "s " + strings.Join(quoted[:len(quoted)-1], ", ") + " and " + quoted[len(quoted)-1]
 }
 
 // diagnoseKeys checks each key of the node's outputs map is a channel one
