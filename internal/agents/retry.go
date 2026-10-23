@@ -225,12 +225,24 @@ type argument struct {
 	// size is the value's length in bytes: a string's own, and the
 	// compact JSON of anything else.
 	size int
+	// long reports whether the value is bulky but shown by its start,
+	// because no other argument is left quoted to say what the call was.
+	long bool
 }
 
 // bulky reports whether a's value is longer than a whole surface may be
 // shown in, so quoting it could only ever show its start.
 func (a argument) bulky() bool {
 	return a.size > maxSurface
+}
+
+// text is a's value as the text a clip is taken from: a string itself,
+// and anything else as its compact JSON.
+func (a argument) text() string {
+	if str, ok := a.value.(string); ok {
+		return str
+	}
+	return compact(a.value)
 }
 
 // arguments decodes surface as a JSON object with at least one key, the
@@ -312,8 +324,15 @@ func newEntry(s observability.Span) entry {
 		return e
 	}
 	e.object = true
+	// A size alone does not say what a call was, so the smallest bulky
+	// argument is shown by its start when no other would be quoted: for
+	// start_process {"command": "<300 bytes>"} the command is the target,
+	// not its bulk.
+	if len(args) > 0 && args[0].bulky() {
+		args[0].long = true
+	}
 	for _, a := range args {
-		if a.bulky() {
+		if a.bulky() && !a.long {
 			e.bulky = append(e.bulky, sizeRange{key: a.key, min: a.size, max: a.size})
 		} else {
 			e.shown = append(e.shown, a)
@@ -324,9 +343,10 @@ func newEntry(s observability.Span) entry {
 }
 
 // target is what makes calls the same target for a retry's note: the
-// tool, every argument quoted in full, and the names of the ones
-// summarised. Calls with one target differ only in values the note shows
-// as a size, so their lines would read alike apart from that size, and
+// tool, every argument quoted in full, the start of one shown by its
+// start, and the names of the ones summarised. Calls with one target
+// differ only in values the note shows as a size, so their lines would
+// read alike apart from that size, and
 // one line with a count says the same in less room. A call whose surface
 // is not a JSON object is its own target, since nothing in it tells its
 // target from its bulk.
@@ -337,7 +357,11 @@ func (e entry) target() string {
 	var b strings.Builder
 	b.WriteString(e.tool)
 	for _, a := range e.shown {
-		b.WriteString("\x00" + strconv.Quote(a.key) + compact(a.value))
+		value := compact(a.value)
+		if a.long {
+			value = "clipped" + clip(a.text(), maxSurface)
+		}
+		b.WriteString("\x00" + strconv.Quote(a.key) + value)
 	}
 	b.WriteString("\x00bulky")
 	for _, r := range e.bulky {
@@ -380,7 +404,9 @@ func groupCalls(calls []observability.Span) []entry {
 // A surface that is a JSON object is shown argument by argument, smallest
 // first, each value quoted as a Go string, and any longer than maxSurface
 // as its size alone, so the arguments that say what the call was aimed at
-// are never pushed out of the bound by the one that carries its bulk. Any
+// are never pushed out of the bound by the one that carries its bulk. A
+// call whose arguments are all that long shows the smallest by its start
+// instead, cut before it is quoted, since a size alone names nothing. Any
 // other surface is quoted and cut to maxSurface. Either way it stays on
 // one line and reads as data.
 func (e entry) text() string {
@@ -406,7 +432,11 @@ func (e entry) text() string {
 func (e entry) arguments() string {
 	var parts []string
 	for _, a := range e.shown {
-		parts = append(parts, argKey(a.key)+"="+argValue(a.value))
+		value := argValue(a.value)
+		if a.long {
+			value = strconv.Quote(clip(a.text(), maxSurface))
+		}
+		parts = append(parts, argKey(a.key)+"="+value)
 	}
 	for _, r := range e.bulky {
 		size := fmt.Sprintf("%d bytes", r.max)
@@ -426,7 +456,11 @@ func (e entry) arguments() string {
 			continue
 		}
 		if i < len(e.shown) {
-			if str, ok := e.shown[i].value.(string); ok {
+			str, ok := e.shown[i].value.(string)
+			if e.shown[i].long {
+				str, ok = e.shown[i].text(), true
+			}
+			if ok {
 				prefix := sep + argKey(e.shown[i].key) + "="
 				if room := maxSurface - b.Len() - len(prefix) - len(`"..."`); room >= 16 {
 					b.WriteString(prefix + strconv.Quote(clip(str, room)))

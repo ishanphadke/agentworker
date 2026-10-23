@@ -699,6 +699,46 @@ func TestRetryNoteGroupsOnlyCallsToOneTarget(t *testing.T) {
 	}
 }
 
+// A long value is summarised only when another argument is left quoted to
+// say what the call was. A call whose one argument is a long command shows
+// the command's start, cut before quoting, and two such calls with
+// different commands are not grouped.
+func TestRetryNoteShowsALongValueThatIsTheOnlyTarget(t *testing.T) {
+	command := func(seq int, script string) observability.Span {
+		cmd := "cd /srv/site && npm ci && npm run " + script + " -- --mode production " + strings.Repeat("--flag ", 40)
+		return observability.Span{
+			SessionID: "t", Seq: seq, Tool: "start_process",
+			Surface: mcp.Surface(map[string]any{"command": cmd[:300]}),
+			Verdict: permissions.VerdictAllow, Outcome: observability.OutcomeRan,
+			Node: "implement_recipes", Attempt: 1, Entry: 1, Step: 1,
+		}
+	}
+	note := noteFor(
+		command(1, "build"),
+		command(2, "test"),
+		dcWrite(3, "/srv/a.txt", "append", strings.Repeat("z", 300)),
+	)
+	got := entryLines(note)
+	if len(got) != 3 {
+		t.Fatalf("the entries are %q, want two start_process lines and one write_file line", got)
+	}
+	for i, script := range []string{"build", "test"} {
+		line := got[i]
+		if !strings.HasPrefix(line, `- start_process command="cd /srv/site && npm ci && npm run `+script+` -- --mode production --flag `) || !strings.HasSuffix(line, `..."`) {
+			t.Errorf("a call whose only argument is a long command does not show its start, cut and quoted: %q", line)
+		}
+		if strings.Contains(line, "bytes]") || strings.Contains(line, "calls)") {
+			t.Errorf("a long command was summarised or grouped: %q", line)
+		}
+		if len(line) > maxSurface+32 {
+			t.Errorf("a long command made a %d-byte entry", len(line))
+		}
+	}
+	if want := `- write_file mode="append" path="/srv/a.txt" [content: 300 bytes]`; got[2] != want {
+		t.Errorf("a payload beside a short path reads %q, want %q", got[2], want)
+	}
+}
+
 // A JSON value is quoted as a Go string, so a newline, a quote or a line
 // separator in it stays on its call's line, and the last failed call is
 // shown the same way as the succeeded ones.
