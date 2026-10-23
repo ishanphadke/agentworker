@@ -438,6 +438,33 @@ func allCertain(always map[string]map[string]WriteKind, nodes []string, channel 
 	return true
 }
 
+// Readers maps each channel to the nodes that read it, in node order. A
+// node reads the channels named by the values of its args (function and
+// tool nodes) or its inputs (model and subgraph nodes). The other kinds
+// read none:
+//   - an agent node starts from its prompt alone (see AgentNode.Prompt)
+//   - a human node's prompt is literal text
+//   - a join names nodes and a route names labels, never channels
+func Readers(g *Graph) map[string][]string {
+	out := map[string][]string{}
+	for i := range g.Nodes {
+		n := &g.Nodes[i]
+		reads := nodeArgs(n)
+		if n.Subgraph != nil {
+			reads = n.Subgraph.Inputs
+		}
+		seen := map[string]bool{}
+		for _, channel := range reads {
+			if seen[channel] {
+				continue
+			}
+			seen[channel] = true
+			out[channel] = append(out[channel], n.ID)
+		}
+	}
+	return out
+}
+
 // nodeArgs returns the arguments a node maps onto channels, for the kinds
 // that take any. A kind with no args map maps nothing.
 func nodeArgs(n *Node) map[string]string {
