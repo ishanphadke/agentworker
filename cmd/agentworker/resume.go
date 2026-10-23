@@ -364,7 +364,7 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "resuming %q as thread %s\n", g.Name, o.thread)
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
-	return driveToCompletion(ctx, e, mem, o.thread, o.path, stdout, stderr)
+	return driveToCompletion(ctx, e, mem, o.thread, o.home, o.path, stdout, stderr)
 }
 
 // acknowledgeable reports whether the node a thread parked on is a human

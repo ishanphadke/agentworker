@@ -269,7 +269,7 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 	fmt.Fprintf(stdout, "running %q as thread %s\n", g.Name, threadID)
 	fmt.Fprintf(stdout, "state in %s\n", home)
 
-	return driveToCompletion(ctx, e, mem, threadID, o.path, stdout, stderr)
+	return driveToCompletion(ctx, e, mem, threadID, o.home, o.path, stdout, stderr)
 }
 
 // runStores are the three stores under the home that every run opens:
@@ -377,10 +377,10 @@ func startThread(ctx context.Context, e *engine.Executor, stores *runStores, thr
 // report for the same reason and before memory settles, so the two
 // commands retain alike as well.
 //
-// definition is the path the command was given, which a park's report
-// names in the "agent resume" line that answers it.
-func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID, definition string, stdout, stderr io.Writer) int {
-	return drive(ctx, e, mem, threadID, definition, parkAnswerable, stdout, stderr)
+// home and definition are the --home and the path the command was given,
+// which a park's report names in the "agent resume" line that answers it.
+func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID, home, definition string, stdout, stderr io.Writer) int {
+	return drive(ctx, e, mem, threadID, home, definition, parkAnswerable, stdout, stderr)
 }
 
 // driveUnattended is driveToCompletion for a run nobody can answer: a
@@ -397,7 +397,7 @@ func driveToCompletion(ctx context.Context, e *engine.Executor, mem *memory.Stor
 // surface no check could predict, and the honest answer to it is that
 // the pass failed.
 func driveUnattended(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID string, stdout, stderr io.Writer) int {
-	return drive(ctx, e, mem, threadID, "", parkUnanswerable, stdout, stderr)
+	return drive(ctx, e, mem, threadID, "", "", parkUnanswerable, stdout, stderr)
 }
 
 // parkPolicy is what a run's caller does when the run stops to ask.
@@ -413,7 +413,7 @@ const (
 	parkUnanswerable
 )
 
-func drive(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID, definition string, park parkPolicy, stdout, stderr io.Writer) int {
+func drive(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID, home, definition string, park parkPolicy, stdout, stderr io.Writer) int {
 	g := e.Graph
 
 	final, err := e.Run(ctx, threadID)
@@ -449,7 +449,7 @@ func drive(ctx context.Context, e *engine.Executor, mem *memory.Store, threadID,
 			discardRunMemory(ctx, mem, threadID, stderr)
 			return 1
 		}
-		reportParked(stdout, g, e.Runner, final, definition)
+		reportParked(stdout, g, e.Runner, final, home, definition)
 		return exitParked
 
 	default:
@@ -1178,7 +1178,7 @@ func writeState(w io.Writer, g *engine.Graph, s *engine.State) {
 // picks between. Its choices are what that Runner declares through
 // engine.Asker, the source engine.Pending and Approve's own guard read, so
 // an agent node offers approve or deny however many routes it declares.
-func reportParked(w io.Writer, g *engine.Graph, r engine.Runner, cp *engine.Checkpoint, definition string) {
+func reportParked(w io.Writer, g *engine.Graph, r engine.Runner, cp *engine.Checkpoint, home, definition string) {
 	kind := "unknown"
 	prompt := ""
 	var choices []string
@@ -1199,7 +1199,7 @@ func reportParked(w io.Writer, g *engine.Graph, r engine.Runner, cp *engine.Chec
 	}
 
 	writeWaiting(w, cp.ThreadID, cp.Node, kind, cp.ParkSurface, cp.Seq, choices, prompt, "")
-	fmt.Fprintf(w, "answer it with: %s\n", resumeHint(g, cp, choices, definition))
+	fmt.Fprintf(w, "answer it with: %s\n", resumeHint(g, cp, choices, home, definition))
 }
 
 // resumeHint is the "agent resume" line that answers a park, written to be
@@ -1217,11 +1217,23 @@ func reportParked(w io.Writer, g *engine.Graph, r engine.Runner, cp *engine.Chec
 // stopped at the definition before it. A definition that itself begins
 // with a dash is the one case that would need "--", and it gets the
 // leading "./" that makes it a path instead.
-func resumeHint(g *engine.Graph, cp *engine.Checkpoint, choices []string, definition string) string {
+//
+// home is the --home the command was given, and the line names it as
+// given, for the definition's reasons, whenever a bare command would look
+// somewhere else: without it the pasted line opens the default home, where
+// the thread does not exist. It is the only runtime flag the line needs,
+// because the rest are recorded in that home beside the thread and the
+// resume inherits them. A home that is the default is left out, so the
+// common line stays short.
+func resumeHint(g *engine.Graph, cp *engine.Checkpoint, choices []string, home, definition string) string {
 	if strings.HasPrefix(definition, "-") {
 		definition = "./" + definition
 	}
-	hint := fmt.Sprintf("agentworker agent resume --at %d %s %s", cp.Seq, shellWord(definition), shellWord(cp.ThreadID))
+	hint := fmt.Sprintf("agentworker agent resume --at %d", cp.Seq)
+	if !isDefaultHome(home) {
+		hint += " --home " + shellWord(home)
+	}
+	hint += " " + shellWord(definition) + " " + shellWord(cp.ThreadID)
 	switch {
 	case len(choices) > 0:
 		return hint + " " + shellWord(choices[0])
@@ -1229,6 +1241,17 @@ func resumeHint(g *engine.Graph, cp *engine.Checkpoint, choices []string, defini
 		return hint
 	}
 	return hint + " <route>"
+}
+
+// isDefaultHome reports whether a --home of dir resolves where giving none
+// would. The scheduler and the daemon pass the home they resolved, which
+// is the default spelled out when no --home was given to them.
+func isDefaultHome(dir string) bool {
+	if dir == "" {
+		return true
+	}
+	def, err := homeDir("")
+	return err == nil && filepath.Clean(dir) == def
 }
 
 // shellWord returns s as one POSIX shell word: as it is when every byte is
