@@ -108,5 +108,8 @@ func (r *Runner) Converse(ctx context.Context, model string, conversation []Mess
 	if err != nil {
 		return Turn{}, fmt.Errorf("models: %w", err)
 	}
+	if r.Local != nil {
+		typeArguments(c.toolCalls, specs)
+	}
 	return Turn{Content: c.content, ToolCalls: c.toolCalls, Usage: c.usage, FinishReason: c.finishReason}, nil
 }

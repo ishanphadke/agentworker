@@ -184,6 +184,11 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	local, err := readProfile(aliasSource)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 
 	stores, ok := openRunStores(home, stderr)
 	if !ok {
@@ -237,7 +242,7 @@ func runDefinition(ctx context.Context, o runOptions, stdout, stderr io.Writer) 
 	}
 	defer mounts.Close()
 
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases, Stream: o.live.delta}, mem, embed, docRoot, filepath.Join(home, transcriptsDir), mounts.Tools())
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases, Local: local, Stream: o.live.delta}, mem, embed, docRoot, filepath.Join(home, transcriptsDir), mounts.Tools())
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -981,6 +986,31 @@ func readRules(home, path string) (rulesFile, error) {
 // for what the table may and may not say.
 type modelsFile struct {
 	Aliases map[string]string `yaml:"aliases"`
+	Profile string            `yaml:"profile"`
+}
+
+// localProfile is the one profile models.yaml may name. See models.Local.
+const localProfile = "local"
+
+// readProfile returns the treatment the configuration at path asks for, or
+// nil when it asks for none. path is the one readModels reported, so a
+// default file that does not exist is nil too.
+func readProfile(path string) (*models.Local, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("model configuration %s: %w", path, err)
+	}
+	var f modelsFile
+	if err := yaml.UnmarshalWithOptions(data, &f, yaml.Strict()); err != nil {
+		return nil, fmt.Errorf("model configuration %s: %w", path, err)
+	}
+	if f.Profile != localProfile {
+		return nil, nil
+	}
+	return &models.Local{}, nil
 }
 
 // readModels loads the alias table, returning it with the path it came
@@ -1007,6 +1037,9 @@ func readModels(home, path string) (models.Aliases, string, error) {
 	var f modelsFile
 	if err := yaml.UnmarshalWithOptions(data, &f, yaml.Strict()); err != nil {
 		return nil, path, fmt.Errorf("model configuration %s: %w", path, err)
+	}
+	if f.Profile != "" && f.Profile != localProfile {
+		return nil, path, fmt.Errorf("model configuration %s: profile %q is not one this build has: use %q for a model on this machine, or leave the line out", path, f.Profile, localProfile)
 	}
 	aliases, err := models.ParseAliases(f.Aliases)
 	if err != nil {

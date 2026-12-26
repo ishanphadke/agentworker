@@ -289,6 +289,11 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	local, err := readProfile(aliasSource)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 
 	spans, err := observability.OpenSQLiteRecorder(filepath.Join(home, "spans.db"))
 	if err != nil {
@@ -351,7 +356,7 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	}
 	defer mounts.Close()
 
-	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: ro.modelURL, Aliases: aliases, Stream: o.live.delta}, mem, embed, docRoot, filepath.Join(home, transcriptsDir), mounts.Tools())
+	registry, err := registryOver(rules, spans, &models.Runner{BaseURL: ro.modelURL, Aliases: aliases, Local: local, Stream: o.live.delta}, mem, embed, docRoot, filepath.Join(home, transcriptsDir), mounts.Tools())
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
