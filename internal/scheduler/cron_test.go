@@ -449,19 +449,22 @@ func TestCronFiresAtEveryShowingOfARepeatedHour(t *testing.T) {
 // fifteen real minutes from its last firing, through both of a year's
 // changes, whichever way they go and however far: New York and Berlin
 // move an hour, Havana moves at midnight, Lord Howe moves half an hour.
-// The chain from the start of 2026 to the start of 2027 is 35039 firings
+// The chain from the start of 2025 to the start of 2026 is 35039 firings
 // in each, a year of quarter hours less its endpoints, with no other gap.
+// The year is a past one because a coming change can still be called off,
+// as Cuba's of November 2026 was, and the count then depends on how new
+// the machine's time zone data is.
 func TestCronQuarterHoursAreFifteenMinutesApartAllYear(t *testing.T) {
 	c := mustCron(t, "*/15 * * * *")
 	for _, name := range []string{"America/New_York", "Europe/Berlin", "America/Havana", "Australia/Lord_Howe"} {
 		t.Run(name, func(t *testing.T) {
 			loc := zone(t, name)
-			start := time.Date(2026, time.January, 1, 0, 0, 0, 0, loc)
-			end := time.Date(2027, time.January, 1, 0, 0, 0, 0, loc)
+			start := time.Date(2025, time.January, 1, 0, 0, 0, 0, loc)
+			end := time.Date(2026, time.January, 1, 0, 0, 0, 0, loc)
 			fired := firings(t, c, start, end)
 			odd := oddGaps(start, fired, 15*time.Minute)
 			if len(fired) != 35039 || len(odd) != 0 {
-				t.Errorf("%d firings across 2026 in %s, want 35039; gaps that are not 15m: %d\n%s", len(fired), name, len(odd), strings.Join(odd, "\n"))
+				t.Errorf("%d firings across 2025 in %s, want 35039; gaps that are not 15m: %d\n%s", len(fired), name, len(odd), strings.Join(odd, "\n"))
 			}
 		})
 	}
