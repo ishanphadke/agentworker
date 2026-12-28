@@ -6,10 +6,18 @@ package sqlitestore
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
+	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
+
+// busyTimeout is how long a handle waits for another connection's lock
+// before it reports SQLITE_BUSY.
+const busyTimeout = 5 * time.Second
 
 // Open opens or creates a store at path. Pass ":memory:" for a throwaway
 // one.
@@ -29,6 +37,11 @@ import (
 // conflict busy_timeout waits out. Without one connection, concurrent
 // writes fail outright instead of queueing behind the one in flight, and
 // most of them are lost.
+//
+// busy_timeout comes first because the pragmas after it can meet a lock.
+// Setting the journal mode takes one, and a handle opened while another
+// connection is mid-write used to fail there at once, before the timeout
+// that would have made it wait was in effect.
 func Open(path string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
@@ -37,18 +50,41 @@ func Open(path string) (*sql.DB, error) {
 	db.SetMaxOpenConns(1)
 
 	pragmas := []string{
+		fmt.Sprintf("PRAGMA busy_timeout = %d", busyTimeout.Milliseconds()),
 		"PRAGMA journal_mode = WAL",
-		"PRAGMA busy_timeout = 5000",
 		"PRAGMA foreign_keys = ON",
 		"PRAGMA synchronous = NORMAL",
 	}
 	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
+		if err := execWaiting(db, p); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("%s: %w", p, err)
 		}
 	}
 	return db, nil
+}
+
+// execWaiting runs a statement and tries again while the file is locked,
+// for as long as busyTimeout allows. busy_timeout does not cover this by
+// itself: several handles switching one new file to WAL each hold the lock
+// the others need, and SQLite answers that with an immediate SQLITE_BUSY,
+// since waiting could never end it. Letting go and trying again does.
+func execWaiting(db *sql.DB, statement string) error {
+	deadline := time.Now().Add(busyTimeout)
+	for {
+		_, err := db.Exec(statement)
+		if !isBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// isBusy reports whether err is SQLITE_BUSY. The low byte is the primary
+// code, and the rest says which kind of busy it was.
+func isBusy(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqlite3.SQLITE_BUSY
 }
 
 // Column is a column a later version of a schema introduced: its name, and
@@ -68,13 +104,23 @@ type Column struct {
 // Decl has to say what the current CREATE TABLE says. A migrated database
 // and a fresh one otherwise differ in a column's type or default, and agree
 // only until the first query that depends on one.
+//
+// A column that is already there with another type is refused, before any
+// column is added. It means the file is not what this schema takes it for,
+// and SQLite would otherwise store the wrong kind of value without a word.
 func MigrateColumns(db *sql.DB, table string, cols []Column) error {
 	have, err := existingColumns(db, table)
 	if err != nil {
 		return err
 	}
 	for _, c := range cols {
-		if have[c.Name] {
+		got, ok := have[c.Name]
+		if want := declaredType(c.Decl); ok && !strings.EqualFold(got, want) {
+			return fmt.Errorf("%s already has a column %q of type %q, and this schema needs %q", table, c.Name, got, want)
+		}
+	}
+	for _, c := range cols {
+		if _, ok := have[c.Name]; ok {
 			continue
 		}
 		if _, err := db.Exec(fmt.Sprintf(
@@ -85,14 +131,28 @@ func MigrateColumns(db *sql.DB, table string, cols []Column) error {
 	return nil
 }
 
-func existingColumns(db *sql.DB, table string) (map[string]bool, error) {
+// declaredType is the type a column declaration names: everything before
+// its first constraint, or "" for a declaration that names none.
+func declaredType(decl string) string {
+	words := strings.Fields(decl)
+	for i, w := range words {
+		switch strings.ToUpper(w) {
+		case "CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "GENERATED", "AS":
+			return strings.Join(words[:i], " ")
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+// existingColumns maps each column table has to its declared type.
+func existingColumns(db *sql.DB, table string) (map[string]string, error) {
 	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	have := map[string]bool{}
+	have := map[string]string{}
 	for rows.Next() {
 		var (
 			cid, notNull, pk int
@@ -102,7 +162,7 @@ func existingColumns(db *sql.DB, table string) (map[string]bool, error) {
 		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
 			return nil, err
 		}
-		have[name] = true
+		have[name] = ctype
 	}
 	return have, rows.Err()
 }
