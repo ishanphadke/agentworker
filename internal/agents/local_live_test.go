@@ -73,7 +73,17 @@ type liveTask struct {
 	right  func(r liveRun) bool
 }
 
-const livePrompt = `You are a personal assistant. Today is Monday, 4 January 2027. Use a tool only when it is needed. Use only facts the tools return. If you lack a detail you need, say so instead of guessing. When a request has you book or buy something, call that tool: the user is shown the details and approves before it goes through. End with one short sentence saying what you did or found.
+// livePrompt is what every task is told. It is worded for a local model,
+// which reads an instruction more literally than a hosted one does.
+//
+// "Answer from your own knowledge when you already know the answer" earns
+// its place: with the shorter "use only facts the tools return",
+// bench-gemma-4-31b searched four times for the capital of France and
+// then reported that it could not find it, since no tool had returned
+// that fact. The same text sent in the system role did answer, but an
+// agent node has no system message to put it in (agentworker-f2f), and
+// the wording has to hold either way.
+const livePrompt = `You are a personal assistant. Today is Monday, 4 January 2027. Use a tool only when it is needed. Answer from your own knowledge when you already know the answer. For anything you look up, use only facts the tools return. If you lack a detail you need, say so instead of guessing. When a request has you book or buy something, call that tool: the user is shown the details and approves before it goes through. End with one short sentence saying what you did or found.
 
 The user says: `
 
