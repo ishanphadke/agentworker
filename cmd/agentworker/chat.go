@@ -105,6 +105,11 @@ func chat(ctx context.Context, o chatOptions, stdin io.Reader, stdout, stderr io
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	local, err := readProfile(aliasSource)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	model, resolved := aliases.Resolve(o.model)
 	if !resolved && o.model == chatAlias {
 		fmt.Fprintf(stderr, "no alias %q in %s, so this talks to a model of that name: run \"agentworker init\" to fill the aliases in, or name a model with --model\n", chatAlias, aliasSource)
@@ -171,7 +176,7 @@ func chat(ctx context.Context, o chatOptions, stdin io.Reader, stdout, stderr io
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	session.runner = &models.Runner{BaseURL: o.modelURL, Aliases: aliases, Stream: session.delta, Timeouts: timeouts}
+	session.runner = &models.Runner{BaseURL: o.modelURL, Aliases: aliases, Local: local, Stream: session.delta, Timeouts: timeouts}
 
 	fmt.Fprintf(stdout, "talking to %s, tools from %s, session %s\n", model, home, thread)
 	fmt.Fprintf(stdout, "%s to end it\n\n", chatEnd)
@@ -228,6 +233,12 @@ func (s *chatSession) converse(ctx context.Context) int {
 				return 0
 			}
 			fmt.Fprintf(s.errs, "\n%v\n", err)
+			if s.runner.Local != nil && modelMistake(err) {
+				// A local model garbling one answer is not a reason to
+				// lose the conversation.
+				fmt.Fprintf(s.errs, "that was the model's mistake: ask again, or end it with %s\n", chatEnd)
+				continue
+			}
 			return 1
 		}
 	}
@@ -306,6 +317,10 @@ func (s *chatSession) specs() []models.ToolSpec {
 // same terminal the conversation is in.
 func (s *chatSession) dispatchOne(ctx context.Context, call models.ToolCall) (string, error) {
 	fmt.Fprintf(s.out, "  %s(%s)\n", call.Name, renderArgs(call.Arguments))
+	if _, known := s.dispatch.Tools.Get(call.Name); !known && s.runner.Local != nil {
+		fmt.Fprintf(s.out, "  not run: there is no such tool\n")
+		return fmt.Sprintf("there is no tool named %q, so nothing was run", call.Name), nil
+	}
 
 	writes, ask, err := s.dispatch.Dispatch(ctx, tools.Call{Tool: call.Name, Args: call.Arguments})
 	if err != nil {
@@ -313,6 +328,11 @@ func (s *chatSession) dispatchOne(ctx context.Context, call models.ToolCall) (st
 		if errors.As(err, &denied) {
 			fmt.Fprintf(s.out, "  denied: %s\n", denied.Reason)
 			return denied.Error(), nil
+		}
+		var invalid *tools.ArgumentError
+		if s.runner.Local != nil && errors.As(err, &invalid) {
+			fmt.Fprintf(s.out, "  failed: %v\n", err)
+			return err.Error(), nil
 		}
 		return "", err
 	}
@@ -356,6 +376,16 @@ func (s *chatSession) settle(ctx context.Context, call models.ToolCall, ask tool
 	fmt.Fprintln(s.out)
 	return s.dispatch.Finish(ctx, tools.Call{Tool: call.Name, Args: call.Arguments}, ask,
 		observability.AskOutcome{Approved: approved, Latency: time.Since(asked)})
+}
+
+// modelMistake reports whether err is the model answering badly rather than
+// the machine, the server or a tool failing.
+func modelMistake(err error) bool {
+	var (
+		empty *models.EmptyResponseError
+		call  *models.ToolCallError
+	)
+	return errors.As(err, &empty) || errors.As(err, &call)
 }
 
 // delta is the models.DeltaFunc the runner streams into: the answer, as

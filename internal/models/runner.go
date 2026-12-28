@@ -370,6 +370,10 @@ type Runner struct {
 	// stream means, but the caller gets an error and no content, so
 	// nothing part-said is written as a node's result. See sseDone.
 	Stream DeltaFunc
+
+	// Local, when set, treats the endpoint as a model on this machine. Nil
+	// is every other endpoint. See Local.
+	Local *Local
 }
 
 var (
@@ -602,6 +606,17 @@ func (r *Runner) Writes(n *engine.Node) map[string]engine.WriteKind {
 // calls complete and reads it one call at a time.
 func (r *Runner) send(ctx context.Context, req chatRequest) (string, error) {
 	c, err := r.complete(ctx, req)
+	if r.Local != nil {
+		var empty *EmptyResponseError
+		switch {
+		case req.ResponseFormat != nil && errors.As(err, &empty):
+			// Empty content fails to parse, which is what the repair loop
+			// asks again about.
+			return "", nil
+		case err == nil && req.ResponseFormat == nil && c.finishReason == "length":
+			return "", errors.New("the model was cut off at its length limit, so its answer is incomplete")
+		}
+	}
 	return c.content, err
 }
 
@@ -619,7 +634,59 @@ func (r *Runner) send(ctx context.Context, req chatRequest) (string, error) {
 // runs on it either way. A streamed request always asks for usage, since
 // a stream carries none unless asked and the agent loop's budget refuses
 // a turn that reports none.
+//
+// Under a Local profile the endpoint is checked first, and a request the
+// server turned away before generating anything is sent again. Nothing has
+// reached a consumer by then, so a retry cannot show an answer twice.
 func (r *Runner) complete(ctx context.Context, req chatRequest) (completion, error) {
+	if r.Local == nil {
+		return r.roundTrip(ctx, req)
+	}
+	for try := 0; ; try++ {
+		c, err := r.completeLocal(ctx, req)
+		var status *StatusError
+		if err == nil || !errors.As(err, &status) || !status.busy() || try == localBusyRetries {
+			return c, err
+		}
+		r.Local.forget()
+		select {
+		case <-ctx.Done():
+			return completion{}, ctx.Err()
+		case <-time.After(time.Duration(try+1) * time.Second):
+		}
+	}
+}
+
+func (r *Runner) completeLocal(ctx context.Context, req chatRequest) (completion, error) {
+	// Loading a large model counts against the first-token bound, as it
+	// does when the first request is what loads it.
+	loadCtx, cancel := context.WithTimeoutCause(ctx, r.Timeouts.firstToken(), &TimeoutError{After: r.Timeouts.firstToken()})
+	window, err := r.Local.prepare(loadCtx, r.httpClient(), r.baseURL(), req.Model)
+	cancel()
+	if err != nil {
+		return completion{}, err
+	}
+	r.Local.pin(&req, window)
+	if err := fits(req, window); err != nil {
+		return completion{}, err
+	}
+	c, err := r.roundTrip(ctx, req)
+	var status *StatusError
+	if errors.As(err, &status) && unreadableToolCall(status.Body) {
+		return completion{}, &ToolCallError{Err: err}
+	}
+	if err != nil {
+		return completion{}, err
+	}
+	// The estimate above can be low, and this is the server's own count.
+	if window > 0 && c.usage != nil && c.usage.PromptTokens >= window {
+		return completion{}, &ContextOverflowError{Model: req.Model, Window: window, Tokens: c.usage.PromptTokens}
+	}
+	return c, nil
+}
+
+// roundTrip sends one request and reads its answer.
+func (r *Runner) roundTrip(ctx context.Context, req chatRequest) (completion, error) {
 	if r.Stream != nil {
 		req.Stream = true
 	}
@@ -729,7 +796,7 @@ func (r *Runner) readEnvelope(resp *http.Response, streamed bool, progress func(
 		return chatResponse{}, fmt.Errorf("reading response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return chatResponse{}, fmt.Errorf("server returned status %d: %s", resp.StatusCode, string(respBody))
+		return chatResponse{}, &StatusError{Status: resp.StatusCode, Body: string(respBody)}
 	}
 
 	var envelope chatResponse

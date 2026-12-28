@@ -132,6 +132,11 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	local, err := readProfile(aliasSource)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 
 	stores, ok := openRunStores(home, stderr)
 	if !ok {
@@ -165,7 +170,7 @@ func runDreaming(ctx context.Context, o runOptions, stdout, stderr io.Writer) in
 		return 1
 	}
 
-	registry, err := registryOver(rules, stores.spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases}, mem, embed, "", filepath.Join(home, transcriptsDir), nil)
+	registry, err := registryOver(rules, stores.spans, &models.Runner{BaseURL: o.modelURL, Aliases: aliases, Local: local}, mem, embed, "", filepath.Join(home, transcriptsDir), nil)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1

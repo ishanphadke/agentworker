@@ -54,6 +54,11 @@ type chatRequest struct {
 	ResponseFormat *responseFormat  `json:"response_format,omitempty"`
 	Stream         bool             `json:"stream,omitempty"`
 	StreamOptions  *streamOptions   `json:"stream_options,omitempty"`
+
+	// Set only by a Local profile (see Local.pin), and omitted otherwise.
+	Temperature *float64 `json:"temperature,omitempty"`
+	Seed        *int     `json:"seed,omitempty"`
+	MaxTokens   int      `json:"max_tokens,omitempty"`
 }
 
 // streamOptions asks for what a streamed answer otherwise leaves out.

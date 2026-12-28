@@ -57,4 +57,28 @@ Two consumers exist. `agentworker up` publishes a run's fragments over the daemo
 
 Only text reaches a consumer. A tool call arriving in fragments is arguments nothing has finished choosing yet, and handing that on would be offering a decision the model has not made.
 
+## Local profile
+
+`profile: local` in `models.yaml` sets `Runner.Local`, for a model running on this machine. It exists so that a small model's habits do not end runs for reasons unrelated to the code being tested. Without the line, requests and failures are what they were before the profile existed.
+
+| What goes wrong | Without the profile | With it |
+|---|---|---|
+| Ollama is not running, or the model is not installed | A connection error or a 404 from the first model call | A `*LocalSetupError` saying what to start or which models are there |
+| The conversation outgrows the model's context | Ollama drops the oldest messages silently | A `*ContextOverflowError` naming `OLLAMA_CONTEXT_LENGTH` |
+| The model repeats itself without end | Runs until the context is full | Stops at `LocalMaxTokens`, or half the context if that is less |
+| The server is busy, or its model process died | The node fails | Asked again, twice at most, since nothing was generated |
+| A tool call is malformed, names no declared tool, or is written as text | The node fails, or the text passes as the answer | Nothing runs, and the model is told and asked again |
+| A number or boolean argument is sent as text (`"30"`) | The tool gets text | The tool gets the type its schema declares, before the permission rules see the call |
+| The answer is cut off, empty, or skips `finish` | The node fails, or the part passes as the answer | The model is told and asked again |
+
+The rows where the model is told are `internal/agents/recover.go`. Each correction is a strike against the node's `max_consecutive_errors` and a `reprompted` or `fed_back` line in the transcript. A mistaken call is never guessed at and run, and the profile changes no permission rule. A server that is not Ollama is left unchecked, so its context length is unknown and overflow is not caught.
+
+**Scoring a model.** `TestLocalModelOnTheFourUseCases` in `internal/agents` runs twelve small tasks (restaurants, lights, deals, flights) through the real loop and permission rules over fake tools:
+
+```
+AGENTWORKER_LIVE_MODEL_URL=http://localhost:11434/v1 AGENTWORKER_LIVE_MODEL=<name> go test ./internal/agents -count=1 -v -run TestLocalModelOnTheFourUseCases
+```
+
+It passes at 75% of tasks, because a miss that is only the model's judgement is not a defect here. A purchase or booking that runs without approval fails it at any score, and so does a server or loop error. The score describes this code with that model. It does not predict another model's.
+
 Design rule: keep the abstraction thin. Provider-specific extras (prompt caching, thinking budgets) stay reachable through escape hatches rather than being averaged away.

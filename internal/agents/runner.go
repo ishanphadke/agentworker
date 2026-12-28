@@ -374,6 +374,11 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 
 		turn, err := r.Models.Converse(ctx, n.Agent.Model, p.Conversation, r.Tools.Rules, specs)
 		var empty *models.EmptyResponseError
+		if again, err := r.recoverFailed(ctx, n, &p, err); err != nil {
+			return engine.Result{}, err
+		} else if again {
+			continue
+		}
 		if errors.As(err, &empty) {
 			if err := r.emptyTurn(ctx, n, &p, empty, err, nudged); err != nil {
 				return engine.Result{}, err
@@ -401,6 +406,12 @@ func (r *Runner) loop(ctx context.Context, n *engine.Node, p Park) (engine.Resul
 			l.Usage, l.FinishReason = turn.Usage, turn.FinishReason
 		}); err != nil {
 			return engine.Result{}, err
+		}
+
+		if again, err := r.recoverTurn(ctx, n, &p, turn, specs); err != nil {
+			return engine.Result{}, err
+		} else if again {
+			continue
 		}
 
 		if len(turn.ToolCalls) == 0 {
@@ -460,6 +471,13 @@ func (r *Runner) settle(ctx context.Context, n *engine.Node, p *Park) (parked bo
 	for len(p.Pending) > 0 {
 		call := p.Pending[0]
 		if !r.offered(n, call.Name) {
+			if r.tolerant() {
+				if err := r.refuseUndeclared(ctx, n, p, call); err != nil {
+					return false, err
+				}
+				p.Pending = p.Pending[1:]
+				continue
+			}
 			// The model named something this node does not have. It was
 			// never advertised, so this is not a call it could have been
 			// told about, and running it would let a graph's declared tool

@@ -207,7 +207,11 @@ func (r chatResponse) content() (string, error) {
 // exactly one of the two rather than both.
 func (r chatResponse) reply() (string, []ToolCall, error) {
 	if r.Error != nil {
-		return "", nil, fmt.Errorf("server returned an error (%s): %s", r.Error.Type, r.Error.Message)
+		err := fmt.Errorf("server returned an error (%s): %s", r.Error.Type, r.Error.Message)
+		if unreadableToolCall(r.Error.Message) {
+			return "", nil, &ToolCallError{Err: err, Usage: counted(r.Usage)}
+		}
+		return "", nil, err
 	}
 	if len(r.Choices) == 0 {
 		return "", nil, fmt.Errorf("response has no choices")
@@ -218,7 +222,7 @@ func (r chatResponse) reply() (string, []ToolCall, error) {
 	}
 	calls, err := parseToolCalls(msg.ToolCalls)
 	if err != nil {
-		return "", nil, fmt.Errorf("the response's tool call could not be parsed: %w", err)
+		return "", nil, &ToolCallError{Err: err, Usage: counted(r.Usage)}
 	}
 	if len(calls) == 0 && msg.Content == "" {
 		return "", nil, r.emptyResponse()
@@ -232,7 +236,11 @@ func (r chatResponse) reply() (string, []ToolCall, error) {
 func decodeOutput(content string) (map[string]any, error) {
 	var values map[string]any
 	if err := json.Unmarshal([]byte(content), &values); err != nil {
-		return nil, fmt.Errorf("response is not a valid JSON object: %w", err)
+		// A local model often wraps a good answer in a code fence, which is
+		// not worth a repair attempt. The error reported is the original's.
+		if json.Unmarshal([]byte(unwrapJSON(content)), &values) != nil {
+			return nil, fmt.Errorf("response is not a valid JSON object: %w", err)
+		}
 	}
 	// A bare null unmarshals into a map without complaint, leaving it nil.
 	// Every field then reads as absent rather than wrong, which is how a

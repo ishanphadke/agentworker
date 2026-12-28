@@ -515,6 +515,11 @@ aliases:
 	b.WriteString(`# "agentworker init" chose these from what its probe measured, recorded in
 # capabilities.json beside this file and printed by every init. Edit
 # freely.
+#
+# profile: local is for a model on this machine. It checks the server and
+# model before a run, and lets an agent correct a small model's malformed
+# calls instead of failing. Remove the line for a hosted API.
+profile: local
 aliases:
 `)
 	for _, p := range picks {
