@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/jobs"
 	"github.com/ishanphadke/agentworker/internal/memory"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/scheduler"
@@ -41,10 +42,9 @@ const daemonHolderName = ".daemon"
 // to hold.
 const defaultAddr = "127.0.0.1:7317"
 
-// shutdownGrace bounds how long a stop waits for a request in flight. A
-// run in flight was given the daemon's context, so the stop reaches it
-// and it checkpoints as cancelled well within this; the bound is for a
-// resume, which installs only its own interrupt handler.
+// shutdownGrace bounds how long a stop waits for the job in flight and the
+// requests waiting on it. Every job is given the daemon's context, so the
+// stop reaches it and it checkpoints as cancelled well within this.
 const shutdownGrace = 30 * time.Second
 
 // upOptions is everything "up" takes from the command line: "schedule
@@ -168,7 +168,7 @@ func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int
 	// the others. See broker.go.
 	events := newBroker()
 
-	backend, closeStores, err := daemonBackend(ctx, home, o.schedules, hint, events)
+	backend, queue, closeStores, err := daemonBackend(home, o.schedules, hint, events, stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "up: %v\n", err)
 		return 1
@@ -183,7 +183,9 @@ func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int
 
 	scheduled := make(chan int, 1)
 	go func() {
-		scheduled <- serveSchedules(ctx, scheduleOptions{home: home, schedules: o.schedules}, stdout, stderr)
+		code := serveSchedules(ctx, scheduleOptions{home: home, schedules: o.schedules, queue: queue}, stdout, stderr)
+		queue.startNone()
+		scheduled <- code
 	}()
 
 	srv := &http.Server{Handler: h}
@@ -221,6 +223,12 @@ func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int
 			schedCode = 1
 		}
 	}
+	// The worker is last to be waited for and the stores close after it. A
+	// job that outlives the grace stays marked running, which is what the
+	// next start recovers.
+	if !queue.stopped(grace) {
+		fmt.Fprintf(stderr, "up: a job did not stop within %s, and the next start will pick it up\n", shutdownGrace)
+	}
 	if code == 0 {
 		code = schedCode
 	}
@@ -231,27 +239,30 @@ func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int
 }
 
 // daemonBackend wires the API over this package's functions and the
-// stores it opens, which the returned func closes.
-//
-// ctx is the daemon's, and it is the context every run over the API gets:
-// a run is the daemon's work once it has started, as a scheduled run is,
-// so a client that disconnects mid-run does not cancel it and a stop of
-// the daemon does. A resume gets none, since resumeDefinition installs
-// its own interrupt handler exactly as "agent resume" does.
-func daemonBackend(ctx context.Context, home, schedules, tokenPath string, events *broker) (server.Backend, func(), error) {
+// stores it opens, which the returned func closes, and returns the queue
+// every run it is asked for goes through. The caller starts the queue.
+func daemonBackend(home, schedules, tokenPath string, events *broker, stdout, stderr io.Writer) (server.Backend, *workQueue, func(), error) {
 	checkpoints, err := engine.OpenSQLite(filepath.Join(home, checkpointsName))
 	if err != nil {
-		return server.Backend{}, nil, fmt.Errorf("opening the checkpoint store: %w", err)
+		return server.Backend{}, nil, nil, fmt.Errorf("opening the checkpoint store: %w", err)
 	}
 	spans, err := observability.OpenSQLiteRecorder(filepath.Join(home, spansName))
 	if err != nil {
 		checkpoints.Close()
-		return server.Backend{}, nil, fmt.Errorf("opening the span store: %w", err)
+		return server.Backend{}, nil, nil, fmt.Errorf("opening the span store: %w", err)
+	}
+	saved, err := jobs.Open(filepath.Join(home, jobsName))
+	if err != nil {
+		spans.Close()
+		checkpoints.Close()
+		return server.Backend{}, nil, nil, fmt.Errorf("opening the job queue: %w", err)
 	}
 	closeStores := func() {
+		saved.Close()
 		spans.Close()
 		checkpoints.Close()
 	}
+	queue := newWorkQueue(home, saved, checkpoints, events, stdout, stderr)
 
 	// The registry supplies a parked node's choices through Asker, the
 	// way "agent list" supplies them: it dispatches nothing, so it is the
@@ -259,7 +270,7 @@ func daemonBackend(ctx context.Context, home, schedules, tokenPath string, event
 	registry, err := validationRegistry()
 	if err != nil {
 		closeStores()
-		return server.Backend{}, nil, err
+		return server.Backend{}, nil, nil, err
 	}
 
 	schedulePath := schedules
@@ -280,72 +291,7 @@ func daemonBackend(ctx context.Context, home, schedules, tokenPath string, event
 			return engine.Pending(ctx, checkpoints, g, registry, time.Now())
 		},
 
-		Run: func(r server.RunRequest, stdout, stderr io.Writer) (string, int) {
-			ro := runOptions{
-				path:        r.Definition,
-				home:        home,
-				thread:      r.Thread,
-				modelURL:    r.ModelURL,
-				rules:       r.Permissions,
-				models:      r.Models,
-				memoryDir:   r.MemoryDir,
-				memoryGroup: r.MemoryGroup,
-				set:         r.Set,
-				deny:        r.Deny,
-				ask:         r.Ask,
-				allow:       r.Allow,
-			}
-			// The thread is named before the run so the report can
-			// carry it, derived as runDefinition derives one, from the
-			// graph's name. A definition that does not load is left for
-			// runDefinition to refuse in its own words.
-			if ro.thread == "" {
-				if g, ok := loadDefinition(r.Definition, io.Discard); ok {
-					if id, err := newThreadID(g.Name); err == nil {
-						ro.thread = id
-					}
-				}
-			}
-			ro.live = events.live()
-			return ro.thread, publishing(events, ro.thread, stderr, func(stderr io.Writer) int {
-				return runDefinition(ctx, ro, stdout, stderr)
-			})
-		},
-
-		Resume: func(thread string, r server.ResumeRequest, stdout, stderr io.Writer) int {
-			ro := resumeOptions{
-				path:   r.Definition,
-				thread: thread,
-				route:  r.Route,
-				home:   home,
-				at:     -1,
-				set:    r.Set,
-				grant:  r.Grant,
-				given:  map[string]bool{},
-			}
-			if r.At != nil {
-				ro.at, ro.atGiven = *r.At, true
-			}
-			// A key present in the body is a flag passed, and one absent
-			// is a flag left out, which is what resolveOptions needs to
-			// tell an override from an inheritance. The names are the
-			// ones runtimeFlags keys on.
-			override := func(name string, v *string, dst *string) {
-				if v != nil {
-					ro.given[name] = true
-					*dst = *v
-				}
-			}
-			override("--model-url", r.ModelURL, &ro.cli.ModelURL)
-			override("--permissions", r.Permissions, &ro.cli.Rules)
-			override("--models", r.Models, &ro.cli.Models)
-			override("--memory-dir", r.MemoryDir, &ro.cli.MemoryDir)
-			override("--memory-group", r.MemoryGroup, &ro.cli.MemoryGroup)
-			ro.live = events.live()
-			return publishing(events, thread, stderr, func(stderr io.Writer) int {
-				return resumeDefinition(ro, stdout, stderr)
-			})
-		},
+		Queue: queue,
 
 		Validate: func(r server.ValidateRequest, stdout, stderr io.Writer) int {
 			aliases, source, err := readModels(home, r.Models)
@@ -361,7 +307,7 @@ func daemonBackend(ctx context.Context, home, schedules, tokenPath string, event
 			return cfg, schedulePath, err
 		},
 	}
-	return b, closeStores, nil
+	return b, queue, closeStores, nil
 }
 
 // publishing runs one thread's work with the broker publishing it, and

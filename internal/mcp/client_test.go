@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -691,5 +692,30 @@ func TestMountPrefixesServerOutputWithItsName(t *testing.T) {
 	m.Close()
 	if !strings.Contains(stderr.String(), "mcp docs: fake-mcp-server: call fake_echo\n") {
 		t.Errorf("stderr:\n%s", stderr.String())
+	}
+}
+
+// Which tools are safe to call twice is the operator's to say, per tool,
+// and a name the server does not offer is a typo worth refusing: the tool
+// meant would otherwise go on asking.
+func TestRepeatableIsWhatTheConfigurationNames(t *testing.T) {
+	server := Server{Command: os.Args[0], Args: []string{mcptest.Arg}, Repeatable: []string{mcptest.Echo}}
+	m, err := Mount(context.Background(), Config{Servers: map[string]Server{"fake": server}}, nil, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	for _, tool := range m.Tools() {
+		if want := tool.Name == mcptest.Echo; tool.Repeatable != want {
+			t.Errorf("%s repeatable = %v, want %v", tool.Name, tool.Repeatable, want)
+		}
+	}
+
+	server.Repeatable = []string{"fake_ecoh"}
+	if m, err := Mount(context.Background(), Config{Servers: map[string]Server{"fake": server}}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "fake_ecoh") {
+		if m != nil {
+			m.Close()
+		}
+		t.Errorf("a repeatable tool the server does not offer: %v, want it refused by name", err)
 	}
 }

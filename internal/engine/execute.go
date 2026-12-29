@@ -1007,6 +1007,35 @@ func (e *Executor) finish(ctx context.Context, cur *Checkpoint, status RunStatus
 	return e.save(ctx, out)
 }
 
+// Cancel ends a thread no process is running, the way a run that was told
+// to stop ends itself. It is for a run whose process died and which a
+// person has decided against continuing: without it the thread would say
+// running for good, and no sweep empties a running thread (see
+// ExpireFailures). A thread that is not running is left as it is.
+//
+// It needs no graph, since the definition may have changed or gone by the
+// time a person decides.
+func Cancel(ctx context.Context, cp Checkpointer, threadID string) error {
+	latest, err := cp.Latest(ctx, threadID)
+	if errors.Is(err, ErrNoCheckpoint) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if latest.Status != StatusRunning {
+		return nil
+	}
+	out := latest.Clone()
+	out.Status = StatusCancelled
+	out.Next = nil
+	out.Entries = nil
+	out.Depth = 0
+	out.CreatedAt = time.Time{}
+	_, err = cp.Save(ctx, out)
+	return err
+}
+
 // fail records a failed run and returns the error alongside the checkpoint,
 // so a caller can both see what went wrong and rewind to it.
 func (e *Executor) fail(ctx context.Context, cur *Checkpoint, cause error) (*Checkpoint, error) {

@@ -68,6 +68,21 @@ type resumeOptions struct {
 	// as watchable as the half that parked, and the zero value is what
 	// the command line builds: see broker.go.
 	live live
+
+	// after is set by the daemon's queue for a job whose process died: the
+	// thread is continued from its newest checkpoint with nothing to
+	// answer. Nil is every resume a person makes.
+	after *deadRun
+}
+
+// deadRun is what the queue knows of a run it continues that the thread
+// itself may not. A process can die between a run's first checkpoint and
+// the record of what it was invoked with (see startThread), and falling
+// back to defaults then would continue the run without its deny rules.
+type deadRun struct {
+	// invoked is the run's own options, or nil when the job was a resume,
+	// whose thread recorded its options long before.
+	invoked *runOptions
 }
 
 func runAgentResume(args []string, stdout, stderr io.Writer) int {
@@ -117,7 +132,7 @@ func runAgentResume(args []string, stdout, stderr io.Writer) int {
 	o.path, o.thread, o.route = fset.Arg(0), fset.Arg(1), fset.Arg(2)
 	o.routeOmitted = fset.NArg() == 2
 
-	return resumeDefinition(o, stdout, stderr)
+	return resumeDefinition(context.Background(), o, stdout, stderr)
 }
 
 // resumeDefinition answers a parked thread: it rebuilds the runtime the
@@ -135,7 +150,14 @@ func runAgentResume(args []string, stdout, stderr io.Writer) int {
 // bad definition, a home it cannot open, a thread that is not waiting, a
 // stale --at, a definition edited into one the runners cannot honour: each
 // of those is caught before the answer is recorded.
-func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
+//
+// ctx is the resume's parent, as it is runDefinition's: "agent resume" has
+// none to give, and the daemon passes its own so that a stop reaches it.
+//
+// With o.after set there is no answer to record. Everything else is the
+// same, since what a run needs to go on after a crash is what it needs to
+// go on after a wait: the runtime it was started under.
+func resumeDefinition(ctx context.Context, o resumeOptions, stdout, stderr io.Writer) int {
 	g, ok := loadDefinition(o.path, stderr)
 	if !ok {
 		return 1
@@ -167,7 +189,7 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	}
 	defer options.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
 
 	// The parked checkpoint is read before anything is layered or written:
@@ -182,7 +204,18 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "reading thread %q: %v\n", o.thread, err)
 		return 1
 	}
-	if latest.Status != engine.StatusAwaitingApproval {
+	if o.after != nil {
+		// Approve compares the definition with the one the thread parked
+		// under, and nothing else would here: the nodes come from the
+		// file as it is now and the state from the file as it was.
+		if latest.Status == engine.StatusRunning && latest.Fingerprint != "" && latest.Fingerprint != g.Fingerprint() {
+			fmt.Fprintf(stderr, "thread %q was interrupted, and %s has changed since, so it cannot be continued: start the run again\n", o.thread, o.path)
+			return 1
+		}
+		if latest.Error != "" {
+			fmt.Fprintln(stderr, latest.Error)
+		}
+	} else if latest.Status != engine.StatusAwaitingApproval {
 		fmt.Fprintf(stderr, "thread %q is %s, not waiting for a person\n", o.thread, latest.Status)
 		return 1
 	}
@@ -210,6 +243,13 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+	if o.after != nil && o.after.invoked != nil && !recorded {
+		if err := options.Save(ctx, o.thread, optionsOf(*o.after.invoked), flagRulesOf(*o.after.invoked)); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		stored, recorded = optionsOf(*o.after.invoked), true
 	}
 	resolved, inherited := resolveOptions(o.given, o.cli, stored, recorded)
 
@@ -379,9 +419,11 @@ func resumeDefinition(o resumeOptions, stdout, stderr io.Writer) int {
 
 	e := &engine.Executor{Graph: g, Runner: registry, Checkpointer: checkpoints, Enter: o.live.enter}
 
-	if _, err := e.Approve(ctx, o.thread, at, o.route, writes); err != nil {
-		fmt.Fprintf(stderr, "answering thread %s: %v\n", o.thread, err)
-		return 1
+	if o.after == nil {
+		if _, err := e.Approve(ctx, o.thread, at, o.route, writes); err != nil {
+			fmt.Fprintf(stderr, "answering thread %s: %v\n", o.thread, err)
+			return 1
+		}
 	}
 
 	// Recorded once the answer is accepted, so a refused resume adds no

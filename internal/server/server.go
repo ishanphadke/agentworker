@@ -13,6 +13,10 @@
 // tools.ToolRunner.Dispatch because the function it reached builds its
 // registry the way the command does, and nothing here could build a
 // second one.
+//
+// A run is not carried out inside the request that asks for it. It is
+// saved to the daemon's queue and answered with a job, which a client can
+// wait for (?wait=true), ask after, or leave.
 package server
 
 import (
@@ -23,11 +27,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/jobs"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/scheduler"
 )
@@ -44,15 +50,9 @@ type Backend struct {
 	// Spans is the trace, the store "agent spans" reads.
 	Spans observability.Reader
 
-	// Run is "agent run" of the request, returning the thread it ran as
-	// and the exit code the command would have given. Which context the
-	// run gets is the composition root's decision, as it is for the CLI
-	// and the scheduler, so none is passed here.
-	Run func(r RunRequest, stdout, stderr io.Writer) (thread string, exit int)
-
-	// Resume is "agent resume" of the thread with the request, returning
-	// the exit code the command would have given.
-	Resume func(thread string, r ResumeRequest, stdout, stderr io.Writer) int
+	// Queue is where every run and resume goes, to be run by the daemon
+	// in its turn.
+	Queue Queue
 
 	// Validate is "agent validate" of the request, returning the exit
 	// code the command would have given.
@@ -75,9 +75,9 @@ type Backend struct {
 	// publisher must not block on a reader that has left.
 	//
 	// It is a subscription rather than a lookup because a thread that
-	// has not started yet is a thread worth subscribing to: POST /runs
-	// holds its connection for the whole run, so watching from the
-	// first token means subscribing before the run is asked for.
+	// has not started yet is a thread worth subscribing to: a run may
+	// start the moment it is asked for, so being sure of its first
+	// token means subscribing before.
 	Events func(ctx context.Context, thread string) (<-chan Event, error)
 
 	// TokenPath is where the bearer token lives, named in a refusal so
@@ -88,6 +88,27 @@ type Backend struct {
 	// name and the layout of their home, handed to a stranger who has
 	// not authenticated.
 	TokenPath string
+}
+
+// Queue is the daemon's saved work. A job it returns is on disk, so a
+// client told of one may go away and ask after it later, across a restart
+// of the daemon too.
+type Queue interface {
+	// SubmitRun saves "agent run" of the request, and SubmitResume "agent
+	// resume" of the thread. Both return jobs.ErrBusy for a thread that
+	// already has unfinished work, or that a run cannot use.
+	SubmitRun(ctx context.Context, r RunRequest) (jobs.Job, error)
+	SubmitResume(ctx context.Context, thread string, r ResumeRequest) (jobs.Job, error)
+
+	// Wait returns the job once it is over, or as it stands when ctx or
+	// the daemon ends first.
+	Wait(ctx context.Context, id int64) (jobs.Job, error)
+
+	Get(ctx context.Context, id int64) (jobs.Job, error)
+	List(ctx context.Context, f jobs.Filter) ([]jobs.Job, error)
+
+	// Answer settles an interrupted job.
+	Answer(ctx context.Context, id int64, a jobs.Action) (jobs.Job, error)
 }
 
 // RunRequest is "agent run" as JSON: the definition and the flags the
@@ -134,15 +155,42 @@ type ValidateRequest struct {
 	Models     string
 }
 
-// Report is what a run, a resume or a validation answers with: the exit
-// code the command would have given, with the CLI's meaning (0 succeeded,
-// 1 failed, 3 stopped to wait for a person), and what it would have
-// printed. Thread is set on a run, naming the thread it ran as.
+// Report is what a validation, or a run or resume waited for, answers
+// with: the exit code the command would have given, with the CLI's meaning
+// (0 succeeded, 1 failed, 3 stopped to wait for a person), and what it
+// would have printed. Job and Thread are set on a run or a resume.
 type Report struct {
+	Job    int64  `json:"job,omitempty"`
 	Thread string `json:"thread,omitempty"`
 	Exit   int    `json:"exit"`
 	Stdout string `json:"stdout"`
 	Stderr string `json:"stderr"`
+}
+
+// Job is a saved job as the API shows it. Exit, Stdout and Stderr are set
+// once it has ended, and a list leaves the two outputs out. Reason says
+// what an interrupted job is asking.
+type Job struct {
+	ID         int64      `json:"job"`
+	Status     string     `json:"status"`
+	Thread     string     `json:"thread,omitempty"`
+	Kind       string     `json:"kind"`
+	Schedule   string     `json:"schedule,omitempty"`
+	Priority   string     `json:"priority"`
+	Definition string     `json:"definition,omitempty"`
+	Attempts   int        `json:"attempts"`
+	Created    time.Time  `json:"created"`
+	Started    *time.Time `json:"started,omitempty"`
+	Finished   *time.Time `json:"finished,omitempty"`
+	Reason     string     `json:"reason,omitempty"`
+	Exit       *int       `json:"exit,omitempty"`
+	Stdout     string     `json:"stdout,omitempty"`
+	Stderr     string     `json:"stderr,omitempty"`
+}
+
+// AnswerRequest is a person's answer to an interrupted job.
+type AnswerRequest struct {
+	Action string `json:"action"`
 }
 
 // Ask is one waiting thread as the inbox lists it: engine.PendingAsk with
@@ -222,25 +270,6 @@ type handler struct {
 	b     Backend
 	token []byte
 	mux   *http.ServeMux
-
-	// inFlight names what holds the run slot, and is non-empty for
-	// exactly as long as it is held, so the daemon runs one run or
-	// resume at a time the way the scheduler does: a second alongside
-	// the first would be a second handle on a memory store embedded Dolt
-	// locks exclusively. A request that finds the slot held is refused
-	// naming what is in it rather than queued behind a run that may take
-	// minutes with nothing said. The scheduler's own jobs are not under
-	// it, which cmd/agentworker/README.md says, along with what a
-	// collision between the two costs.
-	//
-	// mu guards the field rather than a TryLock on a second mutex
-	// standing for the slot. A failed TryLock synchronises nothing, so
-	// the loser would read the name while the winner wrote it, which is
-	// a data race and a torn string in the refusal it prints. Holding
-	// one mutex across both the test and the write also closes the
-	// window in which the slot is taken but not yet named.
-	mu       sync.Mutex
-	inFlight string
 }
 
 // New returns the API over b, every request judged against token.
@@ -250,10 +279,8 @@ func New(b Backend, token string) (http.Handler, error) {
 		return nil, errors.New("server: the Backend has no Inbox")
 	case b.Spans == nil:
 		return nil, errors.New("server: the Backend has no Spans")
-	case b.Run == nil:
-		return nil, errors.New("server: the Backend has no Run")
-	case b.Resume == nil:
-		return nil, errors.New("server: the Backend has no Resume")
+	case b.Queue == nil:
+		return nil, errors.New("server: the Backend has no Queue")
 	case b.Validate == nil:
 		return nil, errors.New("server: the Backend has no Validate")
 	case b.Schedule == nil:
@@ -268,6 +295,9 @@ func New(b Backend, token string) (http.Handler, error) {
 	h.mux.HandleFunc("GET /threads/{thread}/stream", h.stream)
 	h.mux.HandleFunc("POST /threads/{thread}/resume", h.resume)
 	h.mux.HandleFunc("POST /runs", h.run)
+	h.mux.HandleFunc("GET /jobs", h.jobs)
+	h.mux.HandleFunc("GET /jobs/{job}", h.job)
+	h.mux.HandleFunc("POST /jobs/{job}/answer", h.answer)
 	h.mux.HandleFunc("GET /validate", h.validate)
 	h.mux.HandleFunc("GET /schedule", h.schedule)
 	return h, nil
@@ -367,15 +397,13 @@ func (h *handler) run(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	release, ok := h.claim(w, "run of "+req.Definition)
-	if !ok {
+	wait, err := waiting(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	defer release()
-
-	var stdout, stderr strings.Builder
-	thread, exit := h.b.Run(req, &stdout, &stderr)
-	writeJSON(w, http.StatusOK, Report{Thread: thread, Exit: exit, Stdout: stdout.String(), Stderr: stderr.String()})
+	j, err := h.b.Queue.SubmitRun(r.Context(), req)
+	h.submitted(w, r, j, err, wait)
 }
 
 func (h *handler) resume(w http.ResponseWriter, r *http.Request) {
@@ -401,15 +429,136 @@ func (h *handler) resume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	release, ok := h.claim(w, "thread "+thread)
+	wait, err := waiting(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	j, err := h.b.Queue.SubmitResume(r.Context(), thread, req)
+	h.submitted(w, r, j, err, wait)
+}
+
+// waiting reads ?wait, which holds the connection until the job is over.
+func waiting(r *http.Request) (bool, error) {
+	v := r.URL.Query().Get("wait")
+	if v == "" {
+		return false, nil
+	}
+	wait, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("wait is true or false, not %q", v)
+	}
+	return wait, nil
+}
+
+// submitted answers a request that asked for work: 202 with the saved job
+// at once, or, for a client that waits, 200 with what the command would
+// have printed. A wait the daemon's stop cut short is 202 as well, since
+// the job is still saved and the next start runs it.
+func (h *handler) submitted(w http.ResponseWriter, r *http.Request, j jobs.Job, err error, wait bool) {
+	if err != nil {
+		writeError(w, jobStatus(err), err.Error())
+		return
+	}
+	if !wait {
+		writeJSON(w, http.StatusAccepted, jobView(j))
+		return
+	}
+	j, err = h.b.Queue.Wait(r.Context(), j.ID)
+	if err != nil && j.ID == 0 {
+		writeError(w, jobStatus(err), err.Error())
+		return
+	}
+	if !j.Status.Over() || j.Status == jobs.Interrupted {
+		writeJSON(w, http.StatusAccepted, jobView(j))
+		return
+	}
+	writeJSON(w, http.StatusOK, Report{Job: j.ID, Thread: j.Thread, Exit: j.Exit, Stdout: j.Stdout, Stderr: j.Stderr})
+}
+
+// jobStatus is the HTTP status for an error the queue returned.
+func jobStatus(err error) int {
+	switch {
+	case errors.Is(err, jobs.ErrBusy), errors.Is(err, jobs.ErrNotInterrupted):
+		return http.StatusConflict
+	case errors.Is(err, jobs.ErrNotFound):
+		return http.StatusNotFound
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// listed is how many jobs GET /jobs returns, newest first.
+const listed = 100
+
+func (h *handler) jobs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := jobs.Filter{Thread: q.Get("thread"), Limit: listed}
+	if s := jobs.Status(q.Get("status")); s != "" {
+		if !slices.Contains(jobs.Statuses, s) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("status %q is not one of %v", s, jobs.Statuses))
+			return
+		}
+		f.Statuses = []jobs.Status{s}
+	}
+	list, err := h.b.Queue.List(r.Context(), f)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]Job, 0, len(list))
+	for _, j := range list {
+		v := jobView(j)
+		v.Stdout, v.Stderr = "", ""
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// jobID reads {job}, answering the request itself when it is no id.
+func jobID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("job"), 10, 64)
+	if err != nil || id < 1 {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("job %q is not a job number", r.PathValue("job")))
+		return 0, false
+	}
+	return id, true
+}
+
+func (h *handler) job(w http.ResponseWriter, r *http.Request) {
+	id, ok := jobID(w, r)
 	if !ok {
 		return
 	}
-	defer release()
+	j, err := h.b.Queue.Get(r.Context(), id)
+	if err != nil {
+		writeError(w, jobStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, jobView(j))
+}
 
-	var stdout, stderr strings.Builder
-	exit := h.b.Resume(thread, req, &stdout, &stderr)
-	writeJSON(w, http.StatusOK, Report{Thread: thread, Exit: exit, Stdout: stdout.String(), Stderr: stderr.String()})
+func (h *handler) answer(w http.ResponseWriter, r *http.Request) {
+	id, ok := jobID(w, r)
+	if !ok {
+		return
+	}
+	var req AnswerRequest
+	if err := decode(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	a := jobs.Action(req.Action)
+	if a != jobs.Continue && a != jobs.Abandon {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("action is %q or %q, not %q", jobs.Continue, jobs.Abandon, req.Action))
+		return
+	}
+	j, err := h.b.Queue.Answer(r.Context(), id, a)
+	if err != nil {
+		writeError(w, jobStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, jobView(j))
 }
 
 func (h *handler) validate(w http.ResponseWriter, r *http.Request) {
@@ -476,26 +625,6 @@ func checkThread(thread string) error {
 	return nil
 }
 
-// claim takes the run slot for the caller, or refuses the request naming
-// what holds it. The returned release gives it back. what is the name
-// the refusal prints and is never empty, since an empty one would read
-// as a free slot.
-func (h *handler) claim(w http.ResponseWriter, what string) (release func(), ok bool) {
-	h.mu.Lock()
-	if held := h.inFlight; held != "" {
-		h.mu.Unlock()
-		writeError(w, http.StatusConflict, fmt.Sprintf("%s is in flight, and the daemon runs one at a time as the scheduler does: try again when it has finished", held))
-		return nil, false
-	}
-	h.inFlight = what
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		h.inFlight = ""
-		h.mu.Unlock()
-	}, true
-}
-
 // decode reads a JSON body into v, refusing an unknown key the way
 // schedule.yaml is read strictly: a misspelled flag silently ignored is a
 // run under different flags than the caller asked for.
@@ -509,6 +638,29 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 		return errors.New("request body: one JSON object, and something follows it")
 	}
 	return nil
+}
+
+func jobView(j jobs.Job) Job {
+	out := Job{
+		ID:         j.ID,
+		Status:     string(j.Status),
+		Thread:     j.Thread,
+		Kind:       j.Kind,
+		Schedule:   j.Source,
+		Priority:   j.Priority.String(),
+		Definition: j.Definition,
+		Attempts:   j.Attempts,
+		Created:    j.Created,
+		Reason:     j.Reason,
+	}
+	if !j.Started.IsZero() {
+		out.Started = &j.Started
+	}
+	if !j.Finished.IsZero() {
+		out.Finished, out.Exit = &j.Finished, &j.Exit
+		out.Stdout, out.Stderr = j.Stdout, j.Stderr
+	}
+	return out
 }
 
 func askView(a engine.PendingAsk) Ask {

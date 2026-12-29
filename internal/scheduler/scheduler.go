@@ -59,10 +59,15 @@ func (i Interval) String() string                { return "every " + i.Every.Str
 // that ends when the scheduler is stopped, and whatever it returns is
 // logged and does not stop the scheduler: one job failing is not a reason
 // to stop running the others.
+//
+// Submit is Run for a job something else will do: it hands the firing
+// over, returns what to say of it, and does not wait. A job sets exactly
+// one of the two.
 type Job struct {
 	Name    string
 	Trigger Trigger
 	Run     func(ctx context.Context) error
+	Submit  func(ctx context.Context) (string, error)
 }
 
 // Scheduler ticks over its jobs in order, running each when it is due,
@@ -137,8 +142,10 @@ func (s *Scheduler) start() error {
 			return fmt.Errorf("two jobs are named %q", j.Name)
 		case j.Trigger == nil:
 			return fmt.Errorf("job %q has no trigger", j.Name)
-		case j.Run == nil:
+		case j.Run == nil && j.Submit == nil:
 			return fmt.Errorf("job %q has nothing to run", j.Name)
+		case j.Run != nil && j.Submit != nil:
+			return fmt.Errorf("job %q both runs and submits, and a firing does one", j.Name)
 		}
 		names[j.Name] = true
 	}
@@ -199,10 +206,25 @@ func (s *Scheduler) tick(ctx context.Context) time.Time {
 			continue
 		}
 		fired := s.now()
+		// Handed over before the firing is remembered, the reverse of what
+		// a job run here does. That order protects against a run that takes
+		// the process down each time, and a submitted job has not run yet;
+		// a firing remembered and never handed over would just be lost.
+		if j.Submit != nil {
+			said, err := j.Submit(ctx)
+			if err != nil {
+				s.logf(fired, "job %s: could not be queued: %v", j.Name, err)
+			} else {
+				s.logf(fired, "job %s: %s, next due %s", j.Name, said, dueText(j.Trigger.Next(fired)))
+			}
+		}
 		s.lastRun[j.Name] = fired
 		s.due[j.Name] = j.Trigger.Next(fired)
 		if err := saveState(s.StatePath, s.lastRun); err != nil {
 			s.logf(fired, "job %s: could not remember this firing, so a restart may run it again: %v", j.Name, err)
+		}
+		if j.Submit != nil {
+			continue
 		}
 
 		s.logf(fired, "job %s: running", j.Name)

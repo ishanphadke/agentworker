@@ -75,12 +75,16 @@ func (a api) json(method, path, body string, v any) {
 func backendServer(t *testing.T, home string) api {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	b, closeStores, err := daemonBackend(ctx, home, "", filepath.Join(home, tokenName), newBroker())
+	b, queue, closeStores, err := daemonBackend(home, "", filepath.Join(home, tokenName), newBroker(), io.Discard, io.Discard)
 	if err != nil {
 		t.Fatalf("daemonBackend: %v", err)
 	}
-	t.Cleanup(closeStores)
+	queue.start(ctx)
+	t.Cleanup(func() {
+		cancel()
+		<-queue.done
+		closeStores()
+	})
 	const token = "test-token"
 	h, err := server.New(b, token)
 	if err != nil {
@@ -216,6 +220,14 @@ func refusedDaemon(t *testing.T, o upOptions) (code int, stdout, stderr string) 
 // ends.
 func startUpProcess(t *testing.T, home string) (*exec.Cmd, func()) {
 	t.Helper()
+	cmd, stop, _ := startUpProcessLogged(t, home)
+	return cmd, stop
+}
+
+// startUpProcessLogged is startUpProcess for a test that reads what the
+// daemon printed.
+func startUpProcessLogged(t *testing.T, home string) (*exec.Cmd, func(), func() string) {
+	t.Helper()
 	outPath := filepath.Join(t.TempDir(), "up.stdout")
 	outFile, err := os.Create(outPath)
 	if err != nil {
@@ -247,7 +259,10 @@ func startUpProcess(t *testing.T, home string) (*exec.Cmd, func()) {
 	for {
 		out, _ := os.ReadFile(outPath)
 		if strings.Contains(string(out), "listening on") {
-			return cmd, stop
+			return cmd, stop, func() string {
+				out, _ := os.ReadFile(outPath)
+				return string(out)
+			}
 		}
 		if cmd.ProcessState != nil {
 			t.Fatalf("the first daemon exited before it listened:\n%s", out)
@@ -520,7 +535,7 @@ func TestUpStopsARunInFlightOverTheAPI(t *testing.T) {
 	answered := make(chan answer, 1)
 	go func() {
 		body := `{"definition":` + quoted(path) + `,"model_url":` + quoted(srv.URL) + `,"thread":"in-flight"}`
-		req, err := http.NewRequest("POST", client.base+"/runs", strings.NewReader(body))
+		req, err := http.NewRequest("POST", client.base+"/runs?wait=true", strings.NewReader(body))
 		if err != nil {
 			answered <- answer{err: err}
 			return
@@ -649,7 +664,7 @@ func TestUpServesTheInboxApprovesAParkedThreadAndReadsSpans(t *testing.T) {
 	client := backendServer(t, home)
 
 	var run server.Report
-	client.json("POST", "/runs", `{"definition":`+quoted(path)+`,"set":["parts=[\"hello, world\"]"]}`, &run)
+	client.json("POST", "/runs?wait=true", `{"definition":`+quoted(path)+`,"set":["parts=[\"hello, world\"]"]}`, &run)
 	if run.Exit != exitParked {
 		t.Fatalf("run exit = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", run.Exit, exitParked, run.Stdout, run.Stderr)
 	}
@@ -677,7 +692,7 @@ func TestUpServesTheInboxApprovesAParkedThreadAndReadsSpans(t *testing.T) {
 	}
 
 	var resumed server.Report
-	client.json("POST", "/threads/"+run.Thread+"/resume", `{"definition":`+quoted(path)+`,"route":"approve","at":`+fmt.Sprint(ask.Seq)+`}`, &resumed)
+	client.json("POST", "/threads/"+run.Thread+"/resume?wait=true", `{"definition":`+quoted(path)+`,"route":"approve","at":`+fmt.Sprint(ask.Seq)+`}`, &resumed)
 	if resumed.Exit != 0 {
 		t.Fatalf("resume exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", resumed.Exit, resumed.Stdout, resumed.Stderr)
 	}
@@ -715,11 +730,11 @@ func TestUpServesTheInboxApprovesAParkedThreadAndReadsSpans(t *testing.T) {
 
 	// A stale answer is refused by Approve, through the same guard the
 	// command reaches, and the report carries its words.
-	client.json("POST", "/runs", `{"definition":`+quoted(path)+`,"thread":"named","set":["parts=[\"again\"]"]}`, &run)
+	client.json("POST", "/runs?wait=true", `{"definition":`+quoted(path)+`,"thread":"named","set":["parts=[\"again\"]"]}`, &run)
 	if run.Thread != "named" || run.Exit != exitParked {
 		t.Fatalf("named run = %+v", run)
 	}
-	client.json("POST", "/threads/named/resume", `{"definition":`+quoted(path)+`,"route":"approve","at":0}`, &resumed)
+	client.json("POST", "/threads/named/resume?wait=true", `{"definition":`+quoted(path)+`,"route":"approve","at":0}`, &resumed)
 	if resumed.Exit != 1 || !strings.Contains(resumed.Stderr, "answering thread named") {
 		t.Errorf("a stale answer: exit %d\nstderr:\n%s", resumed.Exit, resumed.Stderr)
 	}
@@ -728,7 +743,7 @@ func TestUpServesTheInboxApprovesAParkedThreadAndReadsSpans(t *testing.T) {
 	// options block and refused where "agent resume" would refuse it,
 	// before the answer is recorded.
 	var overridden server.Report
-	client.json("POST", "/threads/named/resume", `{"definition":`+quoted(path)+`,"route":"approve","models":"/no/models.yaml"}`, &overridden)
+	client.json("POST", "/threads/named/resume?wait=true", `{"definition":`+quoted(path)+`,"route":"approve","models":"/no/models.yaml"}`, &overridden)
 	if overridden.Exit != 1 || !strings.Contains(overridden.Stderr, "model configuration /no/models.yaml") {
 		t.Errorf("an override the command refuses: exit %d\nstderr:\n%s", overridden.Exit, overridden.Stderr)
 	}
@@ -756,13 +771,13 @@ func TestUpRunsWithTheRequestsFlags(t *testing.T) {
 	client := backendServer(t, home)
 
 	var run server.Report
-	client.json("POST", "/runs", `{"definition":`+quoted(path)+`,"set":["parts=[\"ship it\"]"],"allow":["uppercase(ship*)"]}`, &run)
+	client.json("POST", "/runs?wait=true", `{"definition":`+quoted(path)+`,"set":["parts=[\"ship it\"]"],"allow":["uppercase(ship*)"]}`, &run)
 	if run.Exit != 0 || !strings.Contains(run.Stdout, `"SHIP IT"`) {
 		t.Errorf("allowed run = %+v", run)
 	}
 
 	var missing server.Report
-	client.json("POST", "/runs", `{"definition":"/no/such.yaml"}`, &missing)
+	client.json("POST", "/runs?wait=true", `{"definition":"/no/such.yaml"}`, &missing)
 	if missing.Exit != 1 || missing.Thread != "" || !strings.Contains(missing.Stderr, "/no/such.yaml: no such file") {
 		t.Errorf("missing definition run = %+v", missing)
 	}

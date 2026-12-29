@@ -71,6 +71,7 @@ internal/memory/          Cross-run memory on embedded Dolt: groups, run branche
 internal/subgraphs/       Subgraph definitions the engine inlines, including the ingest pipeline
 internal/observability/   Tool-call span recording and read-back over SQLite (OTLP export: planned)
 internal/scheduler/       Cron and interval scheduling for standing agent jobs, and the engine's housekeeping (v1: `schedule run`)
+internal/jobs/            The daemon's saved work queue: what waits, what runs next, and what a crash interrupted
 internal/server/          HTTP JSON API and SSE stream, started by `agentworker up` (approval dashboard: planned)
 agents/                   User-space agent definitions (YAML)
 ```
@@ -92,7 +93,7 @@ That first run parks: `uppercase` matches no permission rule, and no rule means 
 
 What is real and what is not:
 
-- **Implemented and tested**: `engine`, `memory`, `models`, `functions`, `tools`, `permissions`, `observability`, `sqlitestore`, and `cmd/agentworker`. Each package's README or doc comment says how much of its own design is built, and the ones with aspirational sections label them as such.
+- **Implemented and tested**: `engine`, `memory`, `models`, `functions`, `tools`, `permissions`, `observability`, `sqlitestore`, `jobs`, and `cmd/agentworker`. Each package's README or doc comment says how much of its own design is built, and the ones with aspirational sections label them as such.
 - **Implemented, no dashboard yet**: `scheduler` and `server`. `agentworker up` is the daemon, serving the JSON API and an SSE stream of a run in flight on loopback behind a bearer token.
 - **Every command this binary offers is implemented**: `init`, `agent validate`, `agent run`, `agent list`, `agent resume`, `agent spans`, `memory serve`, `schedule run`, `chat` and `up`. The sandboxed code executor `internal/tools` describes does not exist, and `internal/observability` records tool-call spans only.
 

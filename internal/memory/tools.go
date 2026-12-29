@@ -177,6 +177,7 @@ func LoadMemoryTool(s *Store) tools.Tool {
 		Name:        toolLoadMemory,
 		Description: "Load a memory group's intro blocks and an index of what the group knows.",
 		Channels:    []string{ChannelBlocks, ChannelIndex},
+		Repeatable:  true,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -228,6 +229,7 @@ func ReadMemoryTool(search Searcher) tools.Tool {
 		Name:        toolReadMemory,
 		Description: "Search a memory group's archival records for entries relevant to a query.",
 		Channels:    []string{ChannelResults},
+		Repeatable:  true,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

@@ -227,13 +227,12 @@ func TestTheDaemonStreamsARunAskedForOverTheAPI(t *testing.T) {
 	a := backendServer(t, home)
 
 	const thread = "streamed-a1b2c3d4"
-	// Subscribed before the run is asked for, which is the only order a
-	// client can watch from the first token: POST /runs holds its
-	// connection until the run finishes.
+	// Subscribed before the run is asked for, which is the order that
+	// is sure of the first token.
 	wait := watch(t, a, thread)
 
 	var report server.Report
-	a.json("POST", "/runs", fmt.Sprintf(`{"definition":%q,"thread":%q,"model_url":%q}`, path, thread, model.URL), &report)
+	a.json("POST", "/runs?wait=true", fmt.Sprintf(`{"definition":%q,"thread":%q,"model_url":%q}`, path, thread, model.URL), &report)
 	if report.Exit != 0 {
 		t.Fatalf("exit = %d\nstdout:\n%s\nstderr:\n%s", report.Exit, report.Stdout, report.Stderr)
 	}
@@ -278,7 +277,7 @@ func TestAFailedRunSaysSoOnTheStream(t *testing.T) {
 	wait := watch(t, a, thread)
 
 	var report server.Report
-	a.json("POST", "/runs", fmt.Sprintf(`{"definition":%q,"thread":%q,"model_url":%q}`, path, thread, model.URL), &report)
+	a.json("POST", "/runs?wait=true", fmt.Sprintf(`{"definition":%q,"thread":%q,"model_url":%q}`, path, thread, model.URL), &report)
 	if report.Exit != 1 {
 		t.Fatalf("exit = %d, want the run to have failed\nstdout:\n%s\nstderr:\n%s", report.Exit, report.Stdout, report.Stderr)
 	}
@@ -420,7 +419,7 @@ func TestTheResumedHalfOfARunIsStreamedToo(t *testing.T) {
 	first := watch(t, a, thread)
 
 	var run server.Report
-	a.json("POST", "/runs", fmt.Sprintf(`{"definition":%q,"thread":%q,"set":["parts=[\"hello, world\"]"]}`, path, thread), &run)
+	a.json("POST", "/runs?wait=true", fmt.Sprintf(`{"definition":%q,"thread":%q,"set":["parts=[\"hello, world\"]"]}`, path, thread), &run)
 	if run.Exit != exitParked {
 		t.Fatalf("run exit = %d, want %d (parked)\nstderr:\n%s", run.Exit, exitParked, run.Stderr)
 	}
@@ -439,7 +438,7 @@ func TestTheResumedHalfOfARunIsStreamedToo(t *testing.T) {
 
 	second := watch(t, a, thread)
 	var resumed server.Report
-	a.json("POST", "/threads/"+thread+"/resume", fmt.Sprintf(`{"definition":%q,"route":"approve","at":%d}`, path, asks[0].Seq), &resumed)
+	a.json("POST", "/threads/"+thread+"/resume?wait=true", fmt.Sprintf(`{"definition":%q,"route":"approve","at":%d}`, path, asks[0].Seq), &resumed)
 	if resumed.Exit != 0 {
 		t.Fatalf("resume exit = %d\nstdout:\n%s\nstderr:\n%s", resumed.Exit, resumed.Stdout, resumed.Stderr)
 	}

@@ -98,6 +98,11 @@ const starterMCP = `# MCP servers this machine mounts. "agent run" and "agent re
 #  docs:
 #    command: npx
 #    args: ["-y", "@modelcontextprotocol/server-filesystem", "/srv/docs"]
+#    repeatable: [read_file]
+#
+# repeatable lists the tools that are safe to call twice, such as ones
+# that only read. If the daemon dies during any other call, it asks you
+# before making that call again.
 #
 # A rule for a mounted tool matches the call's whole argument object as
 # canonical JSON, so an exact object names one call:

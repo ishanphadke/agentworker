@@ -693,3 +693,28 @@ func TestAJobWhoseTriggerNamesNoNextFiringIsLeftIdle(t *testing.T) {
 		t.Errorf("with nothing due ever, wait returned after %v, want the full stretch of 30ms", slept)
 	}
 }
+
+// A submitted firing is handed over before it is remembered. A process
+// that dies between the two then hands it over again, where the other
+// order would lose it.
+func TestASubmittedFiringIsHandedOverBeforeItIsRemembered(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	submitted := 0
+	s := &Scheduler{
+		Jobs: []Job{{Name: "prices", Trigger: Interval{Every: time.Hour}, Submit: func(context.Context) (string, error) {
+			submitted++
+			if _, err := os.Stat(state); err == nil {
+				t.Error("the firing was remembered before it was handed over")
+			}
+			return "queued as job 1", nil
+		}}},
+		StatePath: state,
+		Now:       (&clock{t: at(9, 0)}).now,
+	}
+	mustStart(t, s)
+	s.tick(context.Background())
+	s.tick(context.Background())
+	if submitted != 1 || !readState(t, state)["prices"].Equal(at(9, 0)) {
+		t.Errorf("submitted %d times and remembered %v, want once at %v", submitted, readState(t, state), at(9, 0))
+	}
+}

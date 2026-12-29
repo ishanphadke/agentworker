@@ -47,6 +47,10 @@ func runSchedule(args []string, stdout, stderr io.Writer) int {
 type scheduleOptions struct {
 	home      string
 	schedules string
+
+	// queue is the daemon's, which every firing is handed to. Nil is
+	// "schedule run", which has none and runs each job itself.
+	queue *workQueue
 }
 
 func runScheduleRun(args []string, stdout, stderr io.Writer) int {
@@ -88,7 +92,8 @@ func runScheduleRun(args []string, stdout, stderr io.Writer) int {
 //
 // One process holds the memory store's lock, and this is that process:
 // jobs run one at a time, and a run that configures memory opens the
-// store for its own duration exactly as "agent run" does.
+// store for its own duration exactly as "agent run" does. Under "up" that
+// one line is the daemon's queue, and a due job is handed to it.
 func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Writer) int {
 	home, err := openHome(o.home)
 	if err != nil {
@@ -186,6 +191,12 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 	// of it.
 	if cfg.Dreaming != nil {
 		jobs = append(jobs, cfg.Dreaming.Job(dreamingRun(home, stdout, stderr)))
+	}
+	if o.queue != nil {
+		jobs = o.queue.schedule(cfg, housekeeping)
+		// Only now, since everything above can still refuse to start, and
+		// a daemon about to exit should not have begun a job.
+		o.queue.start(ctx)
 	}
 
 	fmt.Fprintf(stdout, "scheduling %d jobs from %s\n", len(jobs), path)

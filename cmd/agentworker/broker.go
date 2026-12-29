@@ -50,9 +50,8 @@ const watcherBuffer = 256
 // It holds the thread and the node as state because neither hook
 // carries them: a DeltaFunc receives text and an Enter receives a node,
 // and which thread they belong to is the run in flight. That is sound
-// because the daemon runs one at a time, under the run slot
-// internal/server holds for exactly that reason, and publish is the
-// only writer of either field.
+// because the daemon's queue runs one job at a time (see workQueue),
+// and publish is the only writer of either field.
 //
 // A watcher that cannot keep up misses fragments rather than holding
 // the run up. The stream is the live view and the spans are what a run

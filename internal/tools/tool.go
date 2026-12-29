@@ -74,6 +74,13 @@ type Tool struct {
 	// says how long.
 	Timeout time.Duration
 
+	// Repeatable says that making the same call twice does no harm, which
+	// is true of a tool that only reads or computes. A run whose process
+	// died during such a call is continued and makes it again. During any
+	// other, a person is asked first (see Notebook), so leaving this unset
+	// is the safe mistake.
+	Repeatable bool
+
 	Surface func(args map[string]any) string
 
 	// SurfaceOrRefuse is Surface for a tool that cannot always build the

@@ -317,6 +317,9 @@ func (tr *ToolRunner) Dispatch(ctx context.Context, call Call) (engine.Writes, *
 		if err := checkRecordable(ctx, tool.Name, span); err != nil {
 			return nil, nil, err
 		}
+		if err := noteCall(ctx, tool, surface); err != nil {
+			return nil, nil, err
+		}
 		writes, ran, err := tr.executeTraced(ctx, tool, surface, call.Args)
 		span.Outcome, span.Duration, span.Error = ran.Outcome, ran.Duration, ran.Error
 		if recErr := tr.record(ctx, span); recErr != nil {
@@ -412,6 +415,9 @@ func (tr *ToolRunner) Finish(ctx context.Context, call Call, ask Ask, outcome ob
 	// What followed goes on the ask span the way it goes on an allow's,
 	// since the approved call ran and could fail like any other.
 	if err := checkRecordable(ctx, tool.Name, span); err != nil {
+		return nil, err
+	}
+	if err := noteCall(ctx, tool, ask.Surface); err != nil {
 		return nil, err
 	}
 	writes, ran, err := tr.executeTraced(ctx, tool, ask.Surface, call.Args)

@@ -15,6 +15,13 @@ import (
 type Server struct {
 	Command string   `yaml:"command"`
 	Args    []string `yaml:"args"`
+
+	// Repeatable names the server's tools that are safe to call twice, for
+	// a run the daemon continues after dying during a call (see
+	// tools.Tool.Repeatable). It is the operator's to say. A server can
+	// describe its own tools as read-only, and the protocol says not to
+	// take its word for it.
+	Repeatable []string `yaml:"repeatable"`
 }
 
 // Config is the machine-local MCP configuration: a map from a name the
