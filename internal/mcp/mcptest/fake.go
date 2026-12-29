@@ -24,11 +24,17 @@ import (
 // server.
 const Arg = "fake-mcp-server"
 
-// ExitFileEnv names an environment variable that, when set, is a path the
-// fake writes "exited" to just before it exits. A test that has to prove
-// a server process ended, and has no handle on the process because the
-// client owns it, reads the file.
-const ExitFileEnv = "FAKE_MCP_SERVER_EXIT_FILE"
+// ExitFile is the argument that, followed by a path, makes the fake write
+// "exited" there just before it exits. A test that has to prove a server
+// process ended, and has no handle on the process because the client owns
+// it, reads the file. It is an argument rather than an environment
+// variable because a mounted server does not inherit the test's variables.
+const ExitFile = "--exit-file"
+
+// EnvFile is the argument that, followed by a path, makes the fake write
+// its whole environment there before it serves, as a JSON array of
+// NAME=value strings. Once a mount has returned, the file is complete.
+const EnvFile = "--env-file"
 
 // The tools the fake offers. Each name carries the fake_ prefix so none
 // can collide with a builtin in cmd/agentworker's registry.
@@ -65,7 +71,8 @@ const AlsoOffer = "--also-offer"
 // client closes the connection, then exits. Every call is announced on
 // stderr as "fake-mcp-server: call <tool>", which is how a test that
 // captured the server's stderr proves whether a call reached it. args
-// are the process's arguments after Arg, read for AlsoOffer.
+// are the process's arguments after Arg: AlsoOffer, ExitFile and EnvFile,
+// each followed by its value.
 func Main(args []string) {
 	echo := func(args map[string]any) *mcp.CallToolResult {
 		return text(fmt.Sprintf("echo: %v", args["text"]))
@@ -95,17 +102,34 @@ func Main(args []string) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: []byte{0}, MIMEType: "image/png"}}}
 		}},
 	}
-	for i := 0; i < len(args); i++ {
-		if args[i] != AlsoOffer || i+1 >= len(args) {
-			fmt.Fprintf(os.Stderr, "fake-mcp-server: unknown argument %q, want %s <name>\n", args[i], AlsoOffer)
+	var exitFile string
+	for ; len(args) > 0; args = args[2:] {
+		if len(args) < 2 {
+			fmt.Fprintf(os.Stderr, "fake-mcp-server: argument %q has no value\n", args[0])
 			os.Exit(2)
 		}
-		tools = append(tools, struct {
-			name   string
-			schema map[string]any
-			handle func(args map[string]any) *mcp.CallToolResult
-		}{args[i+1], schema("text"), echo})
-		i++
+		switch value := args[1]; args[0] {
+		case AlsoOffer:
+			tools = append(tools, struct {
+				name   string
+				schema map[string]any
+				handle func(args map[string]any) *mcp.CallToolResult
+			}{value, schema("text"), echo})
+		case ExitFile:
+			exitFile = value
+		case EnvFile:
+			encoded, err := json.Marshal(os.Environ())
+			if err == nil {
+				err = os.WriteFile(value, encoded, 0o600)
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "fake-mcp-server: %v\n", err)
+				os.Exit(2)
+			}
+		default:
+			fmt.Fprintf(os.Stderr, "fake-mcp-server: unknown argument %q\n", args[0])
+			os.Exit(2)
+		}
 	}
 
 	s := mcp.NewServer(&mcp.Implementation{Name: "fake-mcp-server", Version: "test"}, nil)
@@ -134,8 +158,8 @@ func Main(args []string) {
 			})
 	}
 	err := s.Run(context.Background(), &mcp.StdioTransport{})
-	if path := os.Getenv(ExitFileEnv); path != "" {
-		if werr := os.WriteFile(path, []byte("exited\n"), 0o600); werr != nil {
+	if exitFile != "" {
+		if werr := os.WriteFile(exitFile, []byte("exited\n"), 0o600); werr != nil {
 			fmt.Fprintf(os.Stderr, "fake-mcp-server: %v\n", werr)
 		}
 	}

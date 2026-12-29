@@ -446,10 +446,11 @@ func TestCloseReturnsPromptlyAfterAnAbandonedCall(t *testing.T) {
 
 func TestMountRefusesTwoServersOfferingOneToolName(t *testing.T) {
 	exited := filepath.Join(t.TempDir(), "exited")
-	t.Setenv(mcptest.ExitFileEnv, exited)
+	first := fakeServer()
+	first.Args = append(first.Args, mcptest.ExitFile, exited)
 
 	_, err := Mount(context.Background(), Config{Servers: map[string]Server{
-		"a": fakeServer(),
+		"a": first,
 		"b": fakeServer(),
 	}}, nil, &syncBuffer{})
 	if err == nil {
@@ -472,9 +473,8 @@ func TestMountRefusesTwoServersOfferingOneToolName(t *testing.T) {
 // closed on the way out.
 func TestMountRefusesAToolNamedLikeAReservedOne(t *testing.T) {
 	exited := filepath.Join(t.TempDir(), "exited")
-	t.Setenv(mcptest.ExitFileEnv, exited)
 	srv := fakeServer()
-	srv.Args = append(srv.Args, mcptest.AlsoOffer, "load_memory")
+	srv.Args = append(srv.Args, mcptest.ExitFile, exited, mcptest.AlsoOffer, "load_memory")
 
 	_, err := Mount(context.Background(), Config{Servers: map[string]Server{"fake": srv}},
 		map[string]string{"load_memory": "a memory tool"}, &syncBuffer{})
@@ -522,9 +522,8 @@ func TestMountRefusesAToolNoRuleCanName(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			exited := filepath.Join(t.TempDir(), "exited")
-			t.Setenv(mcptest.ExitFileEnv, exited)
 			srv := fakeServer()
-			srv.Args = append(srv.Args, mcptest.AlsoOffer, tc.name)
+			srv.Args = append(srv.Args, mcptest.ExitFile, exited, mcptest.AlsoOffer, tc.name)
 
 			m, err := Mount(context.Background(), Config{Servers: map[string]Server{"fake": srv}}, nil, &syncBuffer{})
 			if err == nil {
@@ -574,8 +573,13 @@ func TestMountWithNoServersMountsNothing(t *testing.T) {
 
 func TestCloseEndsTheServers(t *testing.T) {
 	exited := filepath.Join(t.TempDir(), "exited")
-	t.Setenv(mcptest.ExitFileEnv, exited)
-	m, _ := mountFake(t, "fake")
+	srv := fakeServer()
+	srv.Args = append(srv.Args, mcptest.ExitFile, exited)
+	m, err := Mount(context.Background(), Config{Servers: map[string]Server{"fake": srv}}, nil, &syncBuffer{})
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+	t.Cleanup(func() { m.Close() })
 	if _, err := os.Stat(exited); err == nil {
 		t.Fatal("the server exited before Close")
 	}

@@ -205,12 +205,14 @@ func (s *serverStderr) emit(line []byte) {
 
 // start runs one server and asks it what it offers. The process outlives
 // the StartTimeout context on purpose: the bound is on getting an answer,
-// and Close, not a context, is how the process ends.
+// and Close, not a context, is how the process ends. It is given only the
+// variables passedEnv names, never this process's whole environment.
 func start(ctx context.Context, name string, srv Server, stderr io.Writer) (*sdk.ClientSession, []*sdk.Tool, error) {
 	ctx, cancel := context.WithTimeout(ctx, StartTimeout)
 	defer cancel()
 
 	cmd := exec.Command(srv.Command, srv.Args...)
+	cmd.Env = environment(passedEnv)
 	cmd.Stderr = stderr
 	client := sdk.NewClient(implementation, nil)
 	session, err := client.Connect(ctx, &sdk.CommandTransport{Command: cmd}, nil)

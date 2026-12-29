@@ -11,7 +11,9 @@
 // exactly as a compiled-in one is: permission-checked against the same
 // rules, bounded by the same timeout, and spanned whatever the verdict.
 // There is no second dispatch path, which is the constraint
-// agentworker-rpn was filed to record.
+// agentworker-rpn was filed to record. A server's process gets a short
+// list of basic variables (env.go) rather than this process's environment,
+// which holds model API keys.
 //
 // The server half (server.go) is the other direction: agentworker's own
 // memory store served to an MCP client. Embedded Dolt takes an exclusive
