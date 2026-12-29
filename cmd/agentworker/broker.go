@@ -35,9 +35,9 @@ func (l live) watching() bool { return l.delta != nil || l.enter != nil }
 // report for as long as the operating system will buffer for it.
 const watcherBuffer = 256
 
-// broker is the daemon's live view of the run it is running: one
-// publisher, and any number of clients watching over the API's stream
-// endpoint.
+// broker is the daemon's live view of the runs it is running: one
+// publisher per thread, and any number of clients watching over the API's
+// stream endpoint.
 //
 // It is the piece internal/server deliberately does not own. That
 // package renders events and this one produces them, out of the two
@@ -47,11 +47,11 @@ const watcherBuffer = 256
 // daemon's own runs publishes and a "agent run" from a terminal is the
 // run it always was.
 //
-// It holds the thread and the node as state because neither hook
-// carries them: a DeltaFunc receives text and an Enter receives a node,
-// and which thread they belong to is the run in flight. That is sound
-// because the daemon's queue runs one job at a time (see workQueue),
-// and publish is the only writer of either field.
+// Neither hook says which thread it belongs to: a DeltaFunc receives text
+// and an Enter receives a node. Several runs publish at once, so each is
+// given hooks of its own that know (see live). The node is state here,
+// kept per thread, because a delta does not carry that either. A thread
+// has one publisher, since the queue holds one unfinished job per thread.
 //
 // A watcher that cannot keep up misses fragments rather than holding
 // the run up. The stream is the live view and the spans are what a run
@@ -59,9 +59,9 @@ const watcherBuffer = 256
 // gap in it, where a dashboard that could block would be a daemon one
 // dead connection can stop.
 type broker struct {
-	mu       sync.Mutex
-	thread   string
-	node     string
+	mu sync.Mutex
+	// nodes is every thread being published, and the node each is on.
+	nodes    map[string]string
 	watchers map[*watcher]struct{}
 }
 
@@ -73,12 +73,15 @@ type watcher struct {
 }
 
 func newBroker() *broker {
-	return &broker{watchers: map[*watcher]struct{}{}}
+	return &broker{nodes: map[string]string{}, watchers: map[*watcher]struct{}{}}
 }
 
-// live is what a run is given to publish itself through.
-func (b *broker) live() live {
-	return live{delta: b.Delta, enter: b.Enter}
+// live is what thread's run is given to publish itself through.
+func (b *broker) live(thread string) live {
+	return live{
+		delta: func(d models.Delta) { b.delta(thread, d) },
+		enter: func(node, route string) { b.enter(thread, node, route) },
+	}
 }
 
 // Events is server.Backend.Events: a subscription to one thread, ended
@@ -125,7 +128,7 @@ func (b *broker) drop(w *watcher) {
 // inbox.
 func (b *broker) begin(thread string) func(exit int, stderr string) {
 	b.mu.Lock()
-	b.thread, b.node = thread, ""
+	b.nodes[thread] = ""
 	b.mu.Unlock()
 
 	return func(exit int, stderr string) {
@@ -134,56 +137,59 @@ func (b *broker) begin(thread string) func(exit int, stderr string) {
 			if text == "" {
 				text = "the run failed"
 			}
-			b.publish(server.Event{Kind: server.EventError, Text: text})
+			b.publish(thread, server.Event{Kind: server.EventError, Text: text})
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		for w := range b.watchers {
-			if w.thread != b.thread {
+			if w.thread != thread {
 				continue
 			}
 			delete(b.watchers, w)
 			close(w.ch)
 		}
-		b.thread, b.node = "", ""
+		delete(b.nodes, thread)
 	}
 }
 
-// Enter is engine.Executor.Enter: the run has reached a node.
-func (b *broker) Enter(node, route string) {
+// enter is a thread's engine.Executor.Enter: its run has reached a node.
+func (b *broker) enter(thread, node, route string) {
 	b.mu.Lock()
-	b.node = node
+	if _, ok := b.nodes[thread]; ok {
+		b.nodes[thread] = node
+	}
 	b.mu.Unlock()
-	b.publish(server.Event{Kind: server.EventNode, Node: node, Route: route})
+	b.publish(thread, server.Event{Kind: server.EventNode, Node: node, Route: route})
 }
 
-// Delta is models.DeltaFunc: the model produced a fragment. The node is
-// the one Enter last named, which is the node whose call this is, since
+// delta is a thread's models.DeltaFunc: its model produced a fragment. The
+// node is the one enter last named, which is the node whose call this is, since
 // the executor runs a node's call between entering it and entering the
 // next.
-func (b *broker) Delta(d models.Delta) {
-	b.publish(server.Event{Kind: server.EventDelta, Text: d.Text, Start: d.Start})
+func (b *broker) delta(thread string, d models.Delta) {
+	b.publish(thread, server.Event{Kind: server.EventDelta, Text: d.Text, Start: d.Start})
 }
 
-// publish hands one event to every watcher of the thread being
-// published, filling in the node the run is on.
+// publish hands one event to every watcher of thread, filling in the node
+// its run is on.
 //
 // The send never blocks. A watcher whose buffer is full is behind, and
 // the event is dropped rather than waited on: see the type's doc.
-func (b *broker) publish(e server.Event) {
+func (b *broker) publish(thread string, e server.Event) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.thread == "" {
-		// Nothing is being published. A hook still firing here belongs
-		// to a run the daemon did not start, and it has no thread to be
-		// attributed to.
+	node, ok := b.nodes[thread]
+	if !ok {
+		// The thread is not being published. A hook still firing here
+		// outlived its run, whose stream has ended, or belongs to a run
+		// with no thread for anyone to have asked for.
 		return
 	}
 	if e.Node == "" {
-		e.Node = b.node
+		e.Node = node
 	}
 	for w := range b.watchers {
-		if w.thread != b.thread {
+		if w.thread != thread {
 			continue
 		}
 		select {

@@ -42,8 +42,15 @@ const busyTimeout = 5 * time.Second
 // Setting the journal mode takes one, and a handle opened while another
 // connection is mid-write used to fail there at once, before the timeout
 // that would have made it wait was in effect.
+//
+// A transaction takes the write lock when it begins. The pool of one keeps
+// a handle's own writers in line and does nothing about another handle's,
+// and the daemon has a handle per run it is running. Each store here reads
+// before it writes, so a transaction left to begin as a reader is the
+// SQLITE_BUSY_SNAPSHOT above as soon as another run saves in between.
+// Taking the lock first makes it a wait that busy_timeout covers.
 func Open(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", path+"?_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", path, err)
 	}

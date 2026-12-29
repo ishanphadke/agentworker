@@ -667,7 +667,8 @@ func toolRunnerOver(rules permissions.RuleSet, rec observability.Recorder, mem *
 // run's group exists, or returns nil with memory unconfigured. The open
 // is strictly lazy: embedded Dolt takes an exclusive lock on the
 // directory and a real startup cost, so a run that never asked for
-// memory must not pay either. CreateGroup is idempotent, which makes the
+// memory must not pay either. The runs a daemon has going at once share
+// one open store (see memory.OpenShared). CreateGroup is idempotent, which makes the
 // group flag self-serve: naming a group is what creates it.
 func openMemory(ctx context.Context, o runOptions) (*memory.Store, error) {
 	return openMemoryStore(ctx, o, true)
@@ -685,7 +686,7 @@ func openMemoryStore(ctx context.Context, o runOptions, create bool) (*memory.St
 	if o.memoryDir == "" {
 		return nil, nil
 	}
-	s, err := memory.Open(ctx, o.memoryDir, memory.Options{})
+	s, err := memory.OpenShared(ctx, o.memoryDir)
 	if err != nil {
 		return nil, fmt.Errorf("opening the memory store: %w", err)
 	}

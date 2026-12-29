@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
@@ -92,8 +93,8 @@ func runScheduleRun(args []string, stdout, stderr io.Writer) int {
 //
 // One process holds the memory store's lock, and this is that process:
 // jobs run one at a time, and a run that configures memory opens the
-// store for its own duration exactly as "agent run" does. Under "up" that
-// one line is the daemon's queue, and a due job is handed to it.
+// store for its own duration exactly as "agent run" does. Under "up" a due
+// job is handed to the daemon's queue instead.
 func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Writer) int {
 	home, err := openHome(o.home)
 	if err != nil {
@@ -179,7 +180,7 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 		Load:          load,
 		CheckpointTTL: cfg.CheckpointTTL,
 		SpanTTL:       cfg.SpanTTL,
-		Memory:        memorySweep(cfg),
+		Memory:        memorySweep(cfg, checkpoints),
 		Log:           stdout,
 	}
 	jobs := []scheduler.Job{housekeeping.Job()}
@@ -231,10 +232,11 @@ func serveSchedules(ctx context.Context, o scheduleOptions, stdout, stderr io.Wr
 //
 // The store is opened for the sweep and closed again, because one
 // process holds its directory lock and this daemon deliberately never
-// does: every job that uses memory opens it for its own duration, jobs
-// run one at a time, and this sweep is one more job. Each store is swept
-// on its own, so one that will not open costs only its own branches.
-func memorySweep(cfg *scheduler.Config) func(context.Context, []string) ([]string, error) {
+// does: every job that uses memory opens it for its own duration, sharing
+// it with any other that has it open, and this sweep is one more job. Each
+// store is swept on its own, so one that will not open costs only its own
+// branches.
+func memorySweep(cfg *scheduler.Config, checkpoints engine.Checkpointer) func(context.Context, []string) ([]string, error) {
 	seen := map[string]bool{}
 	var dirs []string
 	add := func(dir string) {
@@ -257,7 +259,7 @@ func memorySweep(cfg *scheduler.Config) func(context.Context, []string) ([]strin
 		var swept []string
 		var errs []error
 		for _, dir := range dirs {
-			branches, err := sweepStore(ctx, dir, threads)
+			branches, err := sweepStore(ctx, dir, threads, checkpoints)
 			swept = append(swept, branches...)
 			if err != nil {
 				errs = append(errs, err)
@@ -270,20 +272,39 @@ func memorySweep(cfg *scheduler.Config) func(context.Context, []string) ([]strin
 // sweepStore discards one store's orphan run branches. A branch that
 // will not discard is reported and the rest still go, the way every
 // other sweep here treats one failure.
-func sweepStore(ctx context.Context, dir string, threads []string) ([]string, error) {
-	store, err := memory.Open(ctx, dir, memory.Options{})
+//
+// Another run may start while this sweeps, and its branch belongs to a
+// thread that is not in threads. So the threads are read again after the
+// branches were listed. A run saves its first checkpoint before it forks a
+// branch, so any run whose branch was listed is in the second reading.
+func sweepStore(ctx context.Context, dir string, threads []string, checkpoints engine.Checkpointer) ([]string, error) {
+	store, err := memory.OpenShared(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("opening the memory store %s: %w", dir, err)
 	}
 	defer store.Close()
 
-	branches, err := store.OrphanRunBranches(ctx, threads)
+	listed, err := store.OrphanRunBranches(ctx, threads)
+	if err != nil {
+		return nil, fmt.Errorf("listing orphan run branches in %s: %w", dir, err)
+	}
+	if len(listed) == 0 {
+		return nil, nil
+	}
+	started, err := checkpoints.Threads(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing threads, so no run branch in %s was swept: %w", dir, err)
+	}
+	orphans, err := store.OrphanRunBranches(ctx, slices.Concat(threads, started))
 	if err != nil {
 		return nil, fmt.Errorf("listing orphan run branches in %s: %w", dir, err)
 	}
 	var swept []string
 	var errs []error
-	for _, branch := range branches {
+	for _, branch := range listed {
+		if !slices.Contains(orphans, branch) {
+			continue
+		}
 		if err := store.Discard(ctx, memory.Run{Branch: branch}); err != nil {
 			errs = append(errs, fmt.Errorf("discarding %s in %s: %w", branch, dir, err))
 			continue

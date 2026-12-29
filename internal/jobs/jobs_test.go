@@ -252,3 +252,35 @@ func TestLongOutputKeepsItsEnds(t *testing.T) {
 		t.Errorf("clipped to %d bytes, opening %q and ending %q", len(got), got[:10], got[len(got)-10:])
 	}
 }
+
+// Workers that ask for certain priorities get only those, and workers that
+// ask at the same moment get different jobs.
+func TestWorkersClaimOnlyTheirOwnPrioritiesAndNeverTheSameJob(t *testing.T) {
+	s, ctx := fresh(t), context.Background()
+	for range 20 {
+		submit(t, s, Spec{Priority: Scheduled})
+	}
+	if j, ok, err := s.Claim(ctx, Chat, Approved); ok || err != nil {
+		t.Fatalf("a conversation worker was given %+v (err %v), want nothing", j, err)
+	}
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		seen = map[int64]int{}
+	)
+	for range 20 {
+		wg.Go(func() {
+			j, ok, err := s.Claim(ctx, Tidy, Scheduled)
+			if !ok || err != nil {
+				t.Errorf("Claim: ok %v, err %v", ok, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			seen[j.ID]++
+		})
+	}
+	wg.Wait()
+	if len(seen) != 20 {
+		t.Errorf("20 workers were given %d different jobs", len(seen))
+	}
+}
