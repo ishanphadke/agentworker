@@ -11,11 +11,11 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
+	"github.com/ishanphadke/agentworker/internal/jobs"
 	"github.com/ishanphadke/agentworker/internal/observability"
 	"github.com/ishanphadke/agentworker/internal/permissions"
 	"github.com/ishanphadke/agentworker/internal/scheduler"
@@ -61,6 +61,92 @@ func (c *calls) list() []string {
 	return append([]string(nil), c.seen...)
 }
 
+// stubQueue is a Queue in memory whose jobs are over as soon as they are
+// waited for, or once hold is closed when there is one.
+type stubQueue struct {
+	c    *calls
+	hold chan struct{}
+
+	mu      sync.Mutex
+	saved   []jobs.Job
+	resumed ResumeRequest
+}
+
+func (q *stubQueue) add(j jobs.Job) (jobs.Job, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, other := range q.saved {
+		if other.Thread == j.Thread && !other.Status.Over() {
+			return jobs.Job{}, fmt.Errorf("thread %s %w: job %d is %s", j.Thread, jobs.ErrBusy, other.ID, other.Status)
+		}
+	}
+	j.ID, j.Status, j.Created = int64(len(q.saved)+1), jobs.Waiting, time.Date(2026, 9, 15, 12, 0, 0, 0, time.UTC)
+	q.saved = append(q.saved, j)
+	return j, nil
+}
+
+func (q *stubQueue) SubmitRun(ctx context.Context, r RunRequest) (jobs.Job, error) {
+	q.c.add("run " + r.Definition)
+	thread := r.Thread
+	if thread == "" {
+		thread = "t-new"
+	}
+	return q.add(jobs.Job{Exit: 3, Spec: jobs.Spec{Thread: thread, Kind: "run", Definition: r.Definition}})
+}
+
+func (q *stubQueue) SubmitResume(ctx context.Context, thread string, r ResumeRequest) (jobs.Job, error) {
+	q.c.add("resume " + thread + " " + r.Route)
+	q.mu.Lock()
+	q.resumed = r
+	q.mu.Unlock()
+	return q.add(jobs.Job{Spec: jobs.Spec{Thread: thread, Kind: "resume", Priority: jobs.Approved, Definition: r.Definition}})
+}
+
+func (q *stubQueue) Wait(ctx context.Context, id int64) (jobs.Job, error) {
+	if q.hold != nil {
+		select {
+		case <-q.hold:
+		case <-ctx.Done():
+			j, _ := q.Get(ctx, id)
+			return j, ctx.Err()
+		}
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	j := &q.saved[id-1]
+	j.Status, j.Finished = jobs.Done, j.Created.Add(time.Minute)
+	j.Stdout, j.Stderr = fmt.Sprintf("running %q\n", j.Definition), "a warning\n"
+	return *j, nil
+}
+
+func (q *stubQueue) Get(ctx context.Context, id int64) (jobs.Job, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if id > int64(len(q.saved)) {
+		return jobs.Job{}, fmt.Errorf("job %d: %w", id, jobs.ErrNotFound)
+	}
+	return q.saved[id-1], nil
+}
+
+func (q *stubQueue) List(ctx context.Context, f jobs.Filter) ([]jobs.Job, error) {
+	q.c.add(fmt.Sprintf("list %v %s", f.Statuses, f.Thread))
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return append([]jobs.Job(nil), q.saved...), nil
+}
+
+func (q *stubQueue) Answer(ctx context.Context, id int64, a jobs.Action) (jobs.Job, error) {
+	j, err := q.Get(ctx, id)
+	if err != nil {
+		return j, err
+	}
+	if j.Status != jobs.Interrupted {
+		return j, fmt.Errorf("job %d: %w", id, jobs.ErrNotInterrupted)
+	}
+	q.c.add(fmt.Sprintf("answer %d %s", id, a))
+	return j, nil
+}
+
 // stubBackend is a Backend whose every function records the call and
 // answers something recognisable, so a test can see what reached it.
 func stubBackend(c *calls) Backend {
@@ -81,17 +167,7 @@ func stubBackend(c *calls) Backend {
 				Verdict: permissions.VerdictAllow, Rule: mustRule("uppercase(hello*)"), Outcome: observability.OutcomeRan},
 			{SessionID: "other", Seq: 0, Tool: "system_prompt", Verdict: permissions.VerdictAllow, Ref: "abc"},
 		}},
-		Run: func(r RunRequest, stdout, stderr io.Writer) (string, int) {
-			c.add("run " + r.Definition)
-			fmt.Fprintf(stdout, "running %q\n", r.Definition)
-			fmt.Fprintln(stderr, "a warning")
-			return "t-new", 3
-		},
-		Resume: func(thread string, r ResumeRequest, stdout, stderr io.Writer) int {
-			c.add("resume " + thread + " " + r.Route)
-			fmt.Fprintf(stdout, "resuming %s\n", thread)
-			return 0
-		},
+		Queue: &stubQueue{c: c},
 		Validate: func(r ValidateRequest, stdout, stderr io.Writer) int {
 			c.add("validate " + r.Definition + " models=" + r.Models)
 			fmt.Fprintf(stdout, "%s is valid\n", r.Definition)
@@ -172,8 +248,7 @@ func TestNewRefusesAnIncompleteBackend(t *testing.T) {
 	breaks := map[string]func(*Backend){
 		"Inbox":    func(b *Backend) { b.Inbox = nil },
 		"Spans":    func(b *Backend) { b.Spans = nil },
-		"Run":      func(b *Backend) { b.Run = nil },
-		"Resume":   func(b *Backend) { b.Resume = nil },
+		"Queue":    func(b *Backend) { b.Queue = nil },
 		"Validate": func(b *Backend) { b.Validate = nil },
 		"Schedule": func(b *Backend) { b.Schedule = nil },
 	}
@@ -201,6 +276,9 @@ func TestEveryRequestIsRefusedWithoutTheToken(t *testing.T) {
 		{"POST", "/runs", `{"definition":"x.yaml"}`},
 		{"GET", "/validate?definition=x.yaml", ""},
 		{"GET", "/schedule", ""},
+		{"GET", "/jobs", ""},
+		{"GET", "/jobs/1", ""},
+		{"POST", "/jobs/1/answer", `{"action":"continue"}`},
 		{"GET", "/no-such-route", ""},
 	}
 	for _, r := range routes {
@@ -332,12 +410,11 @@ func TestSpansReportsAStoreItCannotRead(t *testing.T) {
 	}
 }
 
-// A run is the request handed to the backend as "agent run" would be
-// invoked, and the report is the thread it ran as, the exit code and what
-// it printed.
+// A run that is waited for answers with the report: the thread it ran as,
+// the exit code and what it printed.
 func TestRunReportsTheThreadExitAndOutput(t *testing.T) {
 	ts, c := serve(t)
-	status, body := call(t, ts, "POST", "/runs", `{"definition":"/tmp/shout.yaml","set":["parts=[\"hi\"]"],"allow":["uppercase(hi*)"]}`, testToken)
+	status, body := call(t, ts, "POST", "/runs?wait=true", `{"definition":"/tmp/shout.yaml","set":["parts=[\"hi\"]"],"allow":["uppercase(hi*)"]}`, testToken)
 	if status != http.StatusOK {
 		t.Fatalf("status %d\n%s", status, body)
 	}
@@ -381,12 +458,7 @@ func TestRunRefusesABadRequestBeforeRunning(t *testing.T) {
 func TestResumeCarriesTheAnswerAndTellsOmittedFromEmpty(t *testing.T) {
 	c := &calls{}
 	b := stubBackend(c)
-	var got ResumeRequest
-	b.Resume = func(thread string, r ResumeRequest, stdout, stderr io.Writer) int {
-		got = r
-		c.add("resume " + thread)
-		return 0
-	}
+	q := b.Queue.(*stubQueue)
 	h, err := New(b, testToken)
 	if err != nil {
 		t.Fatal(err)
@@ -394,14 +466,15 @@ func TestResumeCarriesTheAnswerAndTellsOmittedFromEmpty(t *testing.T) {
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	status, body := call(t, ts, "POST", "/threads/t-1/resume",
+	status, body := call(t, ts, "POST", "/threads/t-1/resume?wait=true",
 		`{"definition":"/tmp/shout.yaml","route":"approve","at":2,"grant":true,"model_url":"","models":"/etc/m.yaml"}`, testToken)
 	if status != http.StatusOK {
 		t.Fatalf("status %d\n%s", status, body)
 	}
-	if seen := c.list(); len(seen) != 1 || seen[0] != "resume t-1" {
+	if seen := c.list(); len(seen) != 1 || seen[0] != "resume t-1 approve" {
 		t.Errorf("backend saw %v", seen)
 	}
+	got := q.resumed
 	if got.Route != "approve" || got.At == nil || *got.At != 2 || !got.Grant {
 		t.Errorf("resume request = %+v", got)
 	}
@@ -439,70 +512,77 @@ func TestResumeRefusesABadRequestBeforeAnswering(t *testing.T) {
 	}
 }
 
-// One run or resume at a time: a second request while one is in flight
-// is refused at once, naming what is running, and reaches nothing. The
-// slot frees when the first finishes.
-func TestASecondRunIsRefusedWhileOneIsInFlight(t *testing.T) {
+// Asking for work saves it and answers at once with the job, whatever else
+// is running, and the job can be asked after. A thread with unfinished work
+// is the one refusal.
+func TestARunIsSavedAndAnsweredAtOnce(t *testing.T) {
 	c := &calls{}
 	b := stubBackend(c)
-	started := make(chan struct{})
-	finish := make(chan struct{})
-	// Only the first run blocks. A later one that reaches the backend is
-	// the failure this test exists to catch, and it answers at once so
-	// the assertion below reports it rather than a hang.
-	var runs atomic.Int32
-	b.Run = func(r RunRequest, stdout, stderr io.Writer) (string, int) {
-		c.add("run " + r.Definition)
-		if runs.Add(1) > 1 {
-			return "t-2", 0
-		}
-		close(started)
-		<-finish
-		return "t-1", 0
+	q := b.Queue.(*stubQueue)
+	q.hold = make(chan struct{})
+	ts := serveBackend(t, b)
+
+	status, body := call(t, ts, "POST", "/runs", `{"definition":"/tmp/long.yaml","thread":"t-1"}`, testToken)
+	if status != http.StatusAccepted {
+		t.Fatalf("status %d, want 202\n%s", status, body)
 	}
-	h, err := New(b, testToken)
-	if err != nil {
+	var j Job
+	decodeInto(t, body, &j)
+	if j.ID != 1 || j.Thread != "t-1" || j.Status != "waiting" || j.Kind != "run" || j.Priority != "chat" || j.Exit != nil {
+		t.Errorf("job = %+v\n%s", j, body)
+	}
+	if status, body = call(t, ts, "POST", "/threads/t-9/resume", `{"definition":"/tmp/x.yaml","route":"approve"}`, testToken); status != http.StatusAccepted {
+		t.Errorf("a resume beside a run: status %d, want 202\n%s", status, body)
+	}
+	status, body = call(t, ts, "POST", "/runs", `{"definition":"/tmp/long.yaml","thread":"t-1"}`, testToken)
+	if status != http.StatusConflict || !strings.Contains(body, "job 1 is waiting") {
+		t.Errorf("a second run on one thread: status %d, want 409 naming the job\n%s", status, body)
+	}
+
+	close(q.hold)
+	if _, err := q.Wait(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(h)
-	defer ts.Close()
-	// Deferred after ts.Close so it runs first: a failure that leaves the
-	// first run blocked would otherwise hang ts.Close, which waits for
-	// every request in flight.
-	finished := false
-	defer func() {
-		if !finished {
-			close(finish)
-		}
-	}()
-
-	first := make(chan int, 1)
-	go func() {
-		status, _ := call(t, ts, "POST", "/runs", `{"definition":"/tmp/long.yaml"}`, testToken)
-		first <- status
-	}()
-	<-started
-
-	status, body := call(t, ts, "POST", "/runs", `{"definition":"/tmp/other.yaml"}`, testToken)
-	if status != http.StatusConflict || !strings.Contains(body, "run of /tmp/long.yaml is in flight") {
-		t.Errorf("second run: status %d, want 409 naming the first\n%s", status, body)
+	status, body = call(t, ts, "GET", "/jobs/1", "", testToken)
+	j = Job{}
+	decodeInto(t, body, &j)
+	if status != http.StatusOK || j.Status != "done" || j.Exit == nil || *j.Exit != 3 || !strings.Contains(j.Stdout, "running") {
+		t.Errorf("the finished job: status %d %+v", status, j)
 	}
-	status, body = call(t, ts, "POST", "/threads/t-9/resume", `{"definition":"/tmp/x.yaml","route":"approve"}`, testToken)
-	if status != http.StatusConflict {
-		t.Errorf("a resume during a run: status %d, want 409\n%s", status, body)
+
+	// A list is for finding a job, so it leaves out what each printed.
+	status, body = call(t, ts, "GET", "/jobs?status=done&thread=t-1", "", testToken)
+	if status != http.StatusOK || strings.Contains(body, "stdout") {
+		t.Errorf("list: status %d\n%s", status, body)
+	}
+	if seen := c.list(); seen[len(seen)-1] != "list [done] t-1" {
+		t.Errorf("the filter did not reach the queue: %v", seen)
+	}
+}
+
+// What the job routes refuse, each with the status that says whose mistake
+// it is.
+func TestTheJobRoutesRefuse(t *testing.T) {
+	ts, c := serve(t)
+	call(t, ts, "POST", "/runs", `{"definition":"/tmp/a.yaml"}`, testToken)
+	for _, tt := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"GET", "/jobs?status=asleep", "", http.StatusBadRequest},
+		{"GET", "/jobs/zero", "", http.StatusBadRequest},
+		{"GET", "/jobs/99", "", http.StatusNotFound},
+		{"POST", "/jobs/1/answer", `{"action":"retry"}`, http.StatusBadRequest},
+		{"POST", "/jobs/1/answer", `{"action":"continue"}`, http.StatusConflict},
+		{"POST", "/jobs/99/answer", `{"action":"continue"}`, http.StatusNotFound},
+		{"POST", "/runs?wait=perhaps", `{"definition":"/tmp/b.yaml"}`, http.StatusBadRequest},
+	} {
+		if status, body := call(t, ts, tt.method, tt.path, tt.body, testToken); status != tt.status {
+			t.Errorf("%s %s %s: status %d, want %d\n%s", tt.method, tt.path, tt.body, status, tt.status, body)
+		}
 	}
 	if seen := c.list(); len(seen) != 1 {
-		t.Errorf("a refused request reached the backend: %v", seen)
-	}
-
-	close(finish)
-	finished = true
-	if got := <-first; got != http.StatusOK {
-		t.Errorf("first run: status %d, want 200", got)
-	}
-	status, body = call(t, ts, "POST", "/threads/t-9/resume", `{"definition":"/tmp/x.yaml","route":"approve"}`, testToken)
-	if status != http.StatusOK {
-		t.Errorf("after the run finished a resume was refused: status %d\n%s", status, body)
+		t.Errorf("a refused request reached the queue: %v", seen)
 	}
 }
 
@@ -579,62 +659,6 @@ func TestUnknownRoutesAndMethods(t *testing.T) {
 	}
 }
 
-// Two runs launched together, with nothing between them: the losing
-// request reads what the winning one is recording, and only the run slot
-// stands between the two. This is the shape production has. The test
-// above does not have it, because its stub signals after the slot is
-// taken, which orders the winner's write before the loser's read and
-// hides a race under -race that a real pair of clients would find.
-func TestTwoConcurrentRunsRaceOnNothing(t *testing.T) {
-	c := &calls{}
-	b := stubBackend(c)
-	// The winner blocks here until the test frees it, so the first
-	// answer back is the loser's refusal. Nothing is signalled from
-	// inside the run: a signal here is the happens-before edge this test
-	// exists to do without.
-	free := make(chan struct{})
-	b.Run = func(r RunRequest, stdout, stderr io.Writer) (string, int) {
-		<-free
-		return "t-1", 0
-	}
-	h, err := New(b, testToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts := httptest.NewServer(h)
-	defer ts.Close()
-
-	var once sync.Once
-	release := func() { once.Do(func() { close(free) }) }
-	defer release()
-
-	start := make(chan struct{})
-	statuses := make(chan int, 2)
-	for _, def := range []string{"/tmp/a.yaml", "/tmp/b.yaml"} {
-		go func() {
-			<-start
-			status, _ := call(t, ts, "POST", "/runs", `{"definition":"`+def+`"}`, testToken)
-			statuses <- status
-		}()
-	}
-	close(start)
-
-	var refused int
-	select {
-	case refused = <-statuses:
-	case <-time.After(30 * time.Second):
-		release()
-		t.Fatal("neither of two concurrent runs answered: one should have been refused at once")
-	}
-	if refused != http.StatusConflict {
-		t.Errorf("the request that did not get the slot: status %d, want 409", refused)
-	}
-	release()
-	if got := <-statuses; got != http.StatusOK {
-		t.Errorf("the request that got the slot: status %d, want 200", got)
-	}
-}
-
 // A thread id is one path segment, whatever the caller sends. The id is
 // the path a resume writes the thread's grants to, so one that climbs
 // out of the home writes the grant out of it, with no rule evaluated,
@@ -672,7 +696,7 @@ func TestAThreadIdIsOnePathSegment(t *testing.T) {
 		t.Error("an empty thread in the path was served")
 	}
 	status, body := call(t, ts, "POST", "/runs", `{"definition":"x.yaml","thread":""}`, testToken)
-	if status != http.StatusOK {
+	if status != http.StatusAccepted {
 		t.Errorf("a run with no thread was refused: status %d\n%s", status, body)
 	}
 

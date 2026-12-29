@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -94,7 +95,15 @@ func Mount(ctx context.Context, cfg Config, reserved map[string]string, stderr i
 				return nil, fmt.Errorf("mcp: servers %q and %q both offer a tool named %q, and a call naming it could reach either", other, name, t.Name)
 			}
 			offeredBy[t.Name] = name
-			m.tools = append(m.tools, adapt(session, name, t))
+			tool := adapt(session, name, t)
+			tool.Repeatable = slices.Contains(cfg.Servers[name].Repeatable, t.Name)
+			m.tools = append(m.tools, tool)
+		}
+		for _, repeatable := range cfg.Servers[name].Repeatable {
+			if offeredBy[repeatable] != name {
+				m.Close()
+				return nil, fmt.Errorf("mcp: server %q is configured with %q as repeatable, and offers no tool by that name", name, repeatable)
+			}
 		}
 	}
 	return m, nil

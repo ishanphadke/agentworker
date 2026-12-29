@@ -62,16 +62,12 @@ type Event struct {
 // stream is GET /threads/{thread}/stream: the thread's events as they
 // happen, in the text/event-stream format.
 //
-// It does not take the run slot. A stream of a running thread that
-// waited for the run to finish would be a recording, and one requested
-// while a run is in flight is the case the endpoint exists for; it
-// reads nothing the run writes, so there is nothing for the slot to
-// protect.
+// It does not go through the queue. A stream of a running thread that
+// waited for the run to finish would be a recording.
 //
-// A thread that is not running is not refused. Subscribing and then
-// starting the run is the only order a client can watch a run from its
-// first token, since POST /runs holds its connection until the run
-// finishes.
+// A thread that is not running is not refused. Subscribing and then asking
+// for the run is the order that is sure to carry its first token, and a
+// run still waiting its turn is worth subscribing to.
 //
 // The id is judged by checkThread all the same, as it is on every other
 // {thread} route. It keys a subscription here rather than a file, which

@@ -341,36 +341,26 @@ func TestStreamTakesOnlyAGet(t *testing.T) {
 	}
 }
 
-// The stream does not take the run slot. Watching a run is the whole
-// point of the endpoint, and a stream queued behind the run it is
-// watching would deliver the run's events after the run had finished.
+// The stream does not go through the queue. Watching a run is the whole
+// point of the endpoint, and a stream queued behind the run it is watching
+// would deliver the run's events after the run had finished.
 func TestStreamRunsAlongsideARunInFlight(t *testing.T) {
-	c := &calls{}
 	s := &streamed{ch: make(chan Event)}
-	b := stubBackend(c)
+	b := stubBackend(&calls{})
 	b.Events = s.subscribe
-	started, finish := make(chan struct{}), make(chan struct{})
-	b.Run = func(r RunRequest, stdout, stderr io.Writer) (string, int) {
-		close(started)
-		<-finish
-		return "t-1", 0
-	}
+	hold := make(chan struct{})
+	b.Queue.(*stubQueue).hold = hold
 	ts := serveBackend(t, b)
-	finished := false
-	defer func() {
-		if !finished {
-			close(finish)
-		}
-	}()
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
 
 	ran := make(chan int, 1)
 	go func() {
-		status, _ := call(t, ts, "POST", "/runs", `{"definition":"/tmp/long.yaml"}`, testToken)
+		status, _ := call(t, ts, "POST", "/runs?wait=true", `{"definition":"/tmp/long.yaml"}`, testToken)
 		ran <- status
 	}()
-	<-started
 
-	res, _ := open(t, ts, "/threads/t-1/stream")
+	res, _ := open(t, ts, "/threads/t-new/stream")
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("a stream during a run: status %d, want 200", res.StatusCode)
 	}
@@ -379,9 +369,13 @@ func TestStreamRunsAlongsideARunInFlight(t *testing.T) {
 	if got := readEvent(t, br); !strings.Contains(got, "mid-run") {
 		t.Errorf("an event published during the run did not arrive: %q", got)
 	}
+	select {
+	case got := <-ran:
+		t.Fatalf("the run answered %d before it was over", got)
+	default:
+	}
 
-	close(finish)
-	finished = true
+	release()
 	if got := <-ran; got != http.StatusOK {
 		t.Errorf("the run: status %d, want 200", got)
 	}

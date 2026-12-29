@@ -129,6 +129,7 @@ func DocumentExtractTool(root string) Tool {
 	return Tool{
 		Name:        "document_extract",
 		Description: "Read a plain-text or Markdown document from disk as text.",
+		Repeatable:  true,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

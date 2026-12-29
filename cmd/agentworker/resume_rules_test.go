@@ -383,13 +383,13 @@ func TestUpResumeKeepsTheRunsDeny(t *testing.T) {
 	client := backendServer(t, home)
 
 	var run server.Report
-	client.json("POST", "/runs", `{"definition":`+quoted(path)+`,"thread":"api-deny","permissions":`+quoted(allowAddFile(t))+`,"deny":["add"],"set":["word=hello","a=2","b=3"]}`, &run)
+	client.json("POST", "/runs?wait=true", `{"definition":`+quoted(path)+`,"thread":"api-deny","permissions":`+quoted(allowAddFile(t))+`,"deny":["add"],"set":["word=hello","a=2","b=3"]}`, &run)
 	if run.Exit != exitParked {
 		t.Fatalf("run exit = %d, want %d (parked)\nstdout:\n%s\nstderr:\n%s", run.Exit, exitParked, run.Stdout, run.Stderr)
 	}
 
 	var resumed server.Report
-	client.json("POST", "/threads/api-deny/resume", `{"definition":`+quoted(path)+`,"route":"approve"}`, &resumed)
+	client.json("POST", "/threads/api-deny/resume?wait=true", `{"definition":`+quoted(path)+`,"route":"approve"}`, &resumed)
 	if resumed.Exit == 0 || sumWritten.MatchString(resumed.Stdout) || !strings.Contains(resumed.Stdout+resumed.Stderr, `tool "add" denied`) {
 		t.Fatalf("the API's resume ran the call the run denied: exit %d\nstdout:\n%s\nstderr:\n%s", resumed.Exit, resumed.Stdout, resumed.Stderr)
 	}
