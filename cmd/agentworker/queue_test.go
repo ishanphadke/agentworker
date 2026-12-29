@@ -18,6 +18,7 @@ import (
 	"github.com/ishanphadke/agentworker/internal/engine"
 	"github.com/ishanphadke/agentworker/internal/jobs"
 	"github.com/ishanphadke/agentworker/internal/mcp/mcptest"
+	"github.com/ishanphadke/agentworker/internal/memory"
 	"github.com/ishanphadke/agentworker/internal/server"
 )
 
@@ -119,9 +120,10 @@ func writeCountedMCP(t *testing.T, home, extra string) func() int {
 }
 
 // The acceptance for e3.7, over a real SIGKILL. The daemon dies inside a
-// tool call with two jobs waiting behind it. The next daemon runs the two
-// waiting jobs, does not make the call again, and says what it is unsure
-// of. Only a person's answer makes the call a second time.
+// tool call on every conversation worker, with two jobs waiting behind them.
+// The next daemon runs the two waiting jobs, makes none of the calls again,
+// and says what it is unsure of. Only a person's answer makes a call a
+// second time.
 func TestAForcedStopKeepsWaitingJobsAndAsksBeforeRepeatingACall(t *testing.T) {
 	home := t.TempDir()
 	writeSchedule(t, home, "schedules: []\n")
@@ -129,12 +131,16 @@ func TestAForcedStopKeepsWaitingJobsAndAsksBeforeRepeatingACall(t *testing.T) {
 	slow, shout := write(t, "slow.yaml", slowDef), write(t, "shout.yaml", shoutDef)
 
 	d := startKillable(t, home)
-	acting := d.submit(`{"definition":` + quoted(slow) + `,"set":["ms=2000"],"allow":["fake_sleep"]}`)
+	var inCall []server.Job
+	for range conversations {
+		inCall = append(inCall, d.submit(`{"definition":`+quoted(slow)+`,"set":["ms=4000"],"allow":["fake_sleep"]}`))
+	}
+	acting := inCall[0]
 	waiting := []server.Job{
 		d.submit(`{"definition":` + quoted(shout) + `,"set":["parts=[\"one\"]"],"allow":["uppercase"]}`),
 		d.submit(`{"definition":` + quoted(shout) + `,"set":["parts=[\"two\"]"],"allow":["uppercase"]}`),
 	}
-	eventually(t, "the daemon never made the call", func() bool { return calls() == 1 })
+	eventually(t, "the daemon never made the calls", func() bool { return calls() == conversations })
 	d.kill()
 
 	d = startKillable(t, home)
@@ -143,14 +149,17 @@ func TestAForcedStopKeepsWaitingJobsAndAsksBeforeRepeatingACall(t *testing.T) {
 			t.Errorf("a job that was waiting ended as %+v, want its own thread and %s", j, want)
 		}
 	}
+	for _, j := range inCall {
+		d.until(j.ID, "interrupted")
+	}
 	asking := d.until(acting.ID, "interrupted")
-	for _, want := range []string{`fake_sleep({"ms":2000})`, "may already have happened"} {
+	for _, want := range []string{`fake_sleep({"ms":4000})`, "may already have happened"} {
 		if !strings.Contains(asking.Reason, want) {
 			t.Errorf("the job does not say %q:\n%s", want, asking.Reason)
 		}
 	}
-	if n := calls(); n != 1 {
-		t.Errorf("the interrupted call was made %d times with nobody asked, want 1", n)
+	if n := calls(); n != conversations {
+		t.Errorf("the interrupted calls were made %d times with nobody asked, want %d", n, conversations)
 	}
 
 	// Its thread is held, so nothing else can be run on top of the doubt.
@@ -163,8 +172,8 @@ func TestAForcedStopKeepsWaitingJobsAndAsksBeforeRepeatingACall(t *testing.T) {
 	if j := d.until(acting.ID, "done"); !strings.Contains(j.Stdout, `fake_sleep = "woke"`) {
 		t.Errorf("the continued run did not finish its work:\n%s\n%s", j.Stdout, j.Stderr)
 	}
-	if n := calls(); n != 2 {
-		t.Errorf("the call was made %d times, want the cut-off one and the one that was approved", n)
+	if n := calls(); n != conversations+1 {
+		t.Errorf("the calls were made %d times, want the %d cut off and the one that was approved", n, conversations)
 	}
 	d.stop()
 }
@@ -451,9 +460,9 @@ func TestAnInterruptedRunIsNotContinuedUnderAChangedDefinition(t *testing.T) {
 }
 
 // A clean stop leaves what was waiting in line, and the next daemon runs
-// it. The job in flight is told to stop and says it was cancelled.
+// it. The jobs in flight are told to stop and say they were cancelled.
 func TestACleanStopLeavesWaitingJobsWaiting(t *testing.T) {
-	reached := make(chan struct{}, 1)
+	reached := make(chan struct{}, conversations)
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		reached <- struct{}{}
@@ -463,9 +472,15 @@ func TestACleanStopLeavesWaitingJobsWaiting(t *testing.T) {
 	home := t.TempDir()
 	writeSchedule(t, home, "schedules: []\n")
 	d, a, _ := startUp(t, home)
-	inFlight := a.submit(`{"definition":` + quoted(write(t, "slow.yaml", modelDef)) + `,"model_url":` + quoted(model.URL) + `}`)
+	slow := write(t, "slow.yaml", modelDef)
+	var inFlight []server.Job
+	for range conversations {
+		inFlight = append(inFlight, a.submit(`{"definition":`+quoted(slow)+`,"model_url":`+quoted(model.URL)+`}`))
+	}
 	waiting := a.submit(`{"definition":` + quoted(write(t, "shout.yaml", shoutDef)) + `,"set":["parts=[\"later\"]"],"allow":["uppercase"]}`)
-	<-reached
+	for range conversations {
+		<-reached
+	}
 	if code, _, stderr := d.stop(); code != 0 {
 		t.Fatalf("up exited %d\n%s", code, stderr)
 	}
@@ -475,11 +490,12 @@ func TestACleanStopLeavesWaitingJobsWaiting(t *testing.T) {
 	if j := a.until(waiting.ID, "done"); !strings.Contains(j.Stdout, `"LATER"`) || j.Attempts != 1 {
 		t.Errorf("the waiting job ended as %+v", j)
 	}
-	a.until(inFlight.ID, "cancelled")
+	for _, j := range inFlight {
+		a.until(j.ID, "cancelled")
+	}
 }
 
-// What the schedule fires goes through the same line as what the API is
-// asked for, so the two never run at once.
+// What the schedule fires is saved and listed like what the API is asked for.
 func TestScheduledRunsAreJobs(t *testing.T) {
 	home := t.TempDir()
 	path := write(t, "shout.yaml", strings.Replace(shoutDef, "  shout:\n    kind: tool\n    tool: uppercase\n    args:\n      text: brief\n", "  shout:\n    kind: function\n    fn: assemble_brief\n    args:\n      parts: parts\n", 1))
@@ -519,8 +535,8 @@ func TestAPanickingJobDoesNotStopTheQueue(t *testing.T) {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	first, _ := store.Submit(ctx, jobs.Spec{Kind: kindHousekeeping})
-	second, _ := store.Submit(ctx, jobs.Spec{Kind: kindHousekeeping})
+	first, _ := store.Submit(ctx, jobs.Spec{Kind: kindHousekeeping, Priority: jobs.Scheduled})
+	second, _ := store.Submit(ctx, jobs.Spec{Kind: kindHousekeeping, Priority: jobs.Scheduled})
 	q.start(ctx)
 	defer func() { cancel(); <-q.done }()
 	if j, err := q.Wait(ctx, first.ID); err != nil || j.Status != jobs.Failed || !strings.Contains(j.Stderr, "bad job") {
@@ -528,5 +544,145 @@ func TestAPanickingJobDoesNotStopTheQueue(t *testing.T) {
 	}
 	if j, err := q.Wait(ctx, second.ID); err != nil || j.Status != jobs.Done {
 		t.Errorf("the next job = %+v, %v", j, err)
+	}
+}
+
+// The acceptance for e3.2. Three price checks are queued, the first of them
+// stuck in its model call with the memory store open. What a person asks for
+// starts within a second, finishes, and writes to that same memory, while
+// the price checks still take their turns one at a time.
+func TestAPersonDoesNotWaitForTheBackground(t *testing.T) {
+	reached, release := make(chan struct{}, 3), make(chan struct{})
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		reached <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		http.Error(w, "enough", http.StatusBadRequest)
+	}))
+	t.Cleanup(model.Close)
+
+	home, mem := t.TempDir(), t.TempDir()
+	check := write(t, "prices.yaml", modelDef)
+	var schedules strings.Builder
+	for i := range 3 {
+		fmt.Fprintf(&schedules, "  - {name: prices-%d, every: 1h, definition: %s, model_url: %s, memory_dir: %s, memory_group: notes}\n", i, check, model.URL, mem)
+	}
+	writeSchedule(t, home, "schedules:\n"+schedules.String())
+	d, a, _ := startUp(t, home)
+	defer d.stop()
+	d.waitFor("job prices-2: queued as job")
+	select {
+	case <-reached:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("no price check reached its model:\n%s", d.out.String())
+	}
+
+	asked := a.submit(`{"definition":` + quoted(write(t, "remember.yaml", memUpdateDef)) + `,"memory_dir":` + quoted(mem) +
+		`,"memory_group":"notes","set":["group=notes","tier=block","label=persona","content=curious"]}`)
+	j := a.until(asked.ID, "done")
+	if waited := j.Started.Sub(j.Created); waited > time.Second {
+		t.Errorf("what a person asked for waited %v to start, want under 1s", waited)
+	}
+
+	count := func() map[string]int {
+		var list []server.Job
+		a.json("GET", "/jobs", "", &list)
+		n := map[string]int{}
+		for _, j := range list {
+			if strings.HasPrefix(j.Schedule, "prices-") {
+				n[j.Status]++
+			}
+		}
+		return n
+	}
+	if n := count(); n["running"] != 1 || n["waiting"] != 2 {
+		t.Errorf("price checks are %v, want one running and two waiting", n)
+	}
+	close(release)
+	eventually(t, "the price checks never ended", func() bool { return count()["failed"] == 3 })
+}
+
+// The other half of it: two runs in flight at once, each being watched, and
+// neither watcher gets a word of the other's.
+func TestTwoRunsWatchedAtOnceKeepTheirOutputApart(t *testing.T) {
+	// Each answer is held until both runs are in their model call, so the
+	// two streams are open together, and is sent in many pieces.
+	var arrived atomic.Int32
+	both := make(chan struct{})
+	speak := func(word string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			if arrived.Add(1) == 2 {
+				close(both)
+			}
+			select {
+			case <-both:
+			case <-time.After(20 * time.Second):
+				t.Error("the two runs were never in their model calls together")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			pieces := []string{`{"summary":"`}
+			for range 50 {
+				pieces = append(pieces, word+" ")
+			}
+			for _, piece := range append(pieces, `"}`) {
+				chunk, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": piece}}}})
+				fmt.Fprintf(w, "data: %s\n\n", chunk)
+				w.(http.Flusher).Flush()
+			}
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+
+	a := backendServer(t, t.TempDir())
+	path := write(t, "steps.yaml", stepsDef)
+	streams := map[string]func() []server.Event{}
+	for _, word := range []string{"apple", "pear"} {
+		streams[word] = watch(t, a, word)
+		a.submit(fmt.Sprintf(`{"definition":%q,"thread":%q,"model_url":%q,"set":["a=1","b=2"],"allow":["add","uppercase"]}`, path, word, speak(word)))
+	}
+	for word, stream := range streams {
+		evs := stream()
+		if got, want := text(evs, "think"), `{"summary":"`+strings.Repeat(word+" ", 50)+`"}`; got != want {
+			t.Errorf("%s's watcher got %q", word, got)
+		}
+		if got, want := shape(evs), []string{"node count", "node think <-next", "52 delta(s)", "node shout <-next", "done"}; !equalStrings(got, want) {
+			t.Errorf("%s's stream went %v, want %v", word, got, want)
+		}
+	}
+}
+
+// A run can start while housekeeping is sweeping, after it read which
+// threads exist. That run's branch is not an orphan.
+func TestTheMemorySweepSparesARunThatJustStarted(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	cp := engine.NewMemoryCheckpointer()
+	if _, err := cp.Save(ctx, &engine.Checkpoint{ThreadID: "just-started", Status: engine.StatusRunning}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := memory.OpenShared(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.CreateGroup(ctx, "notes"); err != nil {
+		t.Fatal(err)
+	}
+	branch := map[string]string{}
+	for _, thread := range []string{"just-started", "long-gone"} {
+		run, err := s.Fork(ctx, "notes", thread)
+		if err != nil {
+			t.Fatal(err)
+		}
+		branch[thread] = run.Branch
+	}
+	swept, err := sweepStore(ctx, dir, nil, cp)
+	if err != nil || !equalStrings(swept, []string{branch["long-gone"]}) {
+		t.Errorf("swept %v (err %v), want only %s", swept, err, branch["long-gone"])
 	}
 }

@@ -134,6 +134,10 @@ type Store struct {
 	// file could not be written, so Close does not remove one it did not
 	// place.
 	holderPath string
+
+	// release gives back a handle OpenShared handed out, and is nil on
+	// one from Open, which Close closes outright.
+	release func() error
 }
 
 // Open opens or creates the memory store in dir. If another handle still
@@ -418,8 +422,12 @@ func (s *Store) init(ctx context.Context) error {
 }
 
 // Close releases the store and the directory's lock once any operation
-// in flight has finished.
+// in flight has finished. On a handle from OpenShared it releases that
+// handle, and the store closes with the last of them.
 func (s *Store) Close() error {
+	if s.release != nil {
+		return s.release()
+	}
 	s.sem <- struct{}{}
 	defer func() { <-s.sem }()
 	// The holder file is removed before the lock frees, so a fast opener

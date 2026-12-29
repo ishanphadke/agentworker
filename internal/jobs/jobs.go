@@ -318,13 +318,22 @@ func (s *Store) busy(ctx context.Context, spec Spec) error {
 	return fmt.Errorf("%s %w: job %d is %s", what, ErrBusy, id, status)
 }
 
-// Claim starts the next waiting job and returns it, or false when nothing
-// waits. The row says running before the caller does anything.
-func (s *Store) Claim(ctx context.Context) (Job, bool, error) {
+// Claim starts the next waiting job of the given priorities, or of any when
+// none is given, and returns it, or false when nothing waits. The row says
+// running before the caller does anything, and it is one statement, so two
+// workers claiming together get different jobs.
+func (s *Store) Claim(ctx context.Context, of ...Priority) (Job, bool, error) {
+	waiting, args := "status = 'waiting'", []any{time.Now().UnixNano()}
+	if len(of) > 0 {
+		waiting += " AND priority IN (?" + strings.Repeat(", ?", len(of)-1) + ")"
+		for _, p := range of {
+			args = append(args, p)
+		}
+	}
 	j, err := scanJob(s.db.QueryRowContext(ctx, `
 		UPDATE jobs SET status = 'running', attempts = attempts + 1, started_at = ?, reason = ''
-		WHERE id = (SELECT id FROM jobs WHERE status = 'waiting' ORDER BY priority, id LIMIT 1)
-		RETURNING `+columns, time.Now().UnixNano()))
+		WHERE id = (SELECT id FROM jobs WHERE `+waiting+` ORDER BY priority, id LIMIT 1)
+		RETURNING `+columns, args...))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, false, nil
 	}

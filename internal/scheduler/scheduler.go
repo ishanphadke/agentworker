@@ -8,6 +8,7 @@
 // process, which is why jobs run one at a time: a run that configures
 // memory opens the store for its duration, and a second run alongside it
 // would be a second handle on a directory embedded Dolt locks exclusively.
+// The daemon has a queue and hands its due jobs to that (see Job.Submit).
 package scheduler
 
 import (

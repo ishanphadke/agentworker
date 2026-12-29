@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ishanphadke/agentworker/internal/engine"
@@ -36,13 +37,35 @@ const (
 // otherwise do so on every start.
 const maxStarts = 3
 
+// lane is a share of the queue with workers of its own, so that nothing in
+// one waits for anything in another.
+type lane struct {
+	of      []jobs.Priority
+	workers int
+}
+
+// lanes keeps a person from waiting for the machine's own work. What a
+// person asked for or answered gets several workers, since a booking they
+// approved can take minutes and the next question should not wait for it.
+// The background gets one: nobody is watching it, and more would only slow
+// the conversations, which share a model with it.
+var lanes = []lane{
+	{of: []jobs.Priority{jobs.Chat, jobs.Approved}, workers: conversations},
+	{of: []jobs.Priority{jobs.Scheduled, jobs.Tidy}, workers: 1},
+}
+
+// conversations is how many jobs a person asked for run at once.
+const conversations = 4
+
 // queuePoll is how often an idle worker looks for work it was not told of,
 // which is what "agentworker jobs continue" leaves from its own process.
 const queuePoll = 2 * time.Second
 
-// workQueue runs the daemon's jobs, one at a time: a second alongside the
-// first would be a second handle on a memory store embedded Dolt locks
-// exclusively, and the broker follows one thread.
+// workQueue runs the daemon's jobs, several at a time (see lanes). Jobs
+// running together share what the process can only open once, which is a
+// memory store (memory.OpenShared), and have everything else to
+// themselves: their own handles on the databases, their own tool servers,
+// and a thread each, since the store holds one unfinished job per thread.
 //
 // What it runs is what the commands run. A job is "agent run" or "agent
 // resume" of its payload through runDefinition and resumeDefinition, and
@@ -57,7 +80,7 @@ type workQueue struct {
 	// housekeeping is the hourly sweep, set by schedule before start.
 	housekeeping func(context.Context) error
 
-	// done is closed when the worker has returned, or when it is known
+	// done is closed when every worker has returned, or when it is known
 	// that none will start. started is read and written only by whoever
 	// starts the queue.
 	done    chan struct{}
@@ -192,10 +215,9 @@ func answerJob(ctx context.Context, store *jobs.Store, checkpoints engine.Checkp
 }
 
 // schedule turns the machine's schedule into jobs that save their firings
-// here. Housekeeping goes in the same line as everything else, because its
-// sweep opens the memory stores the runs open. It is saved first and
-// shares the schedules' priority, so it still goes ahead of one due at the
-// same moment; dreaming goes behind everything.
+// here. Housekeeping is saved first and shares the schedules' priority and
+// their one worker, so it still goes ahead of one due at the same moment;
+// dreaming goes behind them all.
 func (q *workQueue) schedule(cfg *scheduler.Config, h *scheduler.Housekeeping) []scheduler.Job {
 	ttl := cfg.CheckpointTTL
 	q.housekeeping = func(ctx context.Context) error {
@@ -281,7 +303,7 @@ func (q *workQueue) runOptionsOf(r server.RunRequest) runOptions {
 		deny:        r.Deny,
 		ask:         r.Ask,
 		allow:       r.Allow,
-		live:        q.events.live(),
+		live:        q.events.live(r.Thread),
 	}
 }
 
@@ -299,7 +321,7 @@ func (q *workQueue) resumeOptionsOf(thread string, r server.ResumeRequest) resum
 		set:    r.Set,
 		grant:  r.Grant,
 		given:  map[string]bool{},
-		live:   q.events.live(),
+		live:   q.events.live(thread),
 	}
 	if r.At != nil {
 		o.at, o.atGiven = *r.At, true
@@ -327,7 +349,13 @@ func (q *workQueue) start(ctx context.Context) {
 		if err := q.recover(ctx); err != nil {
 			fmt.Fprintf(q.stderr, "recovering interrupted jobs: %v\n", err)
 		}
-		q.work(ctx)
+		var workers sync.WaitGroup
+		for _, l := range lanes {
+			for range l.workers {
+				workers.Go(func() { q.work(ctx, l.of) })
+			}
+		}
+		workers.Wait()
 	}()
 }
 
@@ -339,7 +367,7 @@ func (q *workQueue) startNone() {
 	}
 }
 
-// stopped waits for the worker to return, and reports whether it did
+// stopped waits for the workers to return, and reports whether they did
 // before ctx ended.
 func (q *workQueue) stopped(ctx context.Context) bool {
 	select {
@@ -411,12 +439,13 @@ func (q *workQueue) doubt(ctx context.Context, j jobs.Job) (string, error) {
 	return "", nil
 }
 
-// work runs jobs until ctx ends. The one in flight is given ctx and ends
-// however it ends, and none is started after.
-func (q *workQueue) work(ctx context.Context) {
+// work is one worker: it runs jobs of the given priorities until ctx ends.
+// The one in flight is given ctx and ends however it ends, and none is
+// started after.
+func (q *workQueue) work(ctx context.Context, of []jobs.Priority) {
 	for ctx.Err() == nil {
 		changed := q.Changed()
-		j, ok, err := q.Claim(ctx)
+		j, ok, err := q.Claim(ctx, of...)
 		if err != nil && ctx.Err() == nil {
 			q.logf("the queue could not be read, trying again: %v", err)
 		}

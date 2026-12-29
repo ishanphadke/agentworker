@@ -42,7 +42,7 @@ const daemonHolderName = ".daemon"
 // to hold.
 const defaultAddr = "127.0.0.1:7317"
 
-// shutdownGrace bounds how long a stop waits for the job in flight and the
+// shutdownGrace bounds how long a stop waits for the jobs in flight and the
 // requests waiting on it. Every job is given the daemon's context, so the
 // stop reaches it and it checkpoints as cancelled well within this.
 const shutdownGrace = 30 * time.Second
@@ -223,7 +223,7 @@ func serveDaemon(ctx context.Context, o upOptions, stdout, stderr io.Writer) int
 			schedCode = 1
 		}
 	}
-	// The worker is last to be waited for and the stores close after it. A
+	// The workers are last to be waited for and the stores close after. A
 	// job that outlives the grace stays marked running, which is what the
 	// next start recovers.
 	if !queue.stopped(grace) {

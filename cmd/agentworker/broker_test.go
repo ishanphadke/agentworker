@@ -302,14 +302,14 @@ func TestAWatcherSeesOnlyItsOwnThread(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	done := b.begin("theirs")
-	b.Enter("assess", "")
-	b.Delta(models.Delta{Text: "not yours", Start: true})
-	done(0, "")
-
-	mineDone := b.begin("mine")
-	b.Enter("assess", "")
-	b.Delta(models.Delta{Text: "yours", Start: true})
+	// Both runs at once, their hooks taking turns.
+	done, theirs := b.begin("theirs"), b.live("theirs")
+	mineDone, yours := b.begin("mine"), b.live("mine")
+	yours.enter("assess", "")
+	theirs.enter("book", "")
+	theirs.delta(models.Delta{Text: "not yours", Start: true})
+	yours.delta(models.Delta{Text: "yours", Start: true})
+	done(1, "not your failure")
 	mineDone(0, "")
 
 	var got []server.Event
@@ -320,8 +320,8 @@ func TestAWatcherSeesOnlyItsOwnThread(t *testing.T) {
 	if !equalStrings(shape(got), want) {
 		t.Errorf("the watcher saw %v, want %v", shape(got), want)
 	}
-	if got[1].Text != "yours" {
-		t.Errorf("text = %q, want only this thread's", got[1].Text)
+	if got[1].Text != "yours" || got[1].Node != "assess" {
+		t.Errorf("fragment = %+v, want only this thread's, on its own node", got[1])
 	}
 }
 
@@ -361,9 +361,9 @@ func TestAWatcherThatStoppedReadingDoesNotHoldTheRunUp(t *testing.T) {
 	go func() {
 		defer close(done)
 		end := b.begin("t")
-		b.Enter("assess", "")
+		b.live("t").enter("assess", "")
 		for i := 0; i < watcherBuffer*4; i++ {
-			b.Delta(models.Delta{Text: "x"})
+			b.live("t").delta(models.Delta{Text: "x"})
 		}
 		end(0, "")
 	}()
@@ -385,8 +385,8 @@ func TestNothingIsPublishedWhenNoRunIsInFlight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.Enter("assess", "")
-	b.Delta(models.Delta{Text: "stray", Start: true})
+	b.live("t").enter("assess", "")
+	b.live("t").delta(models.Delta{Text: "stray", Start: true})
 	select {
 	case e := <-ch:
 		t.Errorf("an event was published with no run in flight: %+v", e)

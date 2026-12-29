@@ -183,3 +183,34 @@ func TestSQLiteSavesSurviveConcurrentThreads(t *testing.T) {
 		}
 	}
 }
+
+// Each run the daemon has going opens the store for itself, so saves meet
+// across handles and not only across goroutines on one. A save reads the
+// thread's newest sequence number before it writes, and a transaction that
+// began as a reader is refused at once, however long the busy timeout is,
+// when another handle has written since.
+func TestSavesFromSeveralHandlesAllLand(t *testing.T) {
+	const handles, saves = 5, 60
+	path := filepath.Join(t.TempDir(), "checkpoints.db")
+	var wg sync.WaitGroup
+	for h := range handles {
+		s, err := OpenSQLite(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		wg.Go(func() {
+			for i := range saves {
+				c, err := s.Save(context.Background(), &Checkpoint{ThreadID: fmt.Sprint("t", h), Status: StatusRunning})
+				if err != nil {
+					t.Errorf("handle %d, save %d: %v", h, i, err)
+					return
+				}
+				if c.Seq != i {
+					t.Errorf("handle %d, save %d landed at %d", h, i, c.Seq)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
