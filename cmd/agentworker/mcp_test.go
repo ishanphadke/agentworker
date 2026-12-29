@@ -187,8 +187,7 @@ func TestAgentRunRefusesAMountedToolNamedLikeABuiltin(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			home := t.TempDir()
 			exited := filepath.Join(t.TempDir(), "exited")
-			t.Setenv(mcptest.ExitFileEnv, exited)
-			body := fmt.Sprintf("mcp:\n  fake:\n    command: %q\n    args: [%q, %q, %q]\n", os.Args[0], mcptest.Arg, mcptest.AlsoOffer, name)
+			body := fmt.Sprintf("mcp:\n  fake:\n    command: %q\n    args: [%q, %q, %q, %q, %q]\n", os.Args[0], mcptest.Arg, mcptest.ExitFile, exited, mcptest.AlsoOffer, name)
 			if err := os.WriteFile(filepath.Join(home, mcpName), []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -334,8 +333,7 @@ func TestAgentResumeGrantEscapesTheSurface(t *testing.T) {
 func TestAgentRunRefusesAMountedToolNoRuleCanName(t *testing.T) {
 	home := t.TempDir()
 	exited := filepath.Join(t.TempDir(), "exited")
-	t.Setenv(mcptest.ExitFileEnv, exited)
-	body := fmt.Sprintf("mcp:\n  fake:\n    command: %q\n    args: [%q, %q, %q]\n", os.Args[0], mcptest.Arg, mcptest.AlsoOffer, "fs/read")
+	body := fmt.Sprintf("mcp:\n  fake:\n    command: %q\n    args: [%q, %q, %q, %q, %q]\n", os.Args[0], mcptest.Arg, mcptest.ExitFile, exited, mcptest.AlsoOffer, "fs/read")
 	if err := os.WriteFile(filepath.Join(home, mcpName), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
